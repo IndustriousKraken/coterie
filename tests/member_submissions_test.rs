@@ -475,3 +475,78 @@ async fn withdraw_without_csrf_token_is_rejected() {
         "a withdraw POST without a CSRF token must be rejected"
     );
 }
+
+// --- Issue #121: list row always offers the owner a way to remove -------
+
+fn post(uri: &str, session: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::COOKIE, format!("session={}", session))
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Re-opening a withdrawn submission from the list used to leave its row
+/// with no action at all ("—"): the only way to get rid of it again was
+/// to open the detail page and withdraw there.
+#[tokio::test]
+async fn list_row_keeps_a_removal_action_after_reopen() {
+    let pool = fresh_pool().await;
+    let state = build_app_state(pool).await;
+    enable_submissions(&state).await;
+    let (owner, session) = make_session(&state, false).await;
+    let id = insert_submission(
+        &state,
+        owner,
+        "Test 1",
+        SubmissionStatus::Withdrawn,
+        SubmissionVisibility::Members,
+        None,
+    )
+    .await;
+    let app = coterie::web::create_web_routes(state.clone());
+
+    let resp = app
+        .clone()
+        .oneshot(post(&format!("/portal/submissions/{}/reopen", id), &session))
+        .await
+        .unwrap();
+    assert!(resp.status().is_redirection());
+
+    let body = body_string(
+        app.clone()
+            .oneshot(get("/portal/submissions", Some(&session)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(body.contains("Submitted"), "row is back to Submitted");
+    assert!(
+        body.contains(&format!("/portal/submissions/{}/withdraw", id)),
+        "a re-opened (Submitted) row must still offer Withdraw on the list"
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(post(
+            &format!("/portal/submissions/{}/withdraw?from=list", id),
+            &session,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.headers().get(header::LOCATION).unwrap(),
+        "/portal/submissions",
+        "withdrawing from the list returns to the list"
+    );
+
+    let body = body_string(
+        app.oneshot(get("/portal/submissions", Some(&session)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(body.contains(&format!("/portal/submissions/{}/delete", id)));
+    assert!(body.contains(&format!("/portal/submissions/{}/reopen", id)));
+}

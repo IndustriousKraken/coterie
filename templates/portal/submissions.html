@@ -43,6 +43,13 @@
                     <td class="px-6 py-4 text-sm text-gray-700">{% if s.has_attachment %}Yes{% else %}—{% endif %}</td>
                     <td class="px-6 py-4 text-sm text-gray-500">{{ s.created_at }}</td>
                     <td class="px-6 py-4 text-sm whitespace-nowrap">
+                        {% if s.can_withdraw %}
+                        <form method="post" action="/portal/submissions/{{ s.id }}/withdraw?from=list" class="inline"
+                              onsubmit="return confirm('Withdraw this submission? You can re-open or delete it afterwards.');">
+                            <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
+                            <button type="submit" class="text-red-600 hover:text-red-900">Withdraw</button>
+                        </form>
+                        {% endif %}
                         {% if s.can_reopen %}
                         <form method="post" action="/portal/submissions/{{ s.id }}/reopen" class="inline">
                             <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
@@ -56,7 +63,7 @@
                             <button type="submit" class="text-red-600 hover:text-red-900">Delete</button>
                         </form>
                         {% endif %}
-                        {% if !s.can_reopen && !s.can_delete %}<span class="text-gray-400">—</span>{% endif %}
+                        {% if !s.can_withdraw && !s.can_reopen && !s.can_delete %}<span class="text-gray-400">—</span>{% endif %}
                     </td>
                 </tr>
                 {% endfor %}

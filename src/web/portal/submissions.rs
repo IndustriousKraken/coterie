@@ -13,7 +13,7 @@ use std::sync::Arc;
 use askama::Template;
 use axum::{
     body::Body,
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Redirect, Response},
     Extension,
@@ -48,6 +48,8 @@ pub struct SubmissionRow {
     pub can_delete: bool,
     /// Owner may re-open (`withdrawn` only).
     pub can_reopen: bool,
+    /// Owner may withdraw (still open: `submitted`/`under_review`).
+    pub can_withdraw: bool,
 }
 
 #[derive(Template)]
@@ -222,6 +224,7 @@ pub async fn submissions_page(
     let submissions = rows
         .into_iter()
         .map(|s| SubmissionRow {
+            can_withdraw: s.is_open(),
             id: s.id.to_string(),
             title: s.title,
             status_label: s.status.label().to_string(),
@@ -351,10 +354,16 @@ pub async fn update_submission(
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct WithdrawQuery {
+    from: Option<String>,
+}
+
 pub async fn withdraw_submission(
     State(submission_service): State<Arc<SubmissionService>>,
     Extension(current_user): Extension<CurrentUser>,
     Path(id): Path<String>,
+    Query(query): Query<WithdrawQuery>,
 ) -> Response {
     let id = match uuid::Uuid::parse_str(&id) {
         Ok(id) => id,
@@ -364,6 +373,9 @@ pub async fn withdraw_submission(
         .withdraw_owned(current_user.member.id, id)
         .await
     {
+        Ok(_) if query.from.as_deref() == Some("list") => {
+            Redirect::to("/portal/submissions").into_response()
+        }
         Ok(_) => Redirect::to(&format!("/portal/submissions/{}", id)).into_response(),
         Err(e) => e.into_response(),
     }

@@ -98,7 +98,7 @@
     <form method="post" action="/portal/submissions/{{ submission.id }}/withdraw" class="mt-4">
         <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
         <button type="submit" class="px-4 py-2 bg-red-50 text-red-700 text-sm rounded-md hover:bg-red-100"
-                onclick="return confirm('Withdraw this submission? This cannot be undone.');">
+                onclick="return confirm('Withdraw this submission? You can re-open or delete it afterwards.');">
             Withdraw submission
         </button>
     </form>
