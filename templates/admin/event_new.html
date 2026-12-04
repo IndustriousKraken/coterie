@@ -19,6 +19,20 @@
     </div>
 
     <div class="max-w-2xl">
+        {% if let Some(failure) = failure %}
+        <div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-sm text-red-900">
+            <p class="font-medium">The event was not saved. Fix the following and submit again:</p>
+            <ul class="mt-2 ml-6 list-disc space-y-1">
+                {% for error in failure.errors %}
+                <li>{{ error }}</li>
+                {% endfor %}
+            </ul>
+            {% if let Some(note) = failure.image_note %}
+            <p class="mt-2">{{ note }}</p>
+            {% endif %}
+        </div>
+        {% endif %}
+
         <div class="bg-white rounded-lg shadow-sm">
             <form action="/portal/admin/events/new"
                   method="POST"
@@ -30,6 +44,7 @@
                     <label class="block text-sm font-medium text-gray-700 mb-1">Title *</label>
                     <input type="text"
                            name="title"
+                           value="{{ form.title }}"
                            required
                            placeholder="e.g., Monthly Meeting, CTF Practice, etc."
                            class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
@@ -40,7 +55,7 @@
                     <textarea name="description"
                               rows="4"
                               placeholder="Describe the event. Markdown formatting is supported."
-                              class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"></textarea>
+                              class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">{{ form.description }}</textarea>
                     <p class="text-xs text-gray-400 mt-1">Supports Markdown formatting (bold, italic, strikethrough, lists, headings, links, code, blockquotes)</p>
                 </div>
 
@@ -51,7 +66,7 @@
                                 required
                                 class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
                             {% for t in event_types %}
-                            <option value="{{ t.name }}">{{ t.name }}</option>
+                            <option value="{{ t.name }}" {% if form.event_type == t.name %}selected{% endif %}>{{ t.name }}</option>
                             {% endfor %}
                         </select>
                     </div>
@@ -60,9 +75,9 @@
                         <select name="visibility"
                                 required
                                 class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
-                            <option value="MembersOnly">Members Only</option>
-                            <option value="Public">Public</option>
-                            <option value="AdminOnly">Admin Only</option>
+                            <option value="MembersOnly" {% if form.visibility == "MembersOnly" %}selected{% endif %}>Members Only</option>
+                            <option value="Public" {% if form.visibility == "Public" %}selected{% endif %}>Public</option>
+                            <option value="AdminOnly" {% if form.visibility == "AdminOnly" %}selected{% endif %}>Admin Only</option>
                         </select>
                     </div>
                 </div>
@@ -72,6 +87,7 @@
                         <label class="block text-sm font-medium text-gray-700 mb-1">Start Time *</label>
                         <input type="datetime-local"
                                name="start_time"
+                               value="{{ form.start_time }}"
                                required
                                class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
                     </div>
@@ -79,6 +95,7 @@
                         <label class="block text-sm font-medium text-gray-700 mb-1">End Time</label>
                         <input type="datetime-local"
                                name="end_time"
+                               value="{{ form.end_time }}"
                                class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
                         <p class="text-xs text-gray-400 mt-1">Optional</p>
                     </div>
@@ -88,6 +105,7 @@
                     <label class="block text-sm font-medium text-gray-700 mb-1">Location</label>
                     <input type="text"
                            name="location"
+                           value="{{ form.location }}"
                            placeholder="e.g., Room 101, Online via Zoom, The Local Pub, etc."
                            class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
                 </div>
@@ -97,6 +115,7 @@
                         <label class="block text-sm font-medium text-gray-700 mb-1">Max Attendees</label>
                         <input type="number"
                                name="max_attendees"
+                               value="{{ form.max_attendees }}"
                                min="1"
                                placeholder="Leave empty for unlimited"
                                class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
@@ -106,6 +125,7 @@
                             <input type="checkbox"
                                    name="rsvp_required"
                                    value="true"
+                                   {% if form.rsvp_required %}checked{% endif %}
                                    class="h-4 w-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500">
                             <span class="text-sm text-gray-700">RSVP Required</span>
                         </label>
@@ -116,6 +136,7 @@
                     <label class="block text-sm font-medium text-gray-700 mb-1">Member Price</label>
                     <input type="number"
                            name="member_price"
+                           value="{{ form.member_price }}"
                            min="0"
                            step="0.01"
                            placeholder="Leave empty or 0 for a free event"
@@ -127,6 +148,7 @@
                     <label class="block text-sm font-medium text-gray-700 mb-1">Guest Price</label>
                     <input type="number"
                            name="guest_price"
+                           value="{{ form.guest_price }}"
                            min="0"
                            step="0.01"
                            placeholder="Leave empty or 0 for free"
@@ -139,13 +161,14 @@
                         <input type="checkbox"
                                name="guest_registration_enabled"
                                value="true"
+                               {% if form.guest_registration_enabled %}checked{% endif %}
                                class="h-4 w-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500">
                         <span class="text-sm text-gray-700">Allow non-members to register</span>
                     </label>
                     <p class="text-xs text-gray-400 mt-1">Publishes a shareable public registration page — public events only. A guest price of 0 is fine: that's a free workshop with a seat list.</p>
                 </div>
 
-                <div x-data="recurrence" class="border-t pt-4">
+                <div x-data="recurrence" data-repeat-kind="{{ form.recurrence_kind() }}" class="border-t pt-4">
                     <label class="block text-sm font-medium text-gray-700 mb-2">Repeat</label>
                     <div class="space-y-2">
                         <label class="flex items-center gap-2">
@@ -173,7 +196,7 @@
                     <div x-show="notNone" class="mt-4 space-y-3 pl-6 border-l-2 border-blue-100">
                         <div class="flex items-center gap-2">
                             <label class="text-sm text-gray-700">Every</label>
-                            <input type="number" name="repeat_interval" value="1" min="1" max="52"
+                            <input type="number" name="repeat_interval" value="{{ form.repeat_interval }}" min="1" max="52"
                                    class="w-20 px-2 py-1 border border-gray-300 rounded-md text-sm">
                             <span class="text-sm text-gray-700" x-show="isWeekly">week(s)</span>
                             <span class="text-sm text-gray-700" x-show="notWeekly">month(s)</span>
@@ -182,19 +205,19 @@
                         <div x-show="isWeekly">
                             <label class="block text-sm text-gray-700 mb-1">On these days</label>
                             <div class="flex flex-wrap gap-3">
-                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="mon" class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Mon</span></label>
-                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="tue" class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Tue</span></label>
-                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="wed" class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Wed</span></label>
-                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="thu" class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Thu</span></label>
-                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="fri" class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Fri</span></label>
-                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="sat" class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Sat</span></label>
-                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="sun" class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Sun</span></label>
+                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="mon" {% if form.has_weekday("mon") %}checked{% endif %} class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Mon</span></label>
+                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="tue" {% if form.has_weekday("tue") %}checked{% endif %} class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Tue</span></label>
+                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="wed" {% if form.has_weekday("wed") %}checked{% endif %} class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Wed</span></label>
+                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="thu" {% if form.has_weekday("thu") %}checked{% endif %} class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Thu</span></label>
+                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="fri" {% if form.has_weekday("fri") %}checked{% endif %} class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Fri</span></label>
+                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="sat" {% if form.has_weekday("sat") %}checked{% endif %} class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Sat</span></label>
+                                <label class="flex items-center gap-1"><input type="checkbox" name="repeat_weekdays" value="sun" {% if form.has_weekday("sun") %}checked{% endif %} class="h-4 w-4 text-blue-600 rounded border-gray-300"><span class="text-sm">Sun</span></label>
                             </div>
                         </div>
 
                         <div x-show="isMonthlyDom">
                             <label class="block text-sm text-gray-700 mb-1">Day of month (1–31)</label>
-                            <input type="number" name="repeat_day" min="1" max="31"
+                            <input type="number" name="repeat_day" value="{{ form.repeat_day }}" min="1" max="31"
                                    class="w-24 px-2 py-1 border border-gray-300 rounded-md text-sm">
                             <p class="text-xs text-gray-500 mt-1">
                                 Months without that day (e.g. Feb 30) are skipped, not clamped.
@@ -205,28 +228,28 @@
                             <label class="text-sm text-gray-700">The</label>
                             <select name="repeat_ordinal"
                                     class="px-2 py-1 border border-gray-300 rounded-md text-sm">
-                                <option value="1">1st</option>
-                                <option value="2">2nd</option>
-                                <option value="3">3rd</option>
-                                <option value="4">4th</option>
-                                <option value="-1">last</option>
+                                <option value="1" {% if form.repeat_ordinal == "1" %}selected{% endif %}>1st</option>
+                                <option value="2" {% if form.repeat_ordinal == "2" %}selected{% endif %}>2nd</option>
+                                <option value="3" {% if form.repeat_ordinal == "3" %}selected{% endif %}>3rd</option>
+                                <option value="4" {% if form.repeat_ordinal == "4" %}selected{% endif %}>4th</option>
+                                <option value="-1" {% if form.repeat_ordinal == "-1" %}selected{% endif %}>last</option>
                             </select>
                             <select name="repeat_weekday"
                                     class="px-2 py-1 border border-gray-300 rounded-md text-sm">
-                                <option value="mon">Monday</option>
-                                <option value="tue">Tuesday</option>
-                                <option value="wed">Wednesday</option>
-                                <option value="thu">Thursday</option>
-                                <option value="fri">Friday</option>
-                                <option value="sat">Saturday</option>
-                                <option value="sun">Sunday</option>
+                                <option value="mon" {% if form.repeat_weekday == "mon" %}selected{% endif %}>Monday</option>
+                                <option value="tue" {% if form.repeat_weekday == "tue" %}selected{% endif %}>Tuesday</option>
+                                <option value="wed" {% if form.repeat_weekday == "wed" %}selected{% endif %}>Wednesday</option>
+                                <option value="thu" {% if form.repeat_weekday == "thu" %}selected{% endif %}>Thursday</option>
+                                <option value="fri" {% if form.repeat_weekday == "fri" %}selected{% endif %}>Friday</option>
+                                <option value="sat" {% if form.repeat_weekday == "sat" %}selected{% endif %}>Saturday</option>
+                                <option value="sun" {% if form.repeat_weekday == "sun" %}selected{% endif %}>Sunday</option>
                             </select>
                             <span class="text-sm text-gray-700">of the month</span>
                         </div>
 
                         <div>
                             <label class="block text-sm text-gray-700 mb-1">Until (optional)</label>
-                            <input type="datetime-local" name="repeat_until"
+                            <input type="datetime-local" name="repeat_until" value="{{ form.repeat_until }}"
                                    class="px-2 py-1 border border-gray-300 rounded-md text-sm">
                             <p class="text-xs text-gray-500 mt-1">
                                 Leave empty for an open-ended series. The calendar always shows ~12 months ahead;
@@ -246,19 +269,19 @@
                             <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                                 <div>
                                     <label class="block text-sm text-gray-700 mb-1">Member pass price</label>
-                                    <input type="number" name="series_member_price" min="0" step="0.01"
+                                    <input type="number" name="series_member_price" value="{{ form.series_member_price }}" min="0" step="0.01"
                                            placeholder="Blank or 0 = free"
                                            class="w-full px-2 py-1 border border-gray-300 rounded-md text-sm">
                                 </div>
                                 <div>
                                     <label class="block text-sm text-gray-700 mb-1">Guest pass price</label>
-                                    <input type="number" name="series_guest_price" min="0" step="0.01"
+                                    <input type="number" name="series_guest_price" value="{{ form.series_guest_price }}" min="0" step="0.01"
                                            placeholder="Blank or 0 = free"
                                            class="w-full px-2 py-1 border border-gray-300 rounded-md text-sm">
                                 </div>
                                 <div>
                                     <label class="block text-sm text-gray-700 mb-1">Class capacity</label>
-                                    <input type="number" name="series_capacity" min="1"
+                                    <input type="number" name="series_capacity" value="{{ form.series_capacity }}" min="1"
                                            placeholder="Unlimited"
                                            class="w-full px-2 py-1 border border-gray-300 rounded-md text-sm">
                                     <p class="text-xs text-gray-400 mt-1">Places in the whole class, not per night.</p>
@@ -266,6 +289,7 @@
                             </div>
                             <label class="flex items-center gap-2">
                                 <input type="checkbox" name="series_guest_registration_enabled" value="true"
+                                       {% if form.series_guest_registration_enabled %}checked{% endif %}
                                        class="h-4 w-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500">
                                 <span class="text-sm text-gray-700">Allow non-members to enroll in the class</span>
                             </label>
@@ -296,4 +320,15 @@
         </div>
     </div>
 </div>
+
+{% if form.recurrence_kind() != "none" %}
+{# The recurrence component always starts on "none"; put it back on the
+   kind this submission asked for so the series fields below reappear. #}
+<script nonce="__CSP_NONCE__">
+document.addEventListener('alpine:initialized', function() {
+    const repeat = document.querySelector('[data-repeat-kind]');
+    Alpine.$data(repeat).kind = repeat.dataset.repeatKind;
+});
+</script>
+{% endif %}
 {% endblock %}

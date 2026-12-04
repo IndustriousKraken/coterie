@@ -299,13 +299,20 @@ async fn validate_form_body(
     Ok(next.run(request).await)
 }
 
+/// Largest multipart form body accepted: the per-image size budget
+/// (10MB) plus headroom for the other fields. The CSRF layer buffers up
+/// to this much to find the token, and the image-upload routes raise
+/// axum's 2MB extractor default to the same figure — with the default
+/// left in place the handler could not read a single field of a form
+/// carrying an ordinary phone photo.
+pub const MULTIPART_BODY_LIMIT: usize = 12 * 1024 * 1024;
+
 /// Multipart body path. The admin event/announcement create+update
 /// forms post `multipart/form-data` because they include image
 /// uploads. Templates emit `csrf_token` as the first field, so we
 /// stream the body through `multer`, stop after we find it, and then
 /// reconstruct the request from the buffered bytes for the handler
-/// to re-parse. Cap matches the per-image size budget (10MB) plus
-/// headroom for other form fields.
+/// to re-parse. Capped at [`MULTIPART_BODY_LIMIT`].
 ///
 /// Reaching this code path requires a valid session cookie (checked
 /// in the caller), so the buffering DoS surface is admin-only.
@@ -319,7 +326,7 @@ async fn validate_multipart_body(
     let boundary = multer::parse_boundary(content_type).map_err(|_| AppError::Forbidden)?;
 
     let (mut parts, body) = request.into_parts();
-    let bytes = to_bytes(body, 12 * 1024 * 1024)
+    let bytes = to_bytes(body, MULTIPART_BODY_LIMIT)
         .await
         .map_err(|_| AppError::BadRequest("Request body too large".to_string()))?;
 

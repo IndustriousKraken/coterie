@@ -24,11 +24,19 @@
                 {% if announcement.is_published %}
                 <span class="px-3 py-1 text-sm font-semibold rounded-full bg-green-100 text-green-800">Published</span>
                 {% else %}
-                <span class="px-3 py-1 text-sm font-semibold rounded-full bg-gray-100 text-gray-600">Draft</span>
+                <span class="px-3 py-1 text-sm font-semibold rounded-full bg-amber-100 text-amber-800">{% if announcement.scheduled_publish_at_display.is_some() %}Scheduled — not visible yet{% else %}Draft — not visible{% endif %}</span>
                 {% endif %}
             </div>
         </div>
     </div>
+
+    {% if let Some(notice) = notice %}
+    {% if notice.hidden %}
+    <div class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-md text-sm text-amber-900">{{ notice.text }}</div>
+    {% else %}
+    <div class="mb-4 p-3 bg-green-50 border border-green-200 rounded-md text-sm text-green-900">{{ notice.text }}</div>
+    {% endif %}
+    {% endif %}
 
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <!-- Main Info Column -->
@@ -160,8 +168,8 @@
                 </form>
                 {% else %}
                 <div class="mb-4">
-                    <div class="text-lg font-semibold text-gray-600">Draft</div>
-                    <p class="text-sm text-gray-500">Not yet published</p>
+                    <div class="text-lg font-semibold text-gray-600">{% if announcement.scheduled_publish_at_display.is_some() %}Scheduled{% else %}Draft{% endif %}</div>
+                    <p class="text-sm text-gray-500">Not yet published — not visible to anyone</p>
                     {% if let Some(scheduled) = announcement.scheduled_publish_at_display.as_ref() %}
                     <p class="text-sm text-blue-600 mt-2">Scheduled to publish at: {{ scheduled }}</p>
                     {% endif %}

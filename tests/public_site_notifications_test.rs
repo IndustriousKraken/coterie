@@ -942,6 +942,7 @@ fn resend_control_is_present_only_when_configured() {
             },
             event_types: Vec::new(),
             public_site_configured: configured,
+            notice: None,
         }
         .render()
         .expect("render event detail")

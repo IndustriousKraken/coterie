@@ -7,11 +7,13 @@
 //! is unchanged.
 
 mod enrollments;
+mod form;
 mod occurrences;
 mod roster;
 mod single;
 
 pub use enrollments::*;
+pub use form::*;
 pub use occurrences::*;
 pub use roster::*;
 pub use single::*;

@@ -12,8 +12,9 @@ mod restore;
 pub mod security;
 pub mod submissions;
 
-use crate::api::state::AppState;
+use crate::api::{middleware::security::MULTIPART_BODY_LIMIT, state::AppState};
 use axum::{
+    extract::DefaultBodyLimit,
     middleware,
     routing::{delete, get, post, put},
     Router,
@@ -89,6 +90,11 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
     // dropdown links directly to /portal/admin/members, /events, etc.
     // If a member ever hits /portal/admin directly, axum returns 404
     // and the user can use the navigation.
+    //
+    // The four event/announcement forms that carry an image opt out of
+    // axum's 2MB extractor default, up to what the CSRF layer has already
+    // agreed to buffer for the same request. Nothing else is widened.
+    let image_upload_limit = DefaultBodyLimit::max(MULTIPART_BODY_LIMIT);
     let admin_routes = Router::new()
         .route("/members", get(admin::members::list::admin_members_page))
         .route("/members/export", get(admin::members::admin_members_export))
@@ -196,11 +202,14 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
         // Events
         .route("/events", get(admin::events::admin_events_page))
         .route("/events/new", get(admin::events::admin_new_event_page))
-        .route("/events/new", post(admin::events::admin_create_event))
+        .route(
+            "/events/new",
+            post(admin::events::admin_create_event).layer(image_upload_limit),
+        )
         .route("/events/:id", get(admin::events::admin_event_detail_page))
         .route(
             "/events/:id/update",
-            post(admin::events::admin_update_event),
+            post(admin::events::admin_update_event).layer(image_upload_limit),
         )
         .route(
             "/events/:id/delete",
@@ -282,7 +291,7 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
         )
         .route(
             "/announcements/new",
-            post(admin::announcements::admin_create_announcement),
+            post(admin::announcements::admin_create_announcement).layer(image_upload_limit),
         )
         .route(
             "/announcements/:id",
@@ -290,7 +299,7 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
         )
         .route(
             "/announcements/:id/update",
-            post(admin::announcements::admin_update_announcement),
+            post(admin::announcements::admin_update_announcement).layer(image_upload_limit),
         )
         .route(
             "/announcements/:id/delete",

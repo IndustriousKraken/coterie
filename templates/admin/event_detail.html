@@ -28,6 +28,14 @@
         </div>
     </div>
 
+    {% if let Some(notice) = notice %}
+    {% if notice.hidden %}
+    <div class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-md text-sm text-amber-900">{{ notice.text }}</div>
+    {% else %}
+    <div class="mb-4 p-3 bg-green-50 border border-green-200 rounded-md text-sm text-green-900">{{ notice.text }}</div>
+    {% endif %}
+    {% endif %}
+
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <!-- Main Info Column -->
         <div class="lg:col-span-2 space-y-6">

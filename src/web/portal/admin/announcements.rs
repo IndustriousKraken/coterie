@@ -3,9 +3,10 @@ use std::sync::Arc;
 use askama::Template;
 use axum::{
     extract::{Multipart, Path, Query, State},
-    response::IntoResponse,
+    response::{IntoResponse, Redirect, Response},
     Extension,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::{
@@ -15,40 +16,151 @@ use crate::{
     },
     auth::CsrfService,
     config::Settings,
+    domain::{Announcement, AnnouncementType},
     integrations::public_site::{self as public_site_kind, PublicSiteNotifier},
     repository::AnnouncementRepository,
     service::announcement_admin_service::{
         AnnouncementAdminService, CreateAnnouncementInput, UpdateAnnouncementInput,
     },
     service::settings_service::SettingsService,
+    web::portal::admin::forms::{
+        self, FormErrors, FormFailure, SavedQuery, SubmittedForm, VisibilityNotice,
+    },
     web::portal::admin::partials,
     web::templates::{BaseContext, HtmlTemplate},
-    web::uploads::save_uploaded_file,
 };
 
-/// Parse the form's `scheduled_publish_at` value (HTML `datetime-local`,
-/// `YYYY-MM-DDTHH:MM` or with seconds) into an Option<DateTime<Utc>>.
-/// The value is a **local wall-clock** in the org timezone; it is stored
-/// naive-as-is in a `DateTime<Utc>` container (paired with a frozen zone
-/// on the row), NOT converted to a real UTC instant here — the runner
-/// derives the true instant from (wall-clock, zone) at compare time.
-/// Empty input or unparseable input → None (we treat invalid as "not
-/// scheduled" rather than rejecting the whole form for v1 — form-side
-/// validation can be tightened later).
-fn parse_scheduled_publish_at(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+/// Every field of the create/update announcement form exactly as
+/// submitted. The "new" page renders from this — blank on a fresh page,
+/// the admin's own input when a submission was not saved.
+#[derive(Default)]
+pub struct AnnouncementFormValues {
+    pub title: String,
+    pub content: String,
+    pub announcement_type: String,
+    pub is_public: bool,
+    pub featured: bool,
+    pub publish_now: bool,
+    pub scheduled_publish_at: String,
+}
+
+/// The announcement form, validated. Shared by create and update.
+struct AnnouncementFields {
+    title: String,
+    content: String,
+    announcement_type: AnnouncementType,
+    is_public: bool,
+    featured: bool,
+    /// A **local wall-clock** in the org timezone, kept naive in a
+    /// `DateTime<Utc>` container and paired with a zone frozen on the
+    /// row; the runner derives the true instant at compare time.
+    scheduled_publish_at: Option<DateTime<Utc>>,
+}
+
+impl AnnouncementFormValues {
+    fn from_submitted(form: &SubmittedForm) -> Self {
+        Self {
+            title: form.text("title").to_string(),
+            content: form.text("content").to_string(),
+            announcement_type: form.text("announcement_type").to_string(),
+            is_public: form.checked("is_public"),
+            featured: form.checked("featured"),
+            publish_now: form.checked("publish_now"),
+            scheduled_publish_at: form.text("scheduled_publish_at").to_string(),
+        }
     }
-    // datetime-local typically submits `YYYY-MM-DDTHH:MM`; some browsers
-    // emit `YYYY-MM-DDTHH:MM:SS`. Try both.
-    let parsed = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S"))
-        .ok()?;
-    Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-        parsed,
-        chrono::Utc,
-    ))
+
+    /// `content_required` follows the form being submitted: the create
+    /// form marks the content field required, the edit form does not.
+    fn fields(&self, content_required: bool) -> Result<AnnouncementFields, Vec<String>> {
+        let mut errors = FormErrors::default();
+
+        errors.required("Title", &self.title);
+        if content_required {
+            errors.required("Content", &self.content);
+        }
+        let scheduled_publish_at =
+            errors.datetime("Schedule publish at", &self.scheduled_publish_at);
+
+        let announcement_type = match self.announcement_type.as_str() {
+            "News" => AnnouncementType::News,
+            "Achievement" => AnnouncementType::Achievement,
+            "Meeting" => AnnouncementType::Meeting,
+            "CTFResult" => AnnouncementType::CTFResult,
+            _ => AnnouncementType::General,
+        };
+
+        if !errors.is_empty() {
+            return Err(errors.into_messages());
+        }
+        Ok(AnnouncementFields {
+            title: self.title.clone(),
+            content: self.content.clone(),
+            announcement_type,
+            is_public: self.is_public,
+            featured: self.featured,
+            scheduled_publish_at,
+        })
+    }
+}
+
+/// The scheduled wall-clock labeled with the org zone abbreviation
+/// (e.g. "9:00 AM EDT"), not a mislabeled "UTC" — the value is a local
+/// wall-clock, and its derived instant may be offset-hours from UTC.
+fn scheduled_display(announcement: &Announcement) -> Option<String> {
+    announcement.scheduled_publish_at.map(|at| {
+        let abbr = announcement
+            .scheduled_zone_abbr()
+            .unwrap_or_else(|| "UTC".to_string());
+        format!("{} {}", at.format("%b %d, %Y %H:%M"), abbr)
+    })
+}
+
+/// Who can see `announcement` right now. `draft_lead` opens the sentence
+/// for a plain draft, which reads differently straight after a save than
+/// on a later visit.
+fn visibility_notice(announcement: &Announcement, draft_lead: &str) -> VisibilityNotice {
+    let (hidden, text) = if announcement.published_at.is_some() {
+        let audience = if announcement.is_public {
+            "members and on the public site"
+        } else {
+            "members"
+        };
+        (false, format!("Published — visible to {}.", audience))
+    } else if let Some(at) = scheduled_display(announcement) {
+        (
+            true,
+            format!(
+                "Scheduled — will publish at {}. Not visible to anyone until then.",
+                at
+            ),
+        )
+    } else {
+        (
+            true,
+            format!(
+                "{} DRAFT — not visible to anyone until published.",
+                draft_lead
+            ),
+        )
+    };
+    VisibilityNotice { hidden, text }
+}
+
+async fn announcement_type_options(service: &AnnouncementBasicTypeService) -> Vec<TypeOption> {
+    service
+        .0
+        .list(false)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| TypeOption {
+            id: t.id.to_string(),
+            name: t.name,
+            slug: t.slug,
+            color: t.color,
+        })
+        .collect()
 }
 
 /// Simple struct for type options in dropdowns
@@ -99,6 +211,8 @@ pub struct AdminAnnouncementInfo {
     pub featured: bool,
     pub published_at: Option<String>,
     pub is_published: bool,
+    /// A draft with a publish time set — still not visible to anyone.
+    pub is_scheduled: bool,
     pub created_at: String,
     pub content_preview: String,
     pub image_url: Option<String>,
@@ -251,6 +365,7 @@ pub async fn admin_announcements_page(
                     .published_at
                     .map(|dt| dt.format("%b %d, %Y %H:%M").to_string()),
                 is_published: a.published_at.is_some(),
+                is_scheduled: a.published_at.is_none() && a.scheduled_publish_at.is_some(),
                 created_at: a.created_at.format("%b %d, %Y").to_string(),
                 content_preview,
                 image_url: a.image_url,
@@ -303,6 +418,9 @@ pub struct AdminAnnouncementDetailTemplate {
     /// Whether a companion public site is configured. Gates the resend
     /// control entirely — see `AdminEventDetailTemplate`.
     pub public_site_configured: bool,
+    /// Who can see the announcement: always shown for one nobody can
+    /// see yet, and right after a create for any.
+    pub notice: Option<VisibilityNotice>,
 }
 
 pub struct AdminAnnouncementDetail {
@@ -328,6 +446,9 @@ pub struct AdminAnnouncementDetail {
     pub scheduled_publish_at_display: Option<String>,
 }
 
+// Eight extractors, all of them state or request context — the count is
+// axum's calling convention, not a signature that wants splitting.
+#[allow(clippy::too_many_arguments)]
 pub async fn admin_announcement_detail_page(
     State(announcement_repo): State<Arc<dyn AnnouncementRepository>>,
     State(announcement_type_service): State<AnnouncementBasicTypeService>,
@@ -336,6 +457,7 @@ pub async fn admin_announcement_detail_page(
     Extension(current_user): Extension<CurrentUser>,
     Extension(session_info): Extension<SessionInfo>,
     Path(announcement_id): Path<String>,
+    Query(query): Query<SavedQuery>,
 ) -> impl IntoResponse {
     let id = match uuid::Uuid::parse_str(&announcement_id) {
         Ok(id) => id,
@@ -361,15 +483,12 @@ pub async fn admin_announcement_detail_page(
         .scheduled_publish_at
         .map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string())
         .unwrap_or_default();
-    // Render the stored wall-clock labeled with the org zone abbreviation
-    // (e.g. "9:00 AM EDT"), not a mislabeled "UTC" — the value is a local
-    // wall-clock, and its derived instant may be offset-hours from UTC.
-    let scheduled_publish_at_display = announcement.scheduled_publish_at.map(|dt| {
-        let abbr = announcement
-            .scheduled_zone_abbr()
-            .unwrap_or_else(|| "UTC".to_string());
-        format!("{} {}", dt.format("%b %d, %Y %H:%M"), abbr)
-    });
+    let scheduled_publish_at_display = scheduled_display(&announcement);
+    let notice = if query.just_saved() {
+        Some(visibility_notice(&announcement, "Saved as a"))
+    } else {
+        Some(visibility_notice(&announcement, "This is a")).filter(|notice| notice.hidden)
+    };
 
     let content_html = crate::util::markdown::render_markdown(&announcement.content);
     let detail = AdminAnnouncementDetail {
@@ -397,26 +516,12 @@ pub async fn admin_announcement_detail_page(
         scheduled_publish_at_display,
     };
 
-    // Fetch active announcement types for the dropdown
-    let announcement_types = announcement_type_service
-        .0
-        .list(false)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| TypeOption {
-            id: t.id.to_string(),
-            name: t.name,
-            slug: t.slug,
-            color: t.color,
-        })
-        .collect();
-
     HtmlTemplate(AdminAnnouncementDetailTemplate {
         base,
         announcement: detail,
-        announcement_types,
+        announcement_types: announcement_type_options(&announcement_type_service).await,
         public_site_configured: public_site.is_configured().await,
+        notice,
     })
     .into_response()
 }
@@ -426,6 +531,10 @@ pub async fn admin_announcement_detail_page(
 pub struct AdminNewAnnouncementTemplate {
     pub base: BaseContext,
     pub announcement_types: Vec<TypeOption>,
+    pub form: AnnouncementFormValues,
+    /// Set when this page is the answer to a submission that was not
+    /// saved.
+    pub failure: Option<FormFailure>,
 }
 
 pub async fn admin_new_announcement_page(
@@ -434,149 +543,76 @@ pub async fn admin_new_announcement_page(
     Extension(current_user): Extension<CurrentUser>,
     Extension(session_info): Extension<SessionInfo>,
 ) -> impl IntoResponse {
-    let base = BaseContext::for_member(&csrf_service, &current_user, &session_info).await;
-
-    // Fetch active announcement types for the dropdown
-    let announcement_types = announcement_type_service
-        .0
-        .list(false)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| TypeOption {
-            id: t.id.to_string(),
-            name: t.name,
-            slug: t.slug,
-            color: t.color,
-        })
-        .collect();
-
     HtmlTemplate(AdminNewAnnouncementTemplate {
-        base,
-        announcement_types,
+        base: BaseContext::for_member(&csrf_service, &current_user, &session_info).await,
+        announcement_types: announcement_type_options(&announcement_type_service).await,
+        form: AnnouncementFormValues::default(),
+        failure: None,
     })
     .into_response()
 }
 
+// Eight extractors, all of them state or request context — the count is
+// axum's calling convention, not a signature that wants splitting.
+#[allow(clippy::too_many_arguments)]
 pub async fn admin_create_announcement(
     State(settings): State<Arc<Settings>>,
     State(settings_service): State<Arc<SettingsService>>,
     State(announcement_admin_service): State<Arc<AnnouncementAdminService>>,
+    State(announcement_type_service): State<AnnouncementBasicTypeService>,
+    State(csrf_service): State<Arc<CsrfService>>,
     Extension(current_user): Extension<CurrentUser>,
+    Extension(session_info): Extension<SessionInfo>,
     mut multipart: Multipart,
-) -> impl IntoResponse {
-    use crate::domain::AnnouncementType;
+) -> Response {
+    let uploads_dir = settings.server.uploads_path();
+    let mut submitted = SubmittedForm::read(&mut multipart, &uploads_dir).await;
+    let form = AnnouncementFormValues::from_submitted(&submitted);
 
-    // Parse multipart form
-    let mut title = String::new();
-    let mut content = String::new();
-    let mut announcement_type_str = String::new();
-    let mut is_public = false;
-    let mut featured = false;
-    let mut publish_now = false;
-    let mut image_url: Option<String> = None;
-    let mut scheduled_publish_at_str = String::new();
+    let mut errors = submitted.read_errors();
+    let fields = submitted.validated(&mut errors, || form.fields(true));
 
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or("").to_string();
+    if let Some(fields) = fields.filter(|_| errors.is_empty()) {
+        let input = CreateAnnouncementInput {
+            title: fields.title,
+            content: fields.content,
+            announcement_type: fields.announcement_type,
+            announcement_type_id: None,
+            is_public: fields.is_public,
+            featured: fields.featured,
+            image_url: submitted.image_url().map(str::to_string),
+            publish_now: form.publish_now,
+            scheduled_publish_at: fields.scheduled_publish_at,
+            // Freeze the schedule's zone from the current org setting.
+            // The naive form input is stored as-is (no conversion); the
+            // zone is what lets the runner derive the correct publish
+            // instant. Mirrors event create.
+            scheduled_publish_timezone: settings_service.org_timezone().await.name().to_string(),
+        };
 
-        match name.as_str() {
-            "csrf_token" => {
-                let _ = field.text().await;
-            }
-            "title" => title = field.text().await.unwrap_or_default(),
-            "content" => content = field.text().await.unwrap_or_default(),
-            "announcement_type" => announcement_type_str = field.text().await.unwrap_or_default(),
-            "is_public" => {
-                is_public = true;
-                let _ = field.text().await;
-            }
-            "featured" => {
-                featured = true;
-                let _ = field.text().await;
-            }
-            "publish_now" => {
-                publish_now = true;
-                let _ = field.text().await;
-            }
-            "scheduled_publish_at" => {
-                scheduled_publish_at_str = field.text().await.unwrap_or_default();
-            }
-            "image" => {
-                let filename = field.file_name().unwrap_or("").to_string();
-                if !filename.is_empty() {
-                    if let Ok(data) = field.bytes().await {
-                        if !data.is_empty() {
-                            match save_uploaded_file(
-                                &settings.server.uploads_path(),
-                                &filename,
-                                &data,
-                            )
-                            .await
-                            {
-                                Ok(path) => image_url = Some(path),
-                                Err(e) => {
-                                    return partials::admin_alert(
-                                        "error",
-                                        &format!("Error uploading image: {}", e),
-                                        false,
-                                    )
-                                    .into_response()
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
-                let _ = field.bytes().await;
-            }
-        }
-    }
-
-    let announcement_type = match announcement_type_str.as_str() {
-        "News" => AnnouncementType::News,
-        "Achievement" => AnnouncementType::Achievement,
-        "Meeting" => AnnouncementType::Meeting,
-        "CTFResult" => AnnouncementType::CTFResult,
-        "General" => AnnouncementType::General,
-        _ => AnnouncementType::General,
-    };
-
-    let scheduled_publish_at = parse_scheduled_publish_at(&scheduled_publish_at_str);
-    // Freeze the schedule's zone from the current org setting. The naive
-    // form input is stored as-is (no conversion); the zone is what lets
-    // the runner derive the correct publish instant. Mirrors event create.
-    let scheduled_publish_timezone = settings_service.org_timezone().await.name().to_string();
-
-    let input = CreateAnnouncementInput {
-        title,
-        content,
-        announcement_type,
-        announcement_type_id: None,
-        is_public,
-        featured,
-        image_url,
-        publish_now,
-        scheduled_publish_at,
-        scheduled_publish_timezone,
-    };
-
-    match announcement_admin_service
-        .create(current_user.member.id, input)
-        .await
-    {
-        Ok(created) => {
-            axum::response::Redirect::to(&format!("/portal/admin/announcements/{}", created.id))
+        match announcement_admin_service
+            .create(current_user.member.id, input)
+            .await
+        {
+            Ok(created) => {
+                return Redirect::to(&format!(
+                    "/portal/admin/announcements/{}{}",
+                    created.id,
+                    SavedQuery::SUFFIX
+                ))
                 .into_response()
+            }
+            Err(e) => errors.push(format!("Error creating announcement: {}", e)),
         }
-        Err(e) => partials::admin_alert(
-            "error",
-            &format!("Error creating announcement: {}", e),
-            false,
-        )
-        .into_response(),
     }
+    submitted.discard_image(&uploads_dir).await;
+
+    forms::unprocessable(AdminNewAnnouncementTemplate {
+        base: BaseContext::for_member(&csrf_service, &current_user, &session_info).await,
+        announcement_types: announcement_type_options(&announcement_type_service).await,
+        failure: Some(submitted.failure(errors)),
+        form,
+    })
 }
 
 pub async fn admin_update_announcement(
@@ -588,8 +624,6 @@ pub async fn admin_update_announcement(
     Path(announcement_id): Path<String>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    use crate::domain::AnnouncementType;
-
     let id = match uuid::Uuid::parse_str(&announcement_id) {
         Ok(id) => id,
         Err(_) => {
@@ -608,148 +642,75 @@ pub async fn admin_update_announcement(
         }
     };
 
-    // Parse multipart form
-    let mut title = String::new();
-    let mut content = String::new();
-    let mut announcement_type_str = String::new();
-    let mut is_public = false;
-    let mut featured = false;
-    let mut new_image_url: Option<String> = None;
-    let mut remove_image = false;
-    let mut scheduled_publish_at_str = String::new();
-
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or("").to_string();
-
-        match name.as_str() {
-            "csrf_token" => {
-                let _ = field.text().await;
-            }
-            "title" => title = field.text().await.unwrap_or_default(),
-            "content" => content = field.text().await.unwrap_or_default(),
-            "announcement_type" => announcement_type_str = field.text().await.unwrap_or_default(),
-            "is_public" => {
-                is_public = true;
-                let _ = field.text().await;
-            }
-            "featured" => {
-                featured = true;
-                let _ = field.text().await;
-            }
-            "remove_image" => {
-                remove_image = true;
-                let _ = field.text().await;
-            }
-            "scheduled_publish_at" => {
-                scheduled_publish_at_str = field.text().await.unwrap_or_default();
-            }
-            "image" => {
-                let filename = field.file_name().unwrap_or("").to_string();
-                if !filename.is_empty() {
-                    if let Ok(data) = field.bytes().await {
-                        if !data.is_empty() {
-                            match save_uploaded_file(
-                                &settings.server.uploads_path(),
-                                &filename,
-                                &data,
-                            )
-                            .await
-                            {
-                                Ok(path) => new_image_url = Some(path),
-                                Err(e) => {
-                                    return partials::admin_alert(
-                                        "error",
-                                        &format!("Error uploading image: {}", e),
-                                        false,
-                                    )
-                                    .into_response()
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
-                let _ = field.bytes().await;
-            }
-        }
-    }
-
-    let announcement_type = match announcement_type_str.as_str() {
-        "News" => AnnouncementType::News,
-        "Achievement" => AnnouncementType::Achievement,
-        "Meeting" => AnnouncementType::Meeting,
-        "CTFResult" => AnnouncementType::CTFResult,
-        "General" => AnnouncementType::General,
-        _ => AnnouncementType::General,
+    let uploads_dir = settings.server.uploads_path();
+    let mut submitted = SubmittedForm::read(&mut multipart, &uploads_dir).await;
+    let mut errors = submitted.read_errors();
+    let fields = submitted.validated(&mut errors, || {
+        AnnouncementFormValues::from_submitted(&submitted).fields(false)
+    });
+    let Some(fields) = fields.filter(|_| errors.is_empty()) else {
+        submitted.discard_image(&uploads_dir).await;
+        return partials::admin_alert("error", &errors.join(". "), false).into_response();
     };
 
     // Determine final image_url: new upload > remove > keep existing.
     // Capture the old URL so we can delete it from disk after save.
     let old_image = existing.image_url.clone();
-    let image_url = if new_image_url.is_some() {
-        new_image_url
-    } else if remove_image {
-        None
-    } else {
-        old_image.clone()
+    let image_url = match submitted.image_url() {
+        Some(uploaded) => Some(uploaded.to_string()),
+        None if submitted.checked("remove_image") => None,
+        None => old_image.clone(),
     };
-    let image_to_delete = if image_url != old_image {
-        old_image
-    } else {
-        None
-    };
-
-    let scheduled_publish_at = parse_scheduled_publish_at(&scheduled_publish_at_str);
-    // Re-freeze the schedule's zone from the current org setting on each
-    // submission (the edit form re-submits the schedule wall-clock too).
-    let scheduled_publish_timezone = settings_service.org_timezone().await.name().to_string();
+    let image_to_delete = old_image.filter(|old| image_url.as_ref() != Some(old));
 
     let input = UpdateAnnouncementInput {
-        title,
-        content,
-        announcement_type,
+        title: fields.title,
+        content: fields.content,
+        announcement_type: fields.announcement_type,
         announcement_type_id: existing.announcement_type_id,
-        is_public,
-        featured,
+        is_public: fields.is_public,
+        featured: fields.featured,
         image_url,
-        scheduled_publish_at,
-        scheduled_publish_timezone,
+        scheduled_publish_at: fields.scheduled_publish_at,
+        // Re-freeze the schedule's zone from the current org setting on
+        // each submission (the edit form re-submits the schedule
+        // wall-clock too).
+        scheduled_publish_timezone: settings_service.org_timezone().await.name().to_string(),
     };
 
     match announcement_admin_service
         .update(current_user.member.id, id, input)
         .await
     {
-        Ok((_, public_site)) => {
-            crate::web::uploads::delete_if_upload(
-                &settings.server.uploads_path(),
-                image_to_delete.as_deref(),
-            )
-            .await;
+        Ok((updated, public_site)) => {
+            crate::web::uploads::delete_if_upload(&uploads_dir, image_to_delete.as_deref()).await;
+            let mut msg = format!(
+                "Announcement updated successfully. {}",
+                visibility_notice(&updated, "This is a").text
+            );
             // When the edit withdrew the announcement from the public
             // API, the admin is told plainly whether the public site
             // kept up, and where to retry when it did not.
-            match public_site.admin_note() {
-                Some(note) => partials::admin_alert(
-                    if public_site.is_failed() {
-                        "warning"
-                    } else {
-                        "success"
-                    },
-                    &format!("Announcement updated successfully. {}", note),
-                    false,
-                )
-                .into_response(),
-                None => axum::response::Html(r#"<div class="px-4 py-3 bg-green-100 text-green-800 rounded-md text-sm">Announcement updated successfully</div>"#.to_string()).into_response(),
+            if let Some(note) = public_site.admin_note() {
+                msg.push(' ');
+                msg.push_str(&note);
             }
+            let level = if public_site.is_failed() {
+                "warning"
+            } else {
+                "success"
+            };
+            partials::admin_alert(level, &msg, false).into_response()
         }
-        Err(e) => partials::admin_alert(
-            "error",
-            &format!("Error updating announcement: {}", e),
-            false,
-        )
-        .into_response(),
+        Err(e) => {
+            submitted.discard_image(&uploads_dir).await;
+            partials::admin_alert(
+                "error",
+                &format!("Error updating announcement: {}", e),
+                false,
+            )
+            .into_response()
+        }
     }
 }
 
