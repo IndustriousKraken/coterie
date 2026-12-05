@@ -57,6 +57,10 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
     // of axum's 2MB extractor default the same way the admin image forms
     // do below — otherwise a form with an ordinary attachment could not
     // be read at all.
+    //
+    // Every route given this limit must also be listed in
+    // `middleware::security::UPLOAD_PATHS`: the CSRF layer runs above the
+    // router and holds any other multipart body to 1MB.
     let attachment_limit = DefaultBodyLimit::max(MULTIPART_BODY_LIMIT);
     let member_submission_routes = Router::new()
         .route("/submissions", get(submissions::submissions_page))

@@ -261,16 +261,20 @@ pub async fn csrf_protect_unless_exempt(
         return validate_form_body(state, session_id, request, next).await;
     }
     if content_type.starts_with("multipart/form-data") {
-        return validate_multipart_body(state, session_id, &content_type, request, next).await;
+        return validate_multipart_body(state, session_id, &content_type, &path, request, next)
+            .await;
     }
     // JSON / missing / other — expected to bring the header.
     Err(AppError::Forbidden)
 }
 
-/// Form-urlencoded body path. Buffer body, deserialize the
-/// `csrf_token` field, validate, then hand bytes back to the handler.
-/// 1MB cap is way above any form we send (largest is a few KB of
-/// admin notes).
+/// Cap on a form body that carries no file: far above any form we send
+/// (the largest is a few KB of admin notes).
+const FORM_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Form-urlencoded body path. Buffer body (up to [`FORM_BODY_LIMIT`]),
+/// deserialize the `csrf_token` field, validate, then hand bytes back to
+/// the handler.
 async fn validate_form_body(
     state: AppState,
     session_id: String,
@@ -278,7 +282,7 @@ async fn validate_form_body(
     next: Next,
 ) -> Result<Response, AppError> {
     let (mut parts, body) = request.into_parts();
-    let bytes = to_bytes(body, 1024 * 1024)
+    let bytes = to_bytes(body, FORM_BODY_LIMIT)
         .await
         .map_err(|_| AppError::BadRequest("Request body too large".to_string()))?;
 
@@ -302,36 +306,80 @@ async fn validate_form_body(
     Ok(next.run(request).await)
 }
 
-/// Largest multipart form body accepted: the per-image size budget
-/// (10MB) plus headroom for the other fields. The CSRF layer buffers up
-/// to this much to find the token, and the image-upload routes raise
-/// axum's 2MB extractor default to the same figure — with the default
-/// left in place the handler could not read a single field of a form
-/// carrying an ordinary phone photo.
+/// Largest multipart form body accepted on an upload route: the
+/// per-file size budget (10MB) plus headroom for the other fields. The
+/// CSRF layer buffers up to this much to find the token, and the upload
+/// routes raise axum's 2MB extractor default to the same figure — with
+/// the default left in place the handler could not read a single field
+/// of a form carrying an ordinary phone photo.
 pub const MULTIPART_BODY_LIMIT: usize = 12 * 1024 * 1024;
 
-/// Multipart body path. The admin event/announcement create+update
-/// forms post `multipart/form-data` because they include image
-/// uploads. Templates emit `csrf_token` as the first field, so we
-/// stream the body through `multer`, stop after we find it, and then
-/// reconstruct the request from the buffered bytes for the handler
-/// to re-parse. Capped at [`MULTIPART_BODY_LIMIT`]; a larger body is
-/// answered by [`upload_too_large`].
+/// The routes whose forms carry a file. These, and only these, are
+/// buffered up to [`MULTIPART_BODY_LIMIT`]; a multipart body posted
+/// anywhere else is held to [`FORM_BODY_LIMIT`].
 ///
-/// Reaching this code path requires a valid session cookie (checked
-/// in the caller), so the buffering DoS surface is admin-only.
+/// Must list exactly the routes that `web/portal/mod.rs` layers with
+/// `DefaultBodyLimit::max(MULTIPART_BODY_LIMIT)`. This layer sits above
+/// the router, so it cannot read that off the matched route — the same
+/// reason [`CSRF_EXEMPT_PATHS`] spells its paths out.
+pub const UPLOAD_PATHS: &[&str] = &[
+    "/portal/submissions",
+    "/portal/submissions/:id/update",
+    "/portal/admin/events/new",
+    "/portal/admin/events/drafts/:id",
+    "/portal/admin/events/:id/update",
+    "/portal/admin/announcements/new",
+    "/portal/admin/announcements/drafts/:id",
+    "/portal/admin/announcements/:id/update",
+];
+
+fn is_upload_path(path: &str) -> bool {
+    UPLOAD_PATHS
+        .iter()
+        .any(|pattern| path_matches(pattern, path))
+}
+
+/// Multipart body path, for a plain (non-HTMX) form post that carries
+/// its token as a field rather than in `X-CSRF-Token`. Templates emit
+/// `csrf_token` as the first field, so we stream the buffered body
+/// through `multer`, stop after we find it, and then reconstruct the
+/// request from the buffered bytes for the handler to re-parse.
+///
+/// How much is buffered depends on the route: [`MULTIPART_BODY_LIMIT`]
+/// on [`UPLOAD_PATHS`], where a larger body is answered by
+/// [`upload_too_large`], and [`FORM_BODY_LIMIT`] everywhere else.
+///
+/// This runs before routing and before any admin gate: all it takes to
+/// get here is a valid session cookie, of any member in any status. The
+/// limits above are therefore what one member can make the server hold
+/// per request, which is why the large one is not the default.
 async fn validate_multipart_body(
     state: AppState,
     session_id: String,
     content_type: &str,
+    path: &str,
     request: Request,
     next: Next,
 ) -> Result<Response, AppError> {
     let boundary = multer::parse_boundary(content_type).map_err(|_| AppError::Forbidden)?;
 
     let (mut parts, body) = request.into_parts();
-    let Some(bytes) = read_within_limit(body, &parts.headers, MULTIPART_BODY_LIMIT).await? else {
-        return upload_too_large(&parts.headers);
+    let bytes = if is_upload_path(path) {
+        let read = read_within_limit(
+            body,
+            &parts.headers,
+            MULTIPART_BODY_LIMIT,
+            OVERSIZE_DRAIN_LIMIT,
+        )
+        .await?;
+        match read {
+            Some(bytes) => bytes,
+            None => return upload_too_large(&parts.headers),
+        }
+    } else {
+        read_within_limit(body, &parts.headers, FORM_BODY_LIMIT, 0)
+            .await?
+            .ok_or_else(|| AppError::BadRequest("Request body too large".to_string()))?
     };
 
     // Bytes is reference-counted, so cloning to feed `multer` is cheap.
@@ -366,7 +414,7 @@ async fn validate_multipart_body(
     Ok(next.run(request).await)
 }
 
-/// How much of an over-limit body is read and thrown away so the
+/// How much of an over-limit upload is read and thrown away so the
 /// response can be delivered. See [`read_within_limit`].
 const OVERSIZE_DRAIN_LIMIT: usize = 8 * MULTIPART_BODY_LIMIT;
 
@@ -376,15 +424,19 @@ const OVERSIZE_DRAIN_LIMIT: usize = 8 * MULTIPART_BODY_LIMIT;
 /// sending it, and a server that answers and stops reading resets the
 /// connection under that upload: the browser then shows its own
 /// "connection was reset" page and never the answer. So the rest is
-/// read and discarded — unbuffered, and only up to
-/// [`OVERSIZE_DRAIN_LIMIT`], beyond which the reset is accepted.
+/// read and discarded — unbuffered, and only until `drain_limit` bytes
+/// have been read in all, beyond which the reset is accepted. A
+/// `drain_limit` of 0 drains nothing.
 ///
 /// A declared `Content-Length` over the limit skips the buffering
-/// altogether.
+/// altogether. It is never used to size the buffer: the buffer grows
+/// with what has actually arrived, so a request that declares a large
+/// body and then sends nothing holds nothing.
 async fn read_within_limit(
     body: Body,
     headers: &HeaderMap,
     limit: usize,
+    drain_limit: usize,
 ) -> Result<Option<Bytes>, AppError> {
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -393,9 +445,12 @@ async fn read_within_limit(
     let mut within_limit = declared.is_none_or(|length| length <= limit);
 
     let mut stream = body.into_data_stream();
-    let mut buffered = Vec::with_capacity(declared.filter(|_| within_limit).unwrap_or(0));
+    let mut buffered = Vec::new();
     let mut read = 0usize;
-    while let Some(chunk) = stream.next().await {
+    while within_limit || read < drain_limit {
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
         let chunk = chunk
             .map_err(|_| AppError::BadRequest("Request body could not be read".to_string()))?;
         read = read.saturating_add(chunk.len());
@@ -405,8 +460,6 @@ async fn read_within_limit(
         }
         if within_limit {
             buffered.extend_from_slice(&chunk);
-        } else if read > OVERSIZE_DRAIN_LIMIT {
-            break;
         }
     }
     Ok(within_limit.then(|| Bytes::from(buffered)))
@@ -456,6 +509,7 @@ fn upload_too_large(headers: &HeaderMap) -> Result<Response, AppError> {
 #[cfg(test)]
 mod oversize_tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn chunked(chunks: usize, chunk_len: usize) -> Body {
         let chunks = (0..chunks).map(move |_| Ok::<_, std::io::Error>(vec![b'x'; chunk_len]));
@@ -471,7 +525,7 @@ mod oversize_tests {
     #[tokio::test]
     async fn a_body_within_the_limit_is_returned_whole() {
         for headers in [HeaderMap::new(), declared(40)] {
-            let bytes = read_within_limit(chunked(4, 10), &headers, 40)
+            let bytes = read_within_limit(chunked(4, 10), &headers, 40, 400)
                 .await
                 .unwrap()
                 .expect("within the limit");
@@ -483,10 +537,82 @@ mod oversize_tests {
     async fn a_body_over_the_limit_is_refused_whether_or_not_it_says_so() {
         // Undeclared, declared honestly, and declared small but long.
         for headers in [HeaderMap::new(), declared(50), declared(10)] {
-            let read = read_within_limit(chunked(5, 10), &headers, 40)
+            let read = read_within_limit(chunked(5, 10), &headers, 40, 400)
                 .await
                 .unwrap();
             assert!(read.is_none());
+        }
+    }
+
+    /// A body stream that counts how many chunks were pulled from it.
+    fn counted(chunks: usize, chunk_len: usize) -> (Body, std::sync::Arc<AtomicUsize>) {
+        let pulled = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = pulled.clone();
+        let chunks = (0..chunks).map(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(vec![b'x'; chunk_len])
+        });
+        (
+            Body::from_stream(futures_util::stream::iter(chunks)),
+            pulled,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_over_limit_body_is_drained_only_as_far_as_the_drain_limit() {
+        let (body, pulled) = counted(100, 10);
+        let read = read_within_limit(body, &HeaderMap::new(), 40, 200)
+            .await
+            .unwrap();
+        assert!(read.is_none());
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            20,
+            "stops at the drain limit"
+        );
+
+        // With nothing to drain, reading stops at the chunk that crossed
+        // the limit.
+        let (body, pulled) = counted(100, 10);
+        let read = read_within_limit(body, &HeaderMap::new(), 40, 0)
+            .await
+            .unwrap();
+        assert!(read.is_none());
+        assert_eq!(pulled.load(Ordering::SeqCst), 5);
+
+        // A body that declares itself over the limit is not read at all.
+        let (body, pulled) = counted(100, 10);
+        let read = read_within_limit(body, &declared(1000), 40, 0)
+            .await
+            .unwrap();
+        assert!(read.is_none());
+        assert_eq!(pulled.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn only_the_upload_routes_get_the_large_limit() {
+        for path in [
+            "/portal/submissions",
+            "/portal/submissions/7b1c/update",
+            "/portal/admin/events/new",
+            "/portal/admin/events/drafts/7b1c",
+            "/portal/admin/events/7b1c/update",
+            "/portal/admin/announcements/new",
+            "/portal/admin/announcements/drafts/7b1c",
+            "/portal/admin/announcements/7b1c/update",
+        ] {
+            assert!(is_upload_path(path), "{path}");
+        }
+        for path in [
+            "/portal/anything",
+            "/portal/profile",
+            "/portal/submissions/7b1c/withdraw",
+            "/portal/admin/events/7b1c/delete",
+            "/portal/admin/members/import",
+            "/portal/admin/settings",
+            "/logout",
+        ] {
+            assert!(!is_upload_path(path), "{path}");
         }
     }
 
@@ -496,7 +622,7 @@ mod oversize_tests {
             Ok(vec![b'x'; 10]),
             Err(std::io::Error::other("connection lost")),
         ]));
-        let read = read_within_limit(broken, &HeaderMap::new(), 40).await;
+        let read = read_within_limit(broken, &HeaderMap::new(), 40, 400).await;
         assert!(matches!(read, Err(AppError::BadRequest(_))));
     }
 

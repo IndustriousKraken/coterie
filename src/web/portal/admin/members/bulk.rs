@@ -200,9 +200,9 @@ fn build_filter_summary(q: &AdminMembersQuery) -> String {
 /// 5 MB. Matches the cap documented in the `bulk-member-csv-import`
 /// capability spec — large enough for ~50k typical rows, small enough
 /// that an admin can't accidentally OOM the server with a malformed
-/// file. The application-level CSRF middleware already buffers up to
-/// 12 MB for multipart bodies, so we re-check the size at the file
-/// field level too rather than trusting the outer cap.
+/// file. Checked at the file field level rather than trusting an outer
+/// cap: the form posts its CSRF token in a header, so the CSRF layer
+/// never buffers (or bounds) this body.
 const IMPORT_FILE_MAX_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Template)]
