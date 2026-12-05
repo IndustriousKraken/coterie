@@ -42,11 +42,21 @@ pub struct ChargeSavedCardRequest {
 
 pub async fn checkout_api(
     State(settings): State<Arc<Settings>>,
+    State(money_limiter): State<MoneyLimiter>,
     State(stripe_client): State<Option<Arc<StripeClient>>>,
     State(membership_type_service): State<Arc<MembershipTypeService>>,
     Extension(current_user): Extension<CurrentUser>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<CheckoutRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+    let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
+    if !money_limiter
+        .0
+        .check_and_record(ip, "portal.checkout_session")
+    {
+        return Err(AppError::TooManyRequests);
+    }
+
     let stripe_client = stripe_client.as_ref().ok_or_else(|| {
         AppError::ServiceUnavailable("Payment processing is not configured".to_string())
     })?;
