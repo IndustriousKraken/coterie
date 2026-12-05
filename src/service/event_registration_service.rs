@@ -31,10 +31,15 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
-    domain::{Attendee, Event, Member, MemberStatus, PaymentStatus, StripeRef, MAX_PAYMENT_CENTS},
+    domain::{
+        AttendanceStatus, Attendee, Event, EventSeries, Member, MemberStatus, PaymentStatus,
+        StripeRef, MAX_PAYMENT_CENTS,
+    },
     error::{AppError, Result},
     payments::StripeHandle,
-    repository::{EventRepository, PaymentRepository},
+    repository::{
+        EventRepository, EventSeriesRepository, PaymentRepository, SeriesEnrollmentRepository,
+    },
 };
 
 /// Longest guest name / email accepted on the public endpoint. Mirrors
@@ -56,6 +61,8 @@ pub enum RegistrationOutcome {
 
 pub struct EventRegistrationService {
     event_repo: Arc<dyn EventRepository>,
+    series_repo: Arc<dyn EventSeriesRepository>,
+    enrollment_repo: Arc<dyn SeriesEnrollmentRepository>,
     payment_repo: Arc<dyn PaymentRepository>,
     /// Read `current()` per call so a portal key rotation reaches this
     /// path without a restart, same as every other money path.
@@ -66,12 +73,16 @@ pub struct EventRegistrationService {
 impl EventRegistrationService {
     pub fn new(
         event_repo: Arc<dyn EventRepository>,
+        series_repo: Arc<dyn EventSeriesRepository>,
+        enrollment_repo: Arc<dyn SeriesEnrollmentRepository>,
         payment_repo: Arc<dyn PaymentRepository>,
         stripe_handle: Arc<StripeHandle>,
         base_url: String,
     ) -> Self {
         Self {
             event_repo,
+            series_repo,
+            enrollment_repo,
             payment_repo,
             stripe_handle,
             base_url,
@@ -91,6 +102,19 @@ impl EventRegistrationService {
         }
 
         let attendee = Attendee::Member(member.id);
+
+        if let Some(series) = self.series_of(event).await? {
+            if series.is_paid_class() {
+                let enrollment = self.enrollment_repo.find(series.id, &attendee).await?;
+                if enrollment.map(|e| e.status) != Some(AttendanceStatus::Registered) {
+                    return Err(pass_required());
+                }
+                self.event_repo
+                    .register_attendance(event.id, &attendee)
+                    .await?;
+                return Ok(RegistrationOutcome::Registered);
+            }
+        }
 
         // Free event: today's behavior, untouched. No payment row, no
         // session, capacity still advisory.
@@ -126,12 +150,33 @@ impl EventRegistrationService {
     ) -> Result<RegistrationOutcome> {
         let attendee = guest_attendee(name, email)?;
 
+        // A guest pass holder is already seated on every session, so the
+        // per-session door has nothing to offer them; answering the same
+        // for every address keeps it from saying who holds a pass.
+        if self
+            .series_of(event)
+            .await?
+            .is_some_and(|series| series.is_paid_for_guests())
+        {
+            return Err(pass_required());
+        }
+
         if !event.is_paid_for_guests() {
             return self.register_free_guest(event, &attendee).await;
         }
 
         self.hold_and_charge(event, &attendee, event.guest_price_cents)
             .await
+    }
+
+    /// The class `event` is a session of, if any. A class sold by pass is
+    /// bought once, at series scope: the pass is the registration,
+    /// whatever the session's own price says.
+    async fn series_of(&self, event: &Event) -> Result<Option<EventSeries>> {
+        match event.series_id {
+            Some(series_id) => self.series_repo.find_by_id(series_id).await,
+            None => Ok(None),
+        }
     }
 
     /// Free public registration: claim the seat through the capacity
@@ -148,8 +193,6 @@ impl EventRegistrationService {
         event: &Event,
         attendee: &Attendee,
     ) -> Result<RegistrationOutcome> {
-        use crate::domain::AttendanceStatus;
-
         // Re-submitting returns the existing seat rather than resetting
         // it — claiming again would drop a confirmed seat back to
         // `PendingPayment` and hand out a second confirmation.
@@ -334,6 +377,12 @@ impl EventRegistrationService {
             .ok()?;
         session.is_open.then_some(session.url).flatten()
     }
+}
+
+fn pass_required() -> AppError {
+    AppError::BadRequest(
+        "This session is part of a class. Enroll in the class to attend.".to_string(),
+    )
 }
 
 /// Validate and bound a guest identity at the boundary, before it

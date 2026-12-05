@@ -175,6 +175,10 @@ async fn build_harness() -> Harness {
 
     let registration = Arc::new(EventRegistrationService::new(
         event_repo.clone(),
+        Arc::new(coterie::repository::SqliteEventSeriesRepository::new(
+            pool.clone(),
+        )),
+        enrollment_repo.clone(),
         payment_repo.clone(),
         stripe_handle,
         "http://localhost:3000".to_string(),

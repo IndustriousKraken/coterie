@@ -116,10 +116,7 @@ pub async fn events_list_api(
     let mut html = String::new();
     html.push_str(r#"<div class="space-y-4">"#);
 
-    // One lookup per series, not per occurrence: a six-week class shows up
-    // six times in this list and its pass price is the same every time.
-    let mut class_cache: std::collections::HashMap<Uuid, Option<ClassOffer>> =
-        std::collections::HashMap::new();
+    let mut class_offers = ClassOffers::new(series_repo, enrollment_repo);
 
     for event in filtered_events {
         let is_past = !event.is_upcoming(now);
@@ -143,51 +140,12 @@ pub async fn events_list_api(
             .ok()
             .flatten();
 
-        // A paid class is bought once, at series scope, so this occurrence
-        // offers an enroll control instead of a per-night RSVP. The two
-        // never both apply: the class pass IS the registration.
-        let class_offer = match event.series_id {
-            Some(series_id) if !is_past => {
-                let offer = match class_cache.get(&series_id) {
-                    Some(cached) => cached.clone(),
-                    None => {
-                        let fresh = match series_repo.find_by_id(series_id).await.ok().flatten() {
-                            Some(series) if series.is_paid_class() => Some(ClassOffer {
-                                price_cents: series.member_price_cents,
-                                enrolled: matches!(
-                                    enrollment_repo
-                                        .find(series_id, &Attendee::Member(member_id))
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .map(|e| e.status),
-                                    Some(AttendanceStatus::Registered)
-                                        | Some(AttendanceStatus::PendingPayment)
-                                ),
-                            }),
-                            _ => None,
-                        };
-                        class_cache.insert(series_id, fresh.clone());
-                        fresh
-                    }
-                };
-                offer.map(|o| (series_id, o))
-            }
-            _ => None,
-        };
-
-        let rsvp_button = match (&class_offer, is_past) {
-            (_, true) => String::new(),
-            (Some((series_id, offer)), _) => render_class_enroll_button(
-                &series_id.to_string(),
-                offer.price_cents,
-                offer.enrolled,
-            ),
-            (None, _) => render_rsvp_button(
-                &event.id.to_string(),
-                rsvp_status.as_ref(),
-                event.member_price_cents,
-            ),
+        let rsvp_button = if is_past {
+            String::new()
+        } else {
+            class_offers
+                .control(&event, member_id, rsvp_status.as_ref())
+                .await
         };
 
         let image_html = event.image_url.as_ref().map(|url| {
@@ -244,13 +202,87 @@ pub async fn events_list_api(
 }
 
 /// What a paid class costs this member, and whether they already hold a
-/// pass. Cached per series while rendering the list.
+/// pass.
 #[derive(Clone)]
 struct ClassOffer {
     price_cents: i64,
     /// True for a confirmed OR in-flight enrollment — both mean "don't
     /// offer to sell them the class again".
     enrolled: bool,
+}
+
+/// Picks the control an upcoming event offers a member, for every surface
+/// that lists events. A paid class is bought once, at series scope, so its
+/// occurrences offer an enroll control instead of a per-night RSVP. The
+/// two never both apply: the class pass IS the registration.
+///
+/// One lookup per series, not per occurrence: a six-week class shows up
+/// six times in a list and its pass price is the same every time.
+pub(crate) struct ClassOffers {
+    series_repo: Arc<dyn EventSeriesRepository>,
+    enrollment_repo: Arc<dyn SeriesEnrollmentRepository>,
+    cache: std::collections::HashMap<Uuid, Option<ClassOffer>>,
+}
+
+impl ClassOffers {
+    pub(crate) fn new(
+        series_repo: Arc<dyn EventSeriesRepository>,
+        enrollment_repo: Arc<dyn SeriesEnrollmentRepository>,
+    ) -> Self {
+        Self {
+            series_repo,
+            enrollment_repo,
+            cache: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) async fn control(
+        &mut self,
+        event: &crate::domain::Event,
+        member_id: Uuid,
+        rsvp_status: Option<&AttendanceStatus>,
+    ) -> String {
+        let offer = match event.series_id {
+            Some(series_id) => self
+                .offer(series_id, member_id)
+                .await
+                .map(|o| (series_id, o)),
+            None => None,
+        };
+        match offer {
+            Some((series_id, offer)) => render_class_enroll_button(
+                &series_id.to_string(),
+                offer.price_cents,
+                offer.enrolled,
+            ),
+            None => {
+                render_rsvp_button(&event.id.to_string(), rsvp_status, event.member_price_cents)
+            }
+        }
+    }
+
+    async fn offer(&mut self, series_id: Uuid, member_id: Uuid) -> Option<ClassOffer> {
+        if let Some(cached) = self.cache.get(&series_id) {
+            return cached.clone();
+        }
+        let fresh = match self.series_repo.find_by_id(series_id).await.ok().flatten() {
+            Some(series) if series.is_paid_class() => Some(ClassOffer {
+                price_cents: series.member_price_cents,
+                enrolled: matches!(
+                    self.enrollment_repo
+                        .find(series_id, &Attendee::Member(member_id))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|e| e.status),
+                    Some(AttendanceStatus::Registered) | Some(AttendanceStatus::PendingPayment)
+                ),
+            }),
+            _ => None,
+        };
+        self.cache.insert(series_id, fresh.clone());
+        fresh
+    }
 }
 
 /// The enroll control for one occurrence of a paid class. The label names
@@ -964,6 +996,12 @@ mod tests {
 
         let registration = Arc::new(EventRegistrationService::new(
             event_repo.clone(),
+            Arc::new(crate::repository::SqliteEventSeriesRepository::new(
+                pool.clone(),
+            )),
+            Arc::new(crate::repository::SqliteSeriesEnrollmentRepository::new(
+                pool.clone(),
+            )),
             Arc::new(crate::repository::SqlitePaymentRepository::new(
                 pool.clone(),
             )),

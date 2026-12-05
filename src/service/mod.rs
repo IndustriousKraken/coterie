@@ -241,6 +241,8 @@ impl ServiceContext {
 
         let event_registration_service = Arc::new(EventRegistrationService::new(
             event_repo.clone(),
+            event_series_repo.clone(),
+            series_enrollment_repo.clone(),
             payment_repo.clone(),
             stripe_handle.clone(),
             base_url.clone(),
