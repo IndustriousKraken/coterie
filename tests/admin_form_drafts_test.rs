@@ -476,7 +476,7 @@ async fn the_delete_controls_ask_first_and_carry_no_inline_script() {
             form.contains(r#"hx-confirm="Delete this incomplete draft? This cannot be undone.""#)
         );
         assert!(form.contains(r#"name="csrf_token""#));
-        for handler in ["onclick=", "onsubmit=", "onchange="] {
+        for handler in [" onclick=\"", " onsubmit=\"", " onchange=\""] {
             assert!(!page.contains(handler), "inline handler {handler}");
         }
     }

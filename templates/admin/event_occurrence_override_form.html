@@ -12,7 +12,6 @@
               hx-target="#occurrence-{{ occurrence_index }}"
               hx-swap="outerHTML"
               hx-encoding="multipart/form-data"
-              hx-on::after-request="if(event.detail.successful){document.getElementById('override-modal').innerHTML='';}"
               class="p-6 space-y-4">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 

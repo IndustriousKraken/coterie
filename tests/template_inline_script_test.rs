@@ -26,15 +26,9 @@ use tower::ServiceExt;
 mod common;
 use common::{build_app_state, fresh_pool};
 
-/// The one known offender, in a template this change was not allowed to
-/// edit: `(file, attribute)`. It is dead under the CSP — the modal is
-/// closed by `data-clear-on-success` on its container instead — and
-/// should simply be deleted by whoever next touches that file. Do not
-/// add to this list; use a data attribute and `static/js/actions.js`.
-const KNOWN_DEAD_HANDLERS: &[(&str, &str)] = &[(
-    "templates/admin/event_occurrence_override_form.html",
-    "hx-on::after-request",
-)];
+/// Nothing is exempt. Do not add to this list; use a data attribute and
+/// `static/js/actions.js`.
+const KNOWN_DEAD_HANDLERS: &[(&str, &str)] = &[];
 
 fn files_under(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read dir") {

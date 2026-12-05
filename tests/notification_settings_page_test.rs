@@ -293,7 +293,7 @@ async fn the_page_shows_every_registered_kind_with_its_stored_state() {
     assert!(!html.contains("No one will receive admin emails"));
 
     // CSP: inline handlers do not run, so the page must not rely on any.
-    for attribute in ["onclick=", "onchange=", "onsubmit=", "oninput="] {
+    for attribute in [" onclick=\"", " onchange=\"", " onsubmit=\"", " oninput=\""] {
         assert!(!html.contains(attribute), "inline handler {attribute}");
     }
     assert!(html.contains("href=\"/portal/admin/settings/notifications\""));

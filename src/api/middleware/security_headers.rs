@@ -73,7 +73,7 @@ pub async fn security_headers(
          style-src 'self' 'unsafe-inline'; \
          img-src 'self' data:; \
          connect-src 'self' https://api.stripe.com; \
-         frame-src https://js.stripe.com; \
+         frame-src https://js.stripe.com https://hooks.stripe.com https://challenges.cloudflare.com; \
          frame-ancestors 'none'; \
          object-src 'none'; \
          base-uri 'self'",
