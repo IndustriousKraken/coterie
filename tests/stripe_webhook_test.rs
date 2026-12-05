@@ -99,6 +99,9 @@ struct Harness {
     billing: BillingService,
     pool: SqlitePool,
     recorded_events: Arc<Mutex<Vec<IntegrationEvent>>>,
+    /// Kept so a test can `flush()` notifications that are delivered on
+    /// the background worker before asserting on `recorded_events`.
+    integrations: Arc<IntegrationManager>,
 }
 
 async fn build_harness() -> Harness {
@@ -171,7 +174,7 @@ async fn build_harness() -> Harness {
         mt_service,
         settings,
         email_sender,
-        integrations,
+        integrations.clone(),
         billing_stripe_handle,
         "http://localhost:3000".to_string(),
         pool.clone(),
@@ -184,7 +187,27 @@ async fn build_harness() -> Harness {
         billing,
         pool,
         recorded_events,
+        integrations,
     }
+}
+
+/// Every donation-received admin notification dispatched so far, as
+/// (subject, body). Waits for the background worker first.
+async fn donation_alerts(h: &Harness) -> Vec<(String, String)> {
+    h.integrations.flush().await;
+    h.recorded_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            IntegrationEvent::AdminAlert {
+                kind: coterie::domain::NotificationKind::DonationReceived,
+                subject,
+                body,
+            } => Some((subject.clone(), body.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Insert a member, attach the seeded "member" membership_type so dues
@@ -780,6 +803,111 @@ async fn public_donation_checkout_completion_marks_payment_completed() {
             .await
             .expect("query stripe_payment_id");
     assert_eq!(stripe_id.as_deref(), Some("pi_public_donation"));
+
+    // Admins are told once, with the amount, the donor and the campaign.
+    let alerts = donation_alerts(&h).await;
+    assert_eq!(alerts.len(), 1, "one donation notification: {alerts:?}");
+    let (subject, body) = &alerts[0];
+    assert_eq!(subject, "Donation received: $25.00 USD");
+    assert!(body.contains("Anonymous Donor (donor@example.com), public donor"));
+    assert!(body.contains("Campaign: General donation"));
+
+    // Stripe redelivers the same event (and the PaymentIntent webhook
+    // for the same charge arrives too): the row is already Completed,
+    // so nobody wins the flip again and nobody is notified again.
+    let replay = build_checkout_session(
+        session_id,
+        Some("pi_public_donation"),
+        json!({
+            "payment_type": "donation",
+            "public_donation": "1",
+            "donor_email": "donor@example.com",
+        }),
+        5000,
+    );
+    h.dispatcher
+        .dispatch_checkout_session_completed(replay, &h.billing)
+        .await
+        .expect("replay ok");
+    let intent = build_payment_intent(
+        "pi_public_donation",
+        25_00,
+        json!({ "payment_id": payment_id.to_string() }),
+    );
+    h.dispatcher
+        .dispatch_payment_intent_succeeded(intent, &h.billing)
+        .await
+        .expect("pi.succeeded ok");
+    assert_eq!(
+        donation_alerts(&h).await.len(),
+        1,
+        "a webhook retry or a second completion path must not notify again"
+    );
+}
+
+/// The PaymentIntent webhook can be the path that completes a member's
+/// saved-card donation (the request that charged the card died before
+/// flipping the row). It notifies admins, names the member and the
+/// campaign, and a redelivery does not repeat it.
+#[tokio::test]
+async fn member_donation_completed_by_payment_intent_notifies_admins_once() {
+    let h = build_harness().await;
+    let member_id = insert_member(&h.pool, None, BillingMode::Manual).await;
+    let campaign_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO donation_campaigns (id, name, slug, is_active, created_at, updated_at) \
+         VALUES (?, 'Roof Fund', 'roof-fund', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+    )
+    .bind(campaign_id.to_string())
+    .execute(&h.pool)
+    .await
+    .expect("insert campaign");
+
+    let payment_id = Uuid::new_v4();
+    insert_pending_payment(
+        &h.pool,
+        Payment {
+            id: payment_id,
+            payer: Payer::Member(member_id),
+            amount_cents: 40_00,
+            currency: "USD".to_string(),
+            status: PaymentStatus::Pending,
+            payment_method: PaymentMethod::Stripe,
+            external_id: None,
+            description: "Donation to Roof Fund".to_string(),
+            kind: PaymentKind::Donation {
+                campaign_id: Some(campaign_id),
+            },
+            paid_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        },
+    )
+    .await;
+
+    for _ in 0..2 {
+        let intent = build_payment_intent(
+            "pi_member_donation",
+            40_00,
+            json!({
+                "payment_id": payment_id.to_string(),
+                "member_id": member_id.to_string(),
+            }),
+        );
+        h.dispatcher
+            .dispatch_payment_intent_succeeded(intent, &h.billing)
+            .await
+            .expect("pi.succeeded ok");
+    }
+
+    assert_eq!(payment_status(&h.pool, payment_id).await, "Completed");
+    let alerts = donation_alerts(&h).await;
+    assert_eq!(alerts.len(), 1, "exactly one notification: {alerts:?}");
+    let (subject, body) = &alerts[0];
+    assert_eq!(subject, "Donation received: $40.00 USD");
+    assert!(body.contains("Test Member ("), "names the member: {body}");
+    assert!(body.contains("), member"));
+    assert!(body.contains("Campaign: Roof Fund"));
 }
 
 // ---------------------------------------------------------------------

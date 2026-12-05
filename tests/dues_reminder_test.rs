@@ -387,3 +387,59 @@ async fn reminder_is_idempotent_within_cycle() {
         "no additional email recorded on the idempotent second run"
     );
 }
+
+// ---------------------------------------------------------------------
+// Notification-settings switch: off sends nothing and stamps nothing
+// ---------------------------------------------------------------------
+
+async fn set_dues_reminder_toggle(pool: &SqlitePool, on: bool) {
+    sqlx::query(
+        "UPDATE app_settings SET value = ? WHERE key = 'notifications.dues_reminder.email'",
+    )
+    .bind(if on { "true" } else { "false" })
+    .execute(pool)
+    .await
+    .expect("set dues reminder toggle");
+}
+
+/// While the dues reminder is switched off nothing is sent and — the
+/// part that matters — nobody is marked as reminded. Switching it back
+/// on sends the reminder that is still due, exactly once, and nothing
+/// for a member whose dues date passed while it was off.
+#[tokio::test]
+async fn disabled_dues_reminder_sends_nothing_and_does_not_mark_anyone_reminded() {
+    let h = build_harness().await;
+    let mt = mt_id_for_slug(&h.pool, "member").await;
+    let due_soon = seed_member(&h.pool, "manual", &mt).await;
+    set_dues_window(&h.pool, due_soon, 3).await;
+    let lapsed_meanwhile = seed_member(&h.pool, "manual", &mt).await;
+    set_dues_window(&h.pool, lapsed_meanwhile, -2).await;
+
+    set_dues_reminder_toggle(&h.pool, false).await;
+    for _ in 0..3 {
+        let sent = h.notifications.send_dues_reminders().await.expect("run");
+        assert_eq!(sent, 0, "a disabled reminder sends nothing");
+    }
+    assert!(recorded(&h.messages).is_empty());
+    assert!(
+        reminder_flag(&h.pool, due_soon).await.is_none(),
+        "a disabled run must not stamp dues_reminder_sent_at — that would \
+         suppress the reminder for the rest of the cycle once re-enabled"
+    );
+
+    set_dues_reminder_toggle(&h.pool, true).await;
+    let sent = h.notifications.send_dues_reminders().await.expect("run");
+    assert_eq!(
+        sent, 1,
+        "only the member still inside the window is reminded"
+    );
+    assert!(reminder_flag(&h.pool, due_soon).await.is_some());
+    assert!(reminder_flag(&h.pool, lapsed_meanwhile).await.is_none());
+
+    let again = h.notifications.send_dues_reminders().await.expect("run");
+    assert_eq!(
+        again, 0,
+        "re-enabling does not send the same reminder twice"
+    );
+    assert_eq!(recorded(&h.messages).len(), 1);
+}
