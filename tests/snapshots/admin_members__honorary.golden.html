@@ -18,6 +18,11 @@
     <!-- Alpine.js CSP build (no `Function()` so works without 'unsafe-eval'). -->
     <script nonce="__CSP_NONCE__" defer src="/static/js/alpine.min.js"></script>
 
+    <!-- data-confirm / data-action / data-sync-* behaviours. Inline
+         handler attributes (onclick=, onsubmit=) and hx-on:* cannot run
+         under the CSP, so templates declare these instead. -->
+    <script nonce="__CSP_NONCE__" defer src="/static/js/actions.js"></script>
+
     <!-- Alpine components. The CSP build forbids inline expressions
          (object literals, assignments, comparisons) in x-data/@click/etc.,
          so every component is registered here and templates reference only

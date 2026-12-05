@@ -60,8 +60,16 @@ fn boolean_setting_submits_exactly_one_setting_value_field() {
 #[test]
 fn toggle_syncs_the_hidden_input_not_itself() {
     let html = render_with_boolean_setting();
+    // Declared, not scripted inline: an `onchange=` attribute is refused
+    // by the CSP, which left the toggle moving while the hidden input —
+    // the value actually saved — never changed. `static/js/actions.js`
+    // writes the checkbox state into the form field named here.
     assert!(
-        html.contains("input[type=hidden][name=setting_value]"),
-        "the checkbox onchange must target the hidden input explicitly"
+        html.contains(r#"data-checked-into="setting_value""#),
+        "the checkbox must name the hidden input it syncs"
+    );
+    assert!(
+        !html.contains("onchange="),
+        "no inline handler: it never runs under the CSP"
     );
 }

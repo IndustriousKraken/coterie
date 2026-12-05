@@ -98,7 +98,7 @@
                             <form class="inline ml-3"
                                   method="POST"
                                   action="/portal/admin/finance/expenses/{{ r.id }}/delete"
-                                  onsubmit="return confirm('Delete this expense?');">
+                                  data-confirm="Delete this expense?">
                                 <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
                                 <button type="submit" class="text-red-600 hover:text-red-800">Delete</button>
                             </form>

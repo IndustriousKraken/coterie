@@ -60,7 +60,7 @@
                         </form>
                         {% endif %}
                         <form class="inline ml-3" method="POST" action="/portal/admin/finance/categories/{{ r.id }}/delete"
-                              onsubmit="return confirm('Delete this category? (Will fail if any expense references it — deactivate instead.)');">
+                              data-confirm="Delete this category? (Will fail if any expense references it — deactivate instead.)">
                             <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
                             <button type="submit" class="text-red-600 hover:text-red-800">Delete</button>
                         </form>

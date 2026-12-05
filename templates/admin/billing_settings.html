@@ -55,7 +55,7 @@
                     currently on a Stripe-managed subscription.
                 </p>
                 <form method="POST" action="/portal/admin/settings/billing/migrate-stripe-subs"
-                      onsubmit="return confirm('Migrate {{ stripe_subscription_count }} member(s) from Stripe-managed to Coterie-managed auto-renew? Stripe subscriptions will be cancelled and Coterie will own the schedule going forward.');">
+                      data-confirm="Migrate {{ stripe_subscription_count }} member(s) from Stripe-managed to Coterie-managed auto-renew? Stripe subscriptions will be cancelled and Coterie will own the schedule going forward.">
                     <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
                     <button type="submit"
                             class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-sm font-medium">
@@ -91,7 +91,7 @@
                 </p>
                 {% else %}
                 <form method="POST" action="/portal/admin/settings/billing/import-stripe-history"
-                      onsubmit="return confirm('Import historical Stripe charges and saved cards for all members with a Stripe customer? This is safe to run repeatedly — already-imported records are skipped.');">
+                      data-confirm="Import historical Stripe charges and saved cards for all members with a Stripe customer? This is safe to run repeatedly — already-imported records are skipped.">
                     <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
                     <button type="submit"
                             class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-sm font-medium">

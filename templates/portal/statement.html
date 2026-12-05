@@ -131,11 +131,12 @@
             .toolbar { display: none; }
         }
     </style>
+    <script nonce="__CSP_NONCE__" defer src="/static/js/actions.js"></script>
 </head>
 <body>
     <div class="toolbar">
         <a href="/portal/payments/receipts">&larr; Back to receipts</a>
-        <button onclick="window.print()">Print this statement</button>
+        <button type="button" data-action="print">Print this statement</button>
     </div>
 
     <div class="receipt">

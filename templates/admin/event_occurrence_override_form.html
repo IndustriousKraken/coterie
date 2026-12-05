@@ -4,7 +4,7 @@
             <h2 class="text-lg font-semibold text-gray-900">Edit occurrence #{{ occurrence_index }}</h2>
             <button type="button"
                     class="text-gray-400 hover:text-gray-700"
-                    onclick="document.getElementById('override-modal').innerHTML='';">
+                    data-action="clear" data-target="#override-modal">
                 &times;
             </button>
         </div>
@@ -91,7 +91,7 @@
             <div class="pt-4 border-t flex justify-end gap-2">
                 <button type="button"
                         class="px-4 py-2 text-sm text-gray-700 border border-gray-300 rounded-md"
-                        onclick="document.getElementById('override-modal').innerHTML='';">
+                        data-action="clear" data-target="#override-modal">
                     Cancel
                 </button>
                 <button type="submit"
