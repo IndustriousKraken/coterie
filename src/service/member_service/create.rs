@@ -6,12 +6,13 @@
 use uuid::Uuid;
 
 use crate::{
-    domain::{CreateMemberRequest, Member},
+    domain::{CreateMemberRequest, Member, NotificationChannel, NotificationKind},
     email::{
         self,
         templates::{WelcomeHtml, WelcomeText},
     },
     error::Result,
+    service::notification_service::policy,
 };
 
 use super::MemberService;
@@ -48,17 +49,21 @@ impl MemberService {
         Ok(member)
     }
 
-    /// Send the welcome email after admin-driven activate or create.
+    /// Send the welcome email after admin-driven activate or create,
+    /// unless welcome emails are switched off in notification settings.
     /// Pulls org name + Discord invite from settings.
     pub(super) async fn send_welcome_email(&self, member: &Member) -> Result<()> {
+        if !policy::channel_enabled(
+            &self.settings_service,
+            NotificationKind::WelcomeEmail,
+            NotificationChannel::Email,
+        )
+        .await
+        {
+            return Ok(());
+        }
         let portal_url = format!("{}/portal/dashboard", self.base_url.trim_end_matches('/'),);
-        let org_name = self
-            .settings_service
-            .get_value("org.name")
-            .await
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Coterie".to_string());
+        let org_name = self.settings_service.org_name().await;
 
         // Pull the Discord invite URL from settings if the operator has
         // configured one. None → the welcome email omits the Discord

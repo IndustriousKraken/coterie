@@ -44,6 +44,7 @@ impl WebhookDispatcher {
             );
             self.integration_manager
                 .handle_event(IntegrationEvent::AdminAlert {
+                    kind: crate::domain::NotificationKind::NonUsdInvoice,
                     subject: format!(
                         "Non-USD Stripe invoice received ({})",
                         currency_str.to_uppercase()

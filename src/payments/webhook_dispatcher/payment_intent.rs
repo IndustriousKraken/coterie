@@ -240,6 +240,10 @@ impl WebhookDispatcher {
                 payment_id,
                 payment.payer,
             );
+            billing_service
+                .notifications
+                .notify_donation_received(&payment)
+                .await;
         }
 
         Ok(())

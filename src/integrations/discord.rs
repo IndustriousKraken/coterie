@@ -14,12 +14,32 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 use crate::{
-    domain::{Member, MemberStatus},
+    domain::{Member, MemberStatus, NotificationChannel, NotificationTone},
     error::Result,
-    integrations::{discord_client::DiscordClient, Integration, IntegrationEvent},
+    integrations::{
+        discord_client::{DiscordClient, MessageTrust},
+        Integration, IntegrationEvent,
+    },
     repository::MemberRepository,
-    service::settings_service::{DbDiscordConfig, SettingsService},
+    service::{
+        notification_service::policy,
+        settings_service::{DbDiscordConfig, SettingsService},
+    },
 };
+
+/// The first reason admin alerts cannot be posted with this config, or
+/// `None` when everything needed is present.
+fn admin_alerts_gap(cfg: &DbDiscordConfig) -> Option<&'static str> {
+    if !cfg.enabled {
+        Some("the Discord integration is disabled")
+    } else if cfg.bot_token.is_empty() || cfg.guild_id.is_empty() {
+        Some("the Discord bot token or guild ID is not set")
+    } else if cfg.admin_alerts_channel_id.is_empty() {
+        Some("no admin alerts channel is set")
+    } else {
+        None
+    }
+}
 
 /// Summary returned by `reconcile_all`. Used to render an admin-facing
 /// confirmation message and to log the daily sweep.
@@ -89,11 +109,147 @@ pub struct DiscordIntegration {
     /// to build links in outgoing Discord messages so members can
     /// click through to events/announcements/payment pages.
     base_url: String,
+    /// Overrides Discord's API root. `None` in production.
+    api_base: Option<String>,
+}
+
+/// What became of an admin alert bound for the admin-alerts channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscordDelivery {
+    Sent,
+    /// Nothing was attempted, and why — a configuration gap, not a
+    /// failure.
+    NotConfigured(&'static str),
+    Failed(String),
+}
+
+/// Discord rejects message content over 2000 characters; stay under it
+/// with room for the truncation mark.
+const DISCORD_CONTENT_MAX_CHARS: usize = 1900;
+
+/// Make plain text render literally on Discord.
+///
+/// Admin alerts are composed as plain text and routinely carry values a
+/// member typed — a proposal title, a display name. Unescaped, that
+/// text could bold or hide parts of the alert, start a code block that
+/// swallows the rest, or dress a hostile URL as a masked link
+/// (`[Review here](https://…)`). Every character Discord's markdown
+/// gives meaning to is backslash-escaped, and `<` with it, which is
+/// what `<@user>`, `<@&role>`, `<#channel>` and `<https://…>` all need
+/// to start.
+///
+/// `@everyone` and `@here` are additionally broken with a zero-width
+/// space so they do not even render as mentions. That is cosmetic: the
+/// guarantee that nothing pings is `allowed_mentions` on the request
+/// (see `discord_client::message_payload`), not this function.
+pub fn escape_discord_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '*' | '_' | '~' | '`' | '|' | '[' | ']' | '<' | '>' | '#'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.replace("@everyone", "@\u{200B}everyone")
+        .replace("@here", "@\u{200B}here")
+}
+
+/// The Discord message for an admin alert: an icon by tone, the subject
+/// in bold, the body beneath — both escaped, the whole thing bounded.
+pub fn format_admin_alert(tone: NotificationTone, subject: &str, body: &str) -> String {
+    let icon = match tone {
+        NotificationTone::Alert => "⚠️",
+        NotificationTone::Info => "🔔",
+    };
+    let content = format!(
+        "{} **{}**\n{}",
+        icon,
+        escape_discord_markdown(subject),
+        escape_discord_markdown(body)
+    );
+    if content.chars().count() > DISCORD_CONTENT_MAX_CHARS {
+        let mut cut =
+            crate::util::string::truncate_chars(&content, DISCORD_CONTENT_MAX_CHARS).to_string();
+        cut.push('…');
+        return cut;
+    }
+    content
 }
 
 impl DiscordIntegration {
     pub fn new(settings: Arc<SettingsService>, base_url: String) -> Self {
-        Self { settings, base_url }
+        Self {
+            settings,
+            base_url,
+            api_base: None,
+        }
+    }
+
+    /// Test seam: talk to a stub instead of discord.com.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_api_base(
+        settings: Arc<SettingsService>,
+        base_url: String,
+        api_base: String,
+    ) -> Self {
+        Self {
+            settings,
+            base_url,
+            api_base: Some(api_base),
+        }
+    }
+
+    fn client(&self, bot_token: String) -> DiscordClient {
+        match &self.api_base {
+            Some(api_base) => DiscordClient::with_api_base(bot_token, api_base.clone()),
+            None => DiscordClient::new(bot_token),
+        }
+    }
+
+    /// Post an admin alert to the admin-alerts channel and say what
+    /// happened. Does not consult the kind's toggle — `handle_event`
+    /// does that first, and the settings page's test button bypasses it
+    /// on purpose.
+    pub async fn send_admin_alert(
+        &self,
+        tone: NotificationTone,
+        subject: &str,
+        body: &str,
+    ) -> DiscordDelivery {
+        let cfg = match self.settings.get_discord_config().await {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                return DiscordDelivery::Failed(format!("couldn't load Discord config: {}", e))
+            }
+        };
+        if let Some(reason) = admin_alerts_gap(&cfg) {
+            return DiscordDelivery::NotConfigured(reason);
+        }
+        let content = format_admin_alert(tone, subject, body);
+        match self
+            .client(cfg.bot_token)
+            .send_message(
+                &cfg.admin_alerts_channel_id,
+                &content,
+                MessageTrust::Untrusted,
+            )
+            .await
+        {
+            Ok(()) => DiscordDelivery::Sent,
+            Err(e) => DiscordDelivery::Failed(e.to_string()),
+        }
+    }
+
+    /// Why admin alerts cannot reach Discord right now, or `None` if
+    /// they can. For the notification settings page.
+    pub async fn admin_alerts_status(&self) -> Option<&'static str> {
+        match self.settings.get_discord_config().await {
+            Ok(cfg) => admin_alerts_gap(&cfg),
+            Err(_) => Some("the stored bot token can't be decrypted"),
+        }
     }
 
     /// Pull the live config + a ready-to-use HTTP client. Returns
@@ -110,7 +266,7 @@ impl DiscordIntegration {
         if !cfg.enabled || cfg.bot_token.is_empty() || cfg.guild_id.is_empty() {
             return None;
         }
-        let client = DiscordClient::new(cfg.bot_token.clone());
+        let client = self.client(cfg.bot_token.clone());
         Some((cfg, client))
     }
 
@@ -204,7 +360,10 @@ impl DiscordIntegration {
         if channel_id.is_empty() {
             return;
         }
-        if let Err(e) = client.send_message(channel_id, content).await {
+        if let Err(e) = client
+            .send_message(channel_id, content, MessageTrust::AdminAuthored)
+            .await
+        {
             tracing::error!("Discord send_message to channel {}: {}", channel_id, e);
         }
     }
@@ -420,16 +579,21 @@ impl Integration for DiscordIntegration {
             | IntegrationEvent::AnnouncementUpdated(_)
             | IntegrationEvent::AnnouncementDeleted(_) => Ok(()),
 
-            IntegrationEvent::AdminAlert { subject, body } => {
-                let Some((cfg, _)) = self.load().await else {
-                    return Ok(());
-                };
-                if cfg.admin_alerts_channel_id.is_empty() {
+            IntegrationEvent::AdminAlert {
+                kind,
+                subject,
+                body,
+            } => {
+                if !policy::channel_enabled(&self.settings, *kind, NotificationChannel::Discord)
+                    .await
+                {
                     return Ok(());
                 }
-                let content = format!("⚠️ **{}**\n{}", subject, body);
-                self.post_to_channel(&cfg.admin_alerts_channel_id, &content)
-                    .await;
+                if let DiscordDelivery::Failed(e) =
+                    self.send_admin_alert(kind.info().tone, subject, body).await
+                {
+                    tracing::error!("Discord admin alert ({}): {}", kind.key(), e);
+                }
                 Ok(())
             }
         }
@@ -507,5 +671,72 @@ mod preview_tests {
         // Leading blank lines shouldn't produce an empty preview.
         let s = build_announcement_preview("Real content");
         assert_eq!(s, "Real content");
+    }
+}
+
+#[cfg(test)]
+mod admin_alert_format_tests {
+    use super::*;
+    use crate::integrations::discord_client::message_payload;
+
+    /// The characters of `text` that Discord would still treat as
+    /// markup: every special character not preceded by its own
+    /// backslash.
+    fn live_markup(text: &str) -> String {
+        let mut live = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if "*_~`|[]<>#".contains(c) {
+                live.push(c);
+            }
+        }
+        live
+    }
+
+    #[test]
+    fn member_text_cannot_mention_anyone() {
+        let out = escape_discord_markdown("@everyone @here <@123456789012345678> <@&42> <#7>");
+        assert!(!out.contains("@everyone"));
+        assert!(!out.contains("@here"));
+        assert_eq!(live_markup(&out), "", "unescaped markup left in {out:?}");
+        assert!(out.contains("\\<@123456789012345678\\>"));
+    }
+
+    #[test]
+    fn member_text_cannot_format_or_mask_links() {
+        let out = escape_discord_markdown(
+            "**bold** _i_ ~~s~~ `code` ```block``` ||spoiler|| [Review](https://evil.example) \
+             <https://evil.example>\n# heading\n> quote",
+        );
+        assert_eq!(live_markup(&out), "", "unescaped markup left in {out:?}");
+        assert!(out.contains("\\[Review\\](https://evil.example)"));
+        assert_eq!(escape_discord_markdown("a\\*b"), "a\\\\\\*b");
+    }
+
+    #[test]
+    fn our_own_links_survive_escaping() {
+        let url =
+            "https://club.example/portal/admin/submissions/123e4567-e89b-12d3-a456-426614174000";
+        assert_eq!(escape_discord_markdown(url), url);
+    }
+
+    #[test]
+    fn alert_is_bounded_and_keeps_its_own_bold_subject() {
+        let short = format_admin_alert(NotificationTone::Info, "New *proposal*", "body");
+        assert_eq!(short, "🔔 **New \\*proposal\\***\nbody");
+        let long = format_admin_alert(NotificationTone::Alert, "s", &"x".repeat(5000));
+        assert!(long.starts_with("⚠️ **s**\n"));
+        assert_eq!(long.chars().count(), DISCORD_CONTENT_MAX_CHARS + 1);
+    }
+
+    #[test]
+    fn untrusted_payload_disables_mention_parsing_and_embeds() {
+        let payload = message_payload("@everyone", MessageTrust::Untrusted);
+        assert_eq!(payload["allowed_mentions"]["parse"], serde_json::json!([]));
+        assert_eq!(payload["flags"], 4);
+        let trusted = message_payload("hello", MessageTrust::AdminAuthored);
+        assert!(trusted.get("allowed_mentions").is_none());
     }
 }

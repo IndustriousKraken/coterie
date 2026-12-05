@@ -19,12 +19,16 @@ use uuid::Uuid;
 use crate::{
     domain::{EventType, EventVisibility, Submission, SubmissionStatus, SubmissionVisibility},
     error::{AppError, Result},
-    repository::SubmissionRepository,
+    repository::{MemberRepository, SubmissionRepository},
     service::{
         audit_service::AuditService,
         event_admin_service::{CreateEventInput, EventAdminService},
+        notification_service::NotificationService,
     },
 };
+
+mod notify;
+use notify::OwnerChange;
 
 /// Field bounds. Rejected (not truncated) when exceeded, so an oversized
 /// value never silently persists partially.
@@ -78,6 +82,8 @@ pub struct SubmissionService {
     submission_repo: Arc<dyn SubmissionRepository>,
     event_admin_service: Arc<EventAdminService>,
     audit_service: Arc<AuditService>,
+    member_repo: Arc<dyn MemberRepository>,
+    notifications: Arc<NotificationService>,
 }
 
 impl SubmissionService {
@@ -85,11 +91,15 @@ impl SubmissionService {
         submission_repo: Arc<dyn SubmissionRepository>,
         event_admin_service: Arc<EventAdminService>,
         audit_service: Arc<AuditService>,
+        member_repo: Arc<dyn MemberRepository>,
+        notifications: Arc<NotificationService>,
     ) -> Self {
         Self {
             submission_repo,
             event_admin_service,
             audit_service,
+            member_repo,
+            notifications,
         }
     }
 
@@ -147,6 +157,7 @@ impl SubmissionService {
                 None,
             )
             .await;
+        self.notify_admins_created(&created).await;
         Ok(created)
     }
 
@@ -237,6 +248,8 @@ impl SubmissionService {
         // new_value, not None.
         self.audit_transition(actor_id, &saved, "withdraw_submission")
             .await;
+        self.notify_admins_owner_change(&saved, OwnerChange::Withdrawn)
+            .await;
         Ok(saved)
     }
 
@@ -297,6 +310,8 @@ impl SubmissionService {
         let saved = self.submission_repo.update(submission).await?;
         self.audit_transition(actor_id, &saved, "reopen_submission")
             .await;
+        self.notify_admins_owner_change(&saved, OwnerChange::Reopened)
+            .await;
         Ok(saved)
     }
 
@@ -314,6 +329,7 @@ impl SubmissionService {
         let saved = self.submission_repo.update(submission).await?;
         self.audit_transition(admin_id, &saved, "review_submission")
             .await;
+        self.notify_submitter_of_decision(&saved, None).await;
         Ok(saved)
     }
 
@@ -333,6 +349,7 @@ impl SubmissionService {
         let saved = self.submission_repo.update(submission).await?;
         self.audit_transition(admin_id, &saved, "decline_submission")
             .await;
+        self.notify_submitter_of_decision(&saved, None).await;
         Ok(saved)
     }
 
@@ -356,6 +373,9 @@ impl SubmissionService {
         submission.decided_by = Some(admin_id);
         submission.reviewer_note = reviewer_note;
 
+        let scheduled_for = schedule
+            .as_ref()
+            .map(|s| notify::format_wall_clock(s.start, &s.timezone));
         let promoted_event_id = if let Some(schedule) = schedule {
             let event = self.promote(admin_id, &submission, schedule).await?;
             submission.event_id = Some(event.id);
@@ -388,6 +408,8 @@ impl SubmissionService {
             }
         };
         self.audit_transition(admin_id, &saved, "accept_submission")
+            .await;
+        self.notify_submitter_of_decision(&saved, scheduled_for.as_deref())
             .await;
         Ok(saved)
     }

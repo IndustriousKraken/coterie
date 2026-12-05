@@ -85,6 +85,7 @@ impl WebhookDispatcher {
             // can decide whether to mark Refunded manually.
             self.integration_manager
                 .handle_event(IntegrationEvent::AdminAlert {
+                    kind: crate::domain::NotificationKind::PartialRefund,
                     subject: format!(
                         "Partial Stripe refund — payment {} (${:.2} of ${:.2})",
                         payment.id,

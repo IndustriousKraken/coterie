@@ -204,13 +204,16 @@ async fn main() -> anyhow::Result<()> {
         .register(discord_integration.clone())
         .await;
 
-    // Email backup for AdminAlert events: ensures critical
+    // Email channel for AdminAlert events: ensures critical
     // notifications still reach operators when Discord is down or
-    // unconfigured. Sends to org.contact_email.
+    // unconfigured. Recipients and per-kind toggles come from the
+    // notification settings page.
     integration_manager
         .register(Arc::new(AdminAlertEmailIntegration::new(
             settings_service.clone(),
+            Arc::new(repository::SqliteMemberRepository::new(db_pool.clone())),
             email_sender.clone(),
+            settings.server.base_url.clone(),
         )))
         .await;
 

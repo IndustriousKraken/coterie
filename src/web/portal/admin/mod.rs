@@ -9,6 +9,7 @@ pub mod finance;
 pub mod forms;
 pub mod member_fields;
 pub mod members;
+pub mod notifications;
 pub mod partials;
 pub mod payments;
 pub mod settings;

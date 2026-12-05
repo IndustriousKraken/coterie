@@ -33,8 +33,16 @@ pub trait EmailSender: Send + Sync {
     async fn send(&self, message: &EmailMessage) -> Result<()>;
 }
 
+/// Longest subject line an outgoing message carries.
+const SUBJECT_MAX_CHARS: usize = 200;
+
 /// Convenience: build an EmailMessage from an Askama template pair
 /// (HTML + plain text).
+///
+/// The subject is reduced to a single bounded line here, at the one
+/// place every outgoing message is assembled: subjects are routinely
+/// built from member-supplied text (a proposal or event title), and a
+/// value that cannot contain a line break cannot inject a header.
 pub fn message_from_templates<H, T>(
     to: String,
     subject: String,
@@ -53,7 +61,7 @@ where
         .map_err(|e| AppError::Internal(format!("Failed to render text email template: {}", e)))?;
     Ok(EmailMessage {
         to,
-        subject,
+        subject: crate::util::string::single_line(&subject, SUBJECT_MAX_CHARS),
         html_body,
         text_body,
     })

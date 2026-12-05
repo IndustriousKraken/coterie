@@ -386,6 +386,17 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
             "/settings/discord/reconcile",
             post(admin::discord::reconcile_roles),
         )
+        // Notification settings: recipients, per-kind channel toggles,
+        // member-email switches, and a send-test button.
+        .route(
+            "/settings/notifications",
+            get(admin::notifications::notification_settings_page)
+                .post(admin::notifications::update_notification_settings),
+        )
+        .route(
+            "/settings/notifications/test",
+            post(admin::notifications::send_test_notification),
+        )
         // Stripe settings (dedicated page with test-connection button).
         // Stripe config is DB-backed + hot-reloaded on save.
         .route("/settings/stripe", get(admin::stripe::stripe_settings_page))

@@ -1,0 +1,17 @@
+{{ headline }}
+
+Hi {{ full_name }},
+
+{{ detail }}
+
+  {{ title }}
+{% if let Some(when) = scheduled_for %}  Scheduled for {{ when }}
+{% endif %}{% if let Some(note) = reviewer_note %}
+Note from the reviewer:
+
+{{ note }}
+{% endif %}
+View your submission:
+{{ submission_url }}
+
+— {{ org_name }}

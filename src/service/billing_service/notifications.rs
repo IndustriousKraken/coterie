@@ -15,18 +15,26 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
-    domain::Payment,
+    domain::{NotificationChannel, NotificationKind, Payer, Payment, PaymentKind},
     email::EmailSender,
     error::{AppError, Result},
     integrations::{IntegrationEvent, IntegrationManager},
-    repository::{EventRepository, MemberRepository, SavedCardRepository},
-    service::{membership_type_service::MembershipTypeService, settings_service::SettingsService},
+    repository::{
+        DonationCampaignRepository, EventRepository, MemberRepository, SavedCardRepository,
+        SqliteDonationCampaignRepository,
+    },
+    service::{
+        membership_type_service::MembershipTypeService, notification_service::policy,
+        settings_service::SettingsService,
+    },
+    util::string::single_line,
 };
 
 pub struct Notifications {
     member_repo: Arc<dyn MemberRepository>,
     saved_card_repo: Arc<dyn SavedCardRepository>,
     event_repo: Arc<dyn EventRepository>,
+    donation_campaign_repo: Arc<dyn DonationCampaignRepository>,
     membership_type_service: Arc<MembershipTypeService>,
     settings_service: Arc<SettingsService>,
     email_sender: Arc<dyn EmailSender>,
@@ -57,6 +65,9 @@ impl Notifications {
             member_repo,
             saved_card_repo,
             event_repo,
+            donation_campaign_repo: Arc::new(SqliteDonationCampaignRepository::new(
+                db_pool.clone(),
+            )),
             membership_type_service,
             settings_service,
             email_sender,
@@ -64,6 +75,69 @@ impl Notifications {
             base_url,
             db_pool,
         }
+    }
+
+    /// Tell admins a donation has been received: how much, from whom,
+    /// and for which campaign.
+    ///
+    /// Call this exactly where a donation's row flips Pending →
+    /// Completed, and only for the caller that won that flip
+    /// (`complete_pending_payment` returned true). Several paths race to
+    /// complete the same donation — the Checkout webhook, the
+    /// PaymentIntent webhook, the saved-card request — and Stripe
+    /// retries webhooks; the flip has exactly one winner, so the
+    /// notification is sent exactly once. Does nothing for a payment
+    /// that is not a donation.
+    ///
+    /// Queued in the background: a webhook must answer Stripe promptly
+    /// and a donor must not wait on SMTP.
+    pub async fn notify_donation_received(&self, payment: &Payment) {
+        let PaymentKind::Donation { campaign_id } = &payment.kind else {
+            return;
+        };
+        let donor = match &payment.payer {
+            Payer::Member(member_id) => match self.member_repo.find_by_id(*member_id).await {
+                Ok(Some(member)) => format!(
+                    "{} ({}), member",
+                    single_line(&member.full_name, 80),
+                    single_line(&member.email, 254)
+                ),
+                _ => "A member".to_string(),
+            },
+            Payer::PublicDonor { name, email } => format!(
+                "{} ({}), public donor",
+                single_line(name, 80),
+                single_line(email, 254)
+            ),
+        };
+        let campaign = match campaign_id {
+            Some(id) => match self.donation_campaign_repo.find_by_id(*id).await {
+                Ok(Some(campaign)) => single_line(&campaign.name, 120),
+                _ => "(unknown campaign)".to_string(),
+            },
+            None => "General donation".to_string(),
+        };
+        let amount = format!(
+            "${:.2} {}",
+            payment.amount_cents as f64 / 100.0,
+            single_line(&payment.currency, 8).to_uppercase()
+        );
+        let body = format!(
+            "Amount: {}\n\
+             From: {}\n\
+             Campaign: {}\n\n\
+             Billing dashboard: {}/portal/admin/billing/dashboard",
+            amount,
+            donor,
+            campaign,
+            self.base_url.trim_end_matches('/'),
+        );
+        self.integration_manager
+            .enqueue(IntegrationEvent::AdminAlert {
+                kind: NotificationKind::DonationReceived,
+                subject: format!("Donation received: {}", amount),
+                body,
+            });
     }
 
     /// The member cancelled their Stripe subscription out-of-band
@@ -137,6 +211,7 @@ impl Notifications {
         );
         self.integration_manager
             .handle_event(IntegrationEvent::AdminAlert {
+                kind: crate::domain::NotificationKind::SubscriptionCancelled,
                 subject: format!("Stripe subscription cancelled — {}", member.full_name),
                 body: alert_body,
             })
@@ -246,6 +321,7 @@ impl Notifications {
         );
         self.integration_manager
             .handle_event(IntegrationEvent::AdminAlert {
+                kind: crate::domain::NotificationKind::PaymentFailed,
                 subject: alert_subject,
                 body: alert_body,
             })
@@ -271,11 +347,30 @@ impl Notifications {
     /// Idempotent per cycle via `dues_reminder_sent_at`. Case 2 does
     /// NOT set the flag — we want those members to become eligible
     /// again if their card or billing mode changes mid-window.
+    ///
+    /// Switched off in notification settings, this does nothing at all:
+    /// no email and — deliberately — no `dues_reminder_sent_at` stamp.
+    /// Stamping would suppress the reminder for the rest of the cycle
+    /// even after the switch is turned back on. Because the candidate
+    /// query only ever looks at dues that are still in the future and
+    /// inside the window, switching back on sends at most one reminder
+    /// to each member who is due soon, and nothing for dates that
+    /// passed while it was off.
     pub async fn send_dues_reminders(&self) -> Result<u32> {
         use crate::{
             domain::{configurable_types::BillingPeriod, BillingMode},
             email::templates::{ReminderHtml, ReminderText, RenewalNoticeHtml, RenewalNoticeText},
         };
+
+        if !policy::channel_enabled(
+            &self.settings_service,
+            NotificationKind::DuesReminder,
+            NotificationChannel::Email,
+        )
+        .await
+        {
+            return Ok(0);
+        }
 
         let reminder_days = self
             .settings_service
@@ -554,11 +649,27 @@ impl Notifications {
     /// email the same RSVP. A claimed-but-failed send stays stamped
     /// — operators clear `reminder_sent_at` manually to retry. See
     /// `event-reminders` spec D3 for the trade-off rationale.
+    ///
+    /// Switched off in notification settings, this returns before
+    /// claiming anything, so no RSVP is stamped as reminded. Switching
+    /// back on reminds only RSVPs whose event is still ahead and inside
+    /// the lead window — events that started in the meantime are never
+    /// candidates, so there is no backlog to flush.
     pub async fn send_event_reminders(&self) -> Result<u32> {
         use crate::email::{
             self,
             templates::{EventReminderHtml, EventReminderText},
         };
+
+        if !policy::channel_enabled(
+            &self.settings_service,
+            NotificationKind::EventReminder,
+            NotificationChannel::Email,
+        )
+        .await
+        {
+            return Ok(0);
+        }
 
         let lead_hours = self
             .settings_service

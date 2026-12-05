@@ -412,4 +412,86 @@ async fn non_utc_org_reminder_not_fired_early() {
 // LogSender import kept for parity with neighbour test files; suppresses
 // the dead-code lint when nothing in this module wires the real sender.
 #[allow(dead_code)]
+async fn set_event_reminder_toggle(pool: &SqlitePool, on: bool) {
+    sqlx::query(
+        "UPDATE app_settings SET value = ? WHERE key = 'notifications.event_reminder.email'",
+    )
+    .bind(if on { "true" } else { "false" })
+    .execute(pool)
+    .await
+    .expect("set event reminder toggle");
+}
+
+/// While event reminders are switched off, a run claims nothing: no
+/// email, and the RSVP is not stamped as reminded (a stamp would
+/// swallow the reminder for good under the claim-then-send policy).
+/// Switching back on reminds the RSVP that is still upcoming, once.
+#[tokio::test]
+async fn disabled_event_reminder_sends_nothing_and_claims_no_rsvp() {
+    let email = FakeEmailSender::ok();
+    let h = build_with(email.clone(), Utc::now() + Duration::hours(6), "Registered").await;
+
+    set_event_reminder_toggle(&h.pool, false).await;
+    for _ in 0..3 {
+        let sent = h
+            .billing
+            .notifications
+            .send_event_reminders()
+            .await
+            .expect("send");
+        assert_eq!(sent, 0);
+    }
+    assert_eq!(email.count().await, 0);
+    assert!(
+        reminder_sent_at(&h.pool, h.event_id, h.member)
+            .await
+            .is_none(),
+        "a disabled run must not claim the RSVP"
+    );
+
+    set_event_reminder_toggle(&h.pool, true).await;
+    let sent = h
+        .billing
+        .notifications
+        .send_event_reminders()
+        .await
+        .expect("send");
+    assert_eq!(
+        sent, 1,
+        "the still-upcoming event is reminded after re-enabling"
+    );
+    let again = h
+        .billing
+        .notifications
+        .send_event_reminders()
+        .await
+        .expect("send");
+    assert_eq!(again, 0);
+    assert_eq!(email.count().await, 1);
+}
+
+/// An event that started while reminders were switched off is never a
+/// candidate afterwards — re-enabling cannot flush a backlog.
+#[tokio::test]
+async fn re_enabling_event_reminders_does_not_send_for_events_already_started() {
+    let email = FakeEmailSender::ok();
+    let h = build_with(email.clone(), Utc::now() - Duration::hours(2), "Registered").await;
+
+    set_event_reminder_toggle(&h.pool, false).await;
+    h.billing
+        .notifications
+        .send_event_reminders()
+        .await
+        .expect("send");
+    set_event_reminder_toggle(&h.pool, true).await;
+    let sent = h
+        .billing
+        .notifications
+        .send_event_reminders()
+        .await
+        .expect("send");
+    assert_eq!(sent, 0);
+    assert_eq!(email.count().await, 0);
+}
+
 fn _silence_logsender_import(_: &LogSender) {}

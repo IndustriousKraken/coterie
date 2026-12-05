@@ -233,6 +233,10 @@ impl WebhookDispatcher {
                 campaign_id,
                 payment.amount_cents,
             );
+            billing_service
+                .notifications
+                .notify_donation_received(&payment)
+                .await;
             return Ok(());
         }
 
@@ -391,6 +395,7 @@ impl WebhookDispatcher {
             );
             self.integration_manager
                 .handle_event(IntegrationEvent::AdminAlert {
+                    kind: crate::domain::NotificationKind::PaidDuesNotExtended,
                     subject: format!("Checkout paid but dues not extended — member {}", member_id,),
                     body: format!(
                         "Checkout session {} (payment {}) was paid by member {} \

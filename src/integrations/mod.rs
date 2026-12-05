@@ -1,7 +1,10 @@
-use crate::domain::{Announcement, Event, EventVisibility, Member};
+use crate::domain::{Announcement, Event, EventVisibility, Member, NotificationKind};
 use crate::error::Result;
+use crate::util::background::BackgroundQueue;
 use async_trait::async_trait;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 
 pub mod admin_alert_email;
@@ -50,10 +53,19 @@ pub enum IntegrationEvent {
     AnnouncementUpdated(Announcement),
     /// An announcement was deleted. Carries its last state.
     AnnouncementDeleted(Announcement),
-    /// Operational notification for admins. Free-form subject/body so
-    /// any subsystem can dispatch one without coordinating with the
-    /// integration layer's enums.
+    /// Notification for admins. Free-form subject/body so any subsystem
+    /// can dispatch one without coordinating with the integration
+    /// layer's enums — but always classified by `kind`, which is what
+    /// each channel checks its on/off switch against and what email
+    /// recipients are resolved for.
+    ///
+    /// `subject` and `body` are **plain text** and may carry
+    /// member-supplied values. Each channel escapes for itself (HTML in
+    /// email, markdown and mentions on Discord), so a dispatch site
+    /// passes text through unescaped and never pre-formats for one
+    /// channel.
     AdminAlert {
+        kind: NotificationKind,
         subject: String,
         body: String,
     },
@@ -248,15 +260,55 @@ pub trait Integration: Send + Sync {
     async fn handle_event(&self, event: &IntegrationEvent) -> Result<()>;
 }
 
+/// How many undelivered background dispatches may wait at once. Past
+/// this, new ones are dropped (and logged) rather than queued forever.
+const BACKGROUND_CAPACITY: usize = 256;
+/// Upper bound on one background dispatch. Generous next to Discord's
+/// three attempts with backoff and an SMTP send per recipient.
+const BACKGROUND_JOB_TIMEOUT: Duration = Duration::from_secs(90);
+
 pub struct IntegrationManager {
     integrations: RwLock<Vec<Arc<dyn Integration>>>,
+    background: BackgroundQueue,
 }
 
 impl IntegrationManager {
     pub fn new() -> Self {
         Self {
             integrations: RwLock::new(Vec::new()),
+            background: BackgroundQueue::new(BACKGROUND_CAPACITY, BACKGROUND_JOB_TIMEOUT),
         }
+    }
+
+    /// Dispatch `event` without waiting for it: the caller returns at
+    /// once and a background worker runs [`Self::handle_event`] in
+    /// submission order.
+    ///
+    /// Use this where the caller is a person waiting on a response, or a
+    /// webhook with a deadline, and the event is a notification — losing
+    /// one on a full queue or a restart is acceptable, blocking the
+    /// request on SMTP and Discord retries is not. Use `handle_event`
+    /// when later code depends on the integrations having run.
+    pub fn enqueue(self: &Arc<Self>, event: IntegrationEvent) {
+        let manager = Arc::clone(self);
+        self.background.spawn("integration event", async move {
+            manager.handle_event(event).await;
+        });
+    }
+
+    /// Run an arbitrary best-effort side effect on the same background
+    /// worker as [`Self::enqueue`], so it is ordered with, and bounded
+    /// like, the events around it.
+    pub fn run_in_background<F>(&self, label: &'static str, job: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.background.spawn(label, job);
+    }
+
+    /// Wait until everything queued so far has been delivered.
+    pub async fn flush(&self) {
+        self.background.flush().await;
     }
 
     pub async fn register(&self, integration: Arc<dyn Integration>) {

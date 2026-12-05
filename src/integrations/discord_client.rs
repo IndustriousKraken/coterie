@@ -24,6 +24,40 @@ const MAX_ATTEMPTS: usize = 3;
 /// rather give up and let the reconcile sweep clean up later than block
 /// an admin action.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// Per-request ceiling. Without one a connection that stalls after the
+/// handshake waits forever, and the retry loop never gets its turn.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Discord's `SUPPRESS_EMBEDS` message flag.
+const SUPPRESS_EMBEDS: u64 = 1 << 2;
+
+/// How much a message's text is trusted to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageTrust {
+    /// Written by an admin (an event or announcement they published):
+    /// Discord parses it as usual, mentions included.
+    AdminAuthored,
+    /// May contain text a member typed. Nothing in it can notify
+    /// anyone — no `@everyone`/`@here`, no role or user mention — and
+    /// links are not unfurled into previews.
+    Untrusted,
+}
+
+/// The JSON body for `POST /channels/{id}/messages`.
+///
+/// For [`MessageTrust::Untrusted`], `allowed_mentions.parse = []` is
+/// what actually stops a ping: Discord honours it server-side whatever
+/// the text says, so it holds even against a mention syntax the caller's
+/// escaping has never heard of.
+pub fn message_payload(content: &str, trust: MessageTrust) -> serde_json::Value {
+    match trust {
+        MessageTrust::AdminAuthored => serde_json::json!({ "content": content }),
+        MessageTrust::Untrusted => serde_json::json!({
+            "content": content,
+            "allowed_mentions": { "parse": [] },
+            "flags": SUPPRESS_EMBEDS,
+        }),
+    }
+}
 
 /// Subset of Discord's User object — just the bits we use for the
 /// connection-test response.
@@ -40,6 +74,7 @@ pub struct DiscordUser {
 pub struct DiscordClient {
     http: reqwest::Client,
     bot_token: String,
+    api_base: String,
 }
 
 impl DiscordClient {
@@ -47,14 +82,26 @@ impl DiscordClient {
     /// developer portal — we'll prepend "Bot " ourselves on each
     /// request.
     pub fn new(bot_token: String) -> Self {
+        Self::with_api_base(bot_token, API_BASE.to_string())
+    }
+
+    /// Like [`Self::new`] against a different API root. Exists so tests
+    /// can point the client at a local stub; production always uses
+    /// `new`.
+    pub fn with_api_base(bot_token: String, api_base: String) -> Self {
         // The User-Agent is REQUIRED by Discord's API docs. They use
         // it for abuse tracking; sending a generic reqwest UA has been
         // known to hit weird rate limits.
         let http = reqwest::Client::builder()
             .user_agent("Coterie (https://github.com/IndustriousKraken/coterie, 0.1)")
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http, bot_token }
+        Self {
+            http,
+            bot_token,
+            api_base: api_base.trim_end_matches('/').to_string(),
+        }
     }
 
     /// `GET /users/@me` — used for the admin "test connection" button.
@@ -63,7 +110,7 @@ impl DiscordClient {
     /// No retry: this is the test-connection path, and an admin
     /// staring at a spinner wants the answer as fast as possible.
     pub async fn get_current_user(&self) -> Result<DiscordUser> {
-        let url = format!("{}/users/@me", API_BASE);
+        let url = format!("{}/users/@me", self.api_base);
         let resp = self
             .http
             .get(&url)
@@ -89,7 +136,7 @@ impl DiscordClient {
     pub async fn add_role(&self, guild_id: &str, user_id: &str, role_id: &str) -> Result<()> {
         let url = format!(
             "{}/guilds/{}/members/{}/roles/{}",
-            API_BASE, guild_id, user_id, role_id
+            self.api_base, guild_id, user_id, role_id
         );
         let label = format!(
             "add_role guild={} user={} role={}",
@@ -118,7 +165,7 @@ impl DiscordClient {
     pub async fn remove_role(&self, guild_id: &str, user_id: &str, role_id: &str) -> Result<()> {
         let url = format!(
             "{}/guilds/{}/members/{}/roles/{}",
-            API_BASE, guild_id, user_id, role_id
+            self.api_base, guild_id, user_id, role_id
         );
         let label = format!(
             "remove_role guild={} user={} role={}",
@@ -144,10 +191,16 @@ impl DiscordClient {
     }
 
     /// `POST /channels/{channel.id}/messages` — used by D3 notification
-    /// publishing.
-    pub async fn send_message(&self, channel_id: &str, content: &str) -> Result<()> {
-        let url = format!("{}/channels/{}/messages", API_BASE, channel_id);
-        let body = serde_json::json!({ "content": content });
+    /// publishing. `trust` says whether the text may ping people; see
+    /// [`MessageTrust`].
+    pub async fn send_message(
+        &self,
+        channel_id: &str,
+        content: &str,
+        trust: MessageTrust,
+    ) -> Result<()> {
+        let url = format!("{}/channels/{}/messages", self.api_base, channel_id);
+        let body = message_payload(content, trust);
         let label = format!("send_message channel={}", channel_id);
         let resp = send_with_retry(&label, || {
             self.http

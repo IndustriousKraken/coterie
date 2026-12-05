@@ -481,6 +481,7 @@ impl PaymentAdminService {
         //    IntegrationManager; the call always returns.
         self.integration_manager
             .handle_event(IntegrationEvent::AdminAlert {
+                kind: crate::domain::NotificationKind::RefundIssued,
                 subject: format!(
                     "Payment refunded — ${:.2}",
                     payment.amount_cents as f64 / 100.0,

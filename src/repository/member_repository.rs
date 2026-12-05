@@ -80,6 +80,16 @@ pub trait MemberRepository: Send + Sync {
     /// last-admin guard: a zero-admin database locks operators out AND
     /// re-arms the unauthenticated /setup page on restart.
     async fn count_admins(&self) -> Result<i64>;
+    /// Every member with the admin flag set, **whatever their status
+    /// and whether or not their email is verified**, oldest account
+    /// first (`created_at`, then `id`, so the order is stable). Read-only
+    /// and unpaginated — the admin set is small by construction.
+    ///
+    /// Deliberately unfiltered: deciding which admins are *reachable* is
+    /// the notification policy's job (it reports the ones it skips and
+    /// why), and a filter here would hide exactly the rows that
+    /// explanation needs.
+    async fn list_admins(&self) -> Result<Vec<Member>>;
     /// Hard-delete a member row. Dependent rows with `ON DELETE
     /// CASCADE` (profile, sessions, saved cards, scheduled payments,
     /// tokens, attendance) go with it; rows WITHOUT a cascade
@@ -87,7 +97,12 @@ pub trait MemberRepository: Send + Sync {
     /// the DELETE fail with an FK violation — callers guard first
     /// (see `MemberService::delete`). NotFound on zero rows.
     async fn delete(&self, id: Uuid) -> Result<()>;
-    async fn mark_email_verified(&self, id: Uuid) -> Result<()>;
+    /// Stamp `email_verified_at` if it is still NULL. Returns whether
+    /// **this call** made the transition: `false` for an already-verified
+    /// member or an unknown id. Conditional on the NULL in SQL, so of two
+    /// concurrent calls exactly one sees `true` — which is what lets a
+    /// caller attach a once-only side effect to verification.
+    async fn mark_email_verified(&self, id: Uuid) -> Result<bool>;
     async fn update_password_hash(&self, id: Uuid, password_hash: &str) -> Result<()>;
     /// Set or clear the member's Discord snowflake ID. `None` clears it.
     /// Validation is the caller's responsibility (see
@@ -509,6 +524,25 @@ impl MemberRepository for SqliteMemberRepository {
             .map_err(AppError::Database)
     }
 
+    async fn list_admins(&self) -> Result<Vec<Member>> {
+        let rows = sqlx::query_as::<_, MemberRow>(
+            r#"
+            SELECT id, email, username, full_name, status, membership_type_id,
+                   joined_at, expires_at, dues_paid_until, bypass_dues, is_admin, notes,
+                   stripe_customer_id, stripe_subscription_id, billing_mode, email_verified_at,
+                   dues_reminder_sent_at, discord_id, created_at, updated_at
+            FROM members
+            WHERE is_admin = 1
+            ORDER BY created_at, id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(AppError::Database)?;
+
+        rows.into_iter().map(Self::row_to_member).collect()
+    }
+
     async fn delete(&self, id: Uuid) -> Result<()> {
         let res = sqlx::query("DELETE FROM members WHERE id = ?")
             .bind(id.to_string())
@@ -521,10 +555,10 @@ impl MemberRepository for SqliteMemberRepository {
         Ok(())
     }
 
-    async fn mark_email_verified(&self, id: Uuid) -> Result<()> {
+    async fn mark_email_verified(&self, id: Uuid) -> Result<bool> {
         let id_str = id.to_string();
         let now_naive = Utc::now().naive_utc();
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE members SET email_verified_at = ?, updated_at = ? \
              WHERE id = ? AND email_verified_at IS NULL",
         )
@@ -534,7 +568,7 @@ impl MemberRepository for SqliteMemberRepository {
         .execute(&self.pool)
         .await
         .map_err(AppError::Database)?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     async fn update_password_hash(&self, id: Uuid, password_hash: &str) -> Result<()> {

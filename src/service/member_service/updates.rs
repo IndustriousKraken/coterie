@@ -63,6 +63,8 @@ impl MemberService {
                         None,
                     )
                     .await;
+                self.notify_admin_role_changed(actor_id, old, want_admin)
+                    .await;
             }
         }
 

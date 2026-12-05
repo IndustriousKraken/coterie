@@ -17,7 +17,10 @@ use crate::{
     config::Settings,
     payments::StripeClient,
     repository::{MemberRepository, PaymentRepository},
-    service::{membership_type_service::MembershipTypeService, settings_service::SettingsService},
+    service::{
+        member_service::MemberService, membership_type_service::MembershipTypeService,
+        settings_service::SettingsService,
+    },
     web::templates::{BaseContext, HtmlTemplate},
 };
 
@@ -43,6 +46,7 @@ pub async fn verify_handler(
     State(stripe_client): State<Option<Arc<StripeClient>>>,
     State(settings_service): State<Arc<SettingsService>>,
     State(settings): State<Arc<Settings>>,
+    State(member_service): State<Arc<MemberService>>,
     Query(query): Query<VerifyQuery>,
 ) -> Response {
     let (success, message) = match auth::email_tokens::consume_verification_token(
@@ -56,7 +60,8 @@ pub async fn verify_handler(
             // verification tokens for this member become moot (the DB
             // state already reflects "verified"), but invalidate them
             // as well for cleanliness.
-            if let Err(e) = member_repo.mark_email_verified(consumed.member_id).await {
+            let marked = member_repo.mark_email_verified(consumed.member_id).await;
+            if let Err(e) = &marked {
                 tracing::error!("Failed to mark email verified: {}", e);
                 (
                     false,
@@ -64,6 +69,7 @@ pub async fn verify_handler(
                         .to_string(),
                 )
             } else {
+                let newly_verified = marked.unwrap_or(false);
                 if let Err(e) = auth::email_tokens::invalidate_verification_tokens_for_member(
                     &db_pool,
                     consumed.member_id,
@@ -98,7 +104,12 @@ pub async fn verify_handler(
                         .await
                         {
                             Ok(Some(url)) => return Redirect::to(&url).into_response(),
-                            Ok(None) => (true, "Your email has been verified. An administrator will review your account shortly.".to_string()),
+                            Ok(None) => {
+                                if newly_verified {
+                                    member_service.notify_signup_awaiting_approval(&member);
+                                }
+                                (true, "Your email has been verified. An administrator will review your account shortly.".to_string())
+                            }
                             Err(e) => {
                                 tracing::error!(
                                     "Verified email for member {} but checkout initiation failed: {}",
