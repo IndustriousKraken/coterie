@@ -10,20 +10,34 @@
         <p class="text-gray-500 mt-1">Propose a talk, session, or project for review.</p>
     </div>
 
+    {% if !refusal.errors.is_empty() %}
+    <div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-sm text-red-900">
+        <p class="font-medium">The submission was not saved. Fix the following and submit again:</p>
+        <ul class="mt-2 ml-6 list-disc space-y-1">
+            {% for error in refusal.errors %}
+            <li>{{ error }}</li>
+            {% endfor %}
+        </ul>
+        {% if let Some(note) = refusal.attachment_note %}
+        <p class="mt-2">{{ note }}</p>
+        {% endif %}
+    </div>
+    {% endif %}
+
     <form method="post" action="/portal/submissions" enctype="multipart/form-data"
           class="bg-white rounded-lg shadow-sm p-6 space-y-5">
         <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
 
         <div>
             <label for="title" class="block text-sm font-medium text-gray-900">Title</label>
-            <input type="text" id="title" name="title" required maxlength="200"
+            <input type="text" id="title" name="title" required maxlength="200" value="{{ form.title }}"
                    class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
         </div>
 
         <div>
             <label for="abstract" class="block text-sm font-medium text-gray-900">Abstract</label>
             <textarea id="abstract" name="abstract" rows="6" maxlength="5000"
-                      class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm"></textarea>
+                      class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm">{{ form.abstract_text }}</textarea>
         </div>
 
         <div>
@@ -31,7 +45,7 @@
             <select id="visibility" name="visibility"
                     class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
                 <option value="members">Members only</option>
-                <option value="public">Open to the public</option>
+                <option value="public" {% if form.visibility == "public" %}selected{% endif %}>Open to the public</option>
             </select>
             <p class="text-xs text-gray-500 mt-1">This is a request — nothing is published until a reviewer accepts it.</p>
         </div>
@@ -39,12 +53,12 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
                 <label for="preferred_start" class="block text-sm font-medium text-gray-900">Preferred date/time (optional)</label>
-                <input type="datetime-local" id="preferred_start" name="preferred_start"
+                <input type="datetime-local" id="preferred_start" name="preferred_start" value="{{ form.preferred_start }}"
                        class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
             </div>
             <div>
                 <label for="duration_minutes" class="block text-sm font-medium text-gray-900">Duration (minutes, optional)</label>
-                <input type="number" id="duration_minutes" name="duration_minutes" min="1"
+                <input type="number" id="duration_minutes" name="duration_minutes" min="1" value="{{ form.duration_minutes }}"
                        class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
             </div>
         </div>

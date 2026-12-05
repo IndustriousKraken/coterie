@@ -215,6 +215,8 @@ fn render_admin_member_new() -> String {
     let tmpl = AdminNewMemberTemplate {
         base: fixture_base(),
         type_options: type_options(),
+        form: Default::default(),
+        errors: Vec::new(),
     };
     tmpl.render().expect("render admin member new")
 }

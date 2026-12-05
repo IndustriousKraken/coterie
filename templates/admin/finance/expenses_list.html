@@ -25,6 +25,10 @@
         </div>
     </div>
 
+    {% if let Some(msg) = error_message %}
+    <div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-sm text-red-900">{{ msg }}</div>
+    {% endif %}
+
     <!-- Filters -->
     <div class="bg-white rounded-lg shadow-sm mb-6 p-4">
         <form method="GET" action="/portal/admin/finance/expenses" class="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
@@ -98,7 +102,7 @@
                             <form class="inline ml-3"
                                   method="POST"
                                   action="/portal/admin/finance/expenses/{{ r.id }}/delete"
-                                  onsubmit="return confirm('Delete this expense?');">
+                                  data-confirm="Delete this expense?">
                                 <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
                                 <button type="submit" class="text-red-600 hover:text-red-800">Delete</button>
                             </form>

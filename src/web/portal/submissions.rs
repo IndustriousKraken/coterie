@@ -6,6 +6,11 @@
 //! in the reviewer's origin — the primary threat this feature guards.
 //! Ownership is enforced in the service (`get_authorized` / `update_owned`
 //! / `withdraw_owned`), which denies non-owners without disclosure.
+//!
+//! Every form here is an ordinary full-page POST. A submission that is
+//! not saved re-renders its page (422) with the reason and what was
+//! typed; a submission the caller may not see answers with the not-found
+//! page.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,24 +21,41 @@ use axum::{
     extract::{Multipart, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Redirect, Response},
-    Extension,
 };
 use tokio::fs;
 use tokio_util::io::ReaderStream;
+use uuid::Uuid;
 
 use crate::{
-    api::middleware::auth::{CurrentUser, SessionInfo},
-    auth::CsrfService,
     config::Settings,
     domain::{Submission, SubmissionStatus, SubmissionVisibility},
+    error::AppError,
     repository::SubmissionRepository,
     service::settings_service::SettingsService,
     service::submission_service::{
         CreateSubmissionInput, SubmissionService, UpdateSubmissionInput,
     },
-    web::templates::{BaseContext, HtmlTemplate},
-    web::uploads::save_uploaded_document,
+    web::{
+        portal::{
+            admin::forms::FormErrors,
+            form_page::{self, Missing, Viewer},
+        },
+        templates::{BaseContext, HtmlTemplate},
+        uploads::{delete_if_upload, save_uploaded_document},
+    },
 };
+
+const MISSING: Missing = Missing {
+    what: "submission",
+    back_href: "/portal/submissions",
+    back_label: "Back to my submissions",
+};
+
+const INTERRUPTED: &str =
+    "The upload was interrupted or too large, so the form did not arrive complete";
+const ATTACHMENT_NOT_KEPT: &str =
+    "The file you attached was not kept. Select it again before saving.";
+const ATTACHMENT_MAYBE_LOST: &str = "If you attached a file, select it again before saving.";
 
 // --- View models ---------------------------------------------------------
 
@@ -73,11 +95,64 @@ pub struct SubmissionDetail {
     pub can_reopen: bool,
     pub reviewer_note: Option<String>,
     pub attachment_path: Option<String>,
-    pub preferred_start_input: String,
-    pub duration_minutes: Option<i32>,
     pub created_at: String,
     pub updated_at: String,
     pub event_id: Option<String>,
+}
+
+/// The editable fields as text, exactly as a form shows them: blank for
+/// a new submission, the stored values on the edit form, or what was
+/// typed when a save was refused.
+#[derive(Default)]
+pub struct SubmissionInput {
+    pub title: String,
+    pub abstract_text: String,
+    pub visibility: String,
+    pub preferred_start: String,
+    pub duration_minutes: String,
+}
+
+impl SubmissionInput {
+    fn stored(submission: &Submission) -> Self {
+        Self {
+            title: submission.title.clone(),
+            abstract_text: submission.abstract_text.clone(),
+            visibility: submission.visibility_requested.as_wire().to_string(),
+            preferred_start: submission
+                .preferred_start
+                .map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string())
+                .unwrap_or_default(),
+            duration_minutes: submission
+                .duration_minutes
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Why a page is being shown again instead of the redirect that follows
+/// a successful action.
+#[derive(Default)]
+pub struct Refusal {
+    /// Problems with a submitted form, one per line.
+    pub errors: Vec<String>,
+    /// Shown under the errors when an attachment has to be chosen again.
+    pub attachment_note: Option<&'static str>,
+    /// Why a button on the page (withdraw, re-open, delete) did nothing.
+    pub action_message: Option<String>,
+}
+
+impl Refusal {
+    fn action(error: &AppError) -> Self {
+        Self {
+            action_message: Some(form_page::user_message(error)),
+            ..Self::default()
+        }
+    }
+
+    fn is_some(&self) -> bool {
+        !self.errors.is_empty() || self.action_message.is_some()
+    }
 }
 
 #[derive(Template)]
@@ -85,31 +160,19 @@ pub struct SubmissionDetail {
 pub struct SubmissionDetailTemplate {
     pub base: BaseContext,
     pub submission: SubmissionDetail,
+    pub form: SubmissionInput,
+    pub refusal: Refusal,
 }
 
 #[derive(Template)]
 #[template(path = "portal/submission_new.html")]
 pub struct NewSubmissionTemplate {
     pub base: BaseContext,
+    pub form: SubmissionInput,
+    pub refusal: Refusal,
 }
 
 // --- Helpers -------------------------------------------------------------
-
-/// Parse an HTML `datetime-local` value (`YYYY-MM-DDTHH:MM`[`:SS`]) into a
-/// naive-wall-clock `DateTime<Utc>` container. Empty/invalid → None.
-fn parse_local_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S"))
-        .ok()?;
-    Some(chrono::DateTime::from_naive_utc_and_offset(
-        parsed,
-        chrono::Utc,
-    ))
-}
 
 fn to_detail(s: Submission) -> SubmissionDetail {
     let is_editable = s.status == SubmissionStatus::Submitted;
@@ -128,94 +191,219 @@ fn to_detail(s: Submission) -> SubmissionDetail {
         can_reopen,
         reviewer_note: s.reviewer_note,
         attachment_path: s.attachment_path,
-        preferred_start_input: s
-            .preferred_start
-            .map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string())
-            .unwrap_or_default(),
-        duration_minutes: s.duration_minutes,
         created_at: s.created_at.format("%b %d, %Y %H:%M").to_string(),
         updated_at: s.updated_at.format("%b %d, %Y %H:%M").to_string(),
         event_id: s.event_id.map(|e| e.to_string()),
     }
 }
 
-/// Parsed submission form fields (create + edit share the same shape).
-struct SubmissionForm {
-    title: String,
-    abstract_text: String,
+/// A submission form as it arrived (create + edit share the shape).
+///
+/// Reading never fails outright: a body that stops early or a file the
+/// uploader rejects is recorded, so the fields that did arrive survive
+/// to be shown again.
+struct SubmittedForm {
+    input: SubmissionInput,
+    /// Path of the attachment this request saved. The handler owns that
+    /// file: unless a row ends up pointing at it, it must be discarded.
+    attachment_path: Option<String>,
+    attachment_attached: bool,
+    upload_error: Option<String>,
+    interrupted: bool,
+}
+
+/// The typed values of a [`SubmittedForm`] that passed validation.
+struct TypedFields {
     visibility: SubmissionVisibility,
     preferred_start: Option<chrono::DateTime<chrono::Utc>>,
     duration_minutes: Option<i32>,
-    /// Freshly-saved attachment path, or an upload error to surface.
-    attachment_path: Option<String>,
-    upload_error: Option<String>,
 }
 
-async fn parse_submission_form(uploads_dir: &str, multipart: &mut Multipart) -> SubmissionForm {
-    let mut form = SubmissionForm {
-        title: String::new(),
-        abstract_text: String::new(),
-        visibility: SubmissionVisibility::Members,
-        preferred_start: None,
-        duration_minutes: None,
-        attachment_path: None,
-        upload_error: None,
-    };
-    let mut preferred_start_str = String::new();
+impl SubmittedForm {
+    async fn read(multipart: &mut Multipart, uploads_dir: &str) -> Self {
+        let mut form = Self {
+            input: SubmissionInput::default(),
+            attachment_path: None,
+            attachment_attached: false,
+            upload_error: None,
+            interrupted: false,
+        };
 
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or("").to_string();
-        match name.as_str() {
-            "csrf_token" => {
-                let _ = field.text().await;
-            }
-            "title" => form.title = field.text().await.unwrap_or_default(),
-            "abstract" => form.abstract_text = field.text().await.unwrap_or_default(),
-            "visibility" => {
-                form.visibility =
-                    SubmissionVisibility::from_wire(&field.text().await.unwrap_or_default());
-            }
-            "preferred_start" => {
-                preferred_start_str = field.text().await.unwrap_or_default();
-            }
-            "duration_minutes" => {
-                let v = field.text().await.unwrap_or_default();
-                form.duration_minutes = v.trim().parse::<i32>().ok().filter(|d| *d > 0);
-            }
-            "attachment" => {
-                let filename = field.file_name().unwrap_or("").to_string();
-                if !filename.is_empty() {
-                    if let Ok(data) = field.bytes().await {
-                        if !data.is_empty() {
-                            match save_uploaded_document(uploads_dir, &data).await {
-                                Ok(path) => form.attachment_path = Some(path),
-                                Err(e) => form.upload_error = Some(e.to_string()),
-                            }
-                        }
-                    }
+        loop {
+            let field = match multipart.next_field().await {
+                Ok(Some(field)) => field,
+                Ok(None) => break,
+                Err(_) => {
+                    form.interrupted = true;
+                    break;
                 }
+            };
+            let name = field.name().unwrap_or_default().to_string();
+
+            if name == "attachment" {
+                // A file input left empty still sends a part, with an
+                // empty filename and no bytes.
+                let attached = field.file_name().is_some_and(|f| !f.is_empty());
+                form.attachment_attached |= attached;
+                let data = match field.bytes().await {
+                    Ok(data) => data,
+                    Err(_) => {
+                        form.interrupted = true;
+                        break;
+                    }
+                };
+                if !attached || data.is_empty() {
+                    continue;
+                }
+                match save_uploaded_document(uploads_dir, &data).await {
+                    Ok(path) => {
+                        let replaced = form.attachment_path.replace(path);
+                        delete_if_upload(uploads_dir, replaced.as_deref()).await;
+                    }
+                    Err(e) => form.upload_error = Some(form_page::user_message(&e)),
+                }
+                continue;
             }
-            _ => {
-                let _ = field.bytes().await;
+
+            let Ok(value) = field.text().await else {
+                form.interrupted = true;
+                break;
+            };
+            match name.as_str() {
+                "title" => form.input.title = value,
+                "abstract" => form.input.abstract_text = value,
+                "visibility" => form.input.visibility = value,
+                "preferred_start" => form.input.preferred_start = value,
+                "duration_minutes" => form.input.duration_minutes = value,
+                _ => {}
             }
         }
+
+        form
     }
-    form.preferred_start = parse_local_datetime(&preferred_start_str);
-    form
+
+    /// Check everything the handler owns; the service checks the rest.
+    /// A form that arrived incomplete reports only that — its gaps are
+    /// not the member's mistakes.
+    fn validate(&self) -> Result<TypedFields, Vec<String>> {
+        if self.interrupted {
+            return Err(vec![INTERRUPTED.to_string()]);
+        }
+        let mut errors = FormErrors::default();
+        if let Some(upload_error) = &self.upload_error {
+            errors.push(upload_error.clone());
+        }
+        let preferred_start = errors.datetime("Preferred date/time", &self.input.preferred_start);
+        let duration_minutes = errors.number::<i32>("Duration", &self.input.duration_minutes);
+        if duration_minutes.is_some_and(|minutes| minutes < 1) {
+            errors.push("Duration must be at least 1 minute");
+        }
+        if !errors.is_empty() {
+            return Err(errors.into_messages());
+        }
+        Ok(TypedFields {
+            visibility: SubmissionVisibility::from_wire(&self.input.visibility),
+            preferred_start,
+            duration_minutes,
+        })
+    }
+
+    /// Delete the attachment saved by [`Self::read`] and describe why the
+    /// page is back. Browsers cannot re-populate a file input, so an
+    /// attached file has to be chosen again — unless the uploader
+    /// rejected it, where its own error already says what to change.
+    async fn refused(mut self, uploads_dir: &str, errors: Vec<String>) -> (SubmissionInput, Refusal) {
+        delete_if_upload(uploads_dir, self.attachment_path.take().as_deref()).await;
+        let attachment_note = if self.upload_error.is_some() {
+            None
+        } else if self.attachment_attached {
+            Some(ATTACHMENT_NOT_KEPT)
+        } else if self.interrupted {
+            Some(ATTACHMENT_MAYBE_LOST)
+        } else {
+            None
+        };
+        (
+            self.input,
+            Refusal {
+                errors,
+                attachment_note,
+                action_message: None,
+            },
+        )
+    }
+}
+
+/// The detail page of a submission the viewer may see, or the not-found
+/// page. With a `refusal` it is the 422 answer to an action on that page
+/// that did nothing, showing `form` in place of the stored values.
+async fn detail_page(
+    viewer: &Viewer,
+    submission_service: &SubmissionService,
+    id: Uuid,
+    typed: Option<SubmissionInput>,
+    refusal: Refusal,
+) -> Response {
+    let member = &viewer.current_user.member;
+    let submission = match submission_service
+        .get_authorized(member.id, member.is_admin, id)
+        .await
+    {
+        Ok(submission) => submission,
+        Err(AppError::NotFound(_)) => return viewer.missing(MISSING).await,
+        Err(e) => return e.into_response(),
+    };
+    let mut refusal = refusal;
+    if submission.status != SubmissionStatus::Submitted && !refusal.errors.is_empty() {
+        // No edit form is shown any more, so "fix the following and
+        // submit again" would point at nothing.
+        refusal.action_message = Some(std::mem::take(&mut refusal.errors).join(" "));
+        refusal.attachment_note = None;
+    }
+    let failed = refusal.is_some();
+    form_page::page(
+        SubmissionDetailTemplate {
+            base: viewer.base().await,
+            form: typed.unwrap_or_else(|| SubmissionInput::stored(&submission)),
+            submission: to_detail(submission),
+            refusal,
+        },
+        failed,
+    )
+}
+
+/// What a button on the detail page answers when the service refuses.
+async fn action_refused(
+    viewer: &Viewer,
+    submission_service: &SubmissionService,
+    id: Uuid,
+    error: AppError,
+) -> Response {
+    match error {
+        AppError::NotFound(_) => viewer.missing(MISSING).await,
+        error => {
+            detail_page(
+                viewer,
+                submission_service,
+                id,
+                None,
+                Refusal::action(&error),
+            )
+            .await
+        }
+    }
 }
 
 // --- Handlers ------------------------------------------------------------
 
 pub async fn submissions_page(
     State(submission_repo): State<Arc<dyn SubmissionRepository>>,
-    State(csrf_service): State<Arc<CsrfService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    Extension(session): Extension<SessionInfo>,
+    viewer: Viewer,
 ) -> Response {
     // Surface a DB failure as a 500 rather than an empty list — silently
     // showing "no submissions" would hide a real outage from the member.
     let rows = match submission_repo
-        .list_for_member(current_user.member.id)
+        .list_for_member(viewer.current_user.member.id)
         .await
     {
         Ok(rows) => rows,
@@ -235,123 +423,127 @@ pub async fn submissions_page(
             can_reopen: s.status.is_reopenable(),
         })
         .collect();
-    let base = BaseContext::for_member(&csrf_service, &current_user, &session).await;
-    HtmlTemplate(SubmissionsTemplate { base, submissions }).into_response()
+    HtmlTemplate(SubmissionsTemplate {
+        base: viewer.base().await,
+        submissions,
+    })
+    .into_response()
 }
 
-pub async fn new_submission_page(
-    State(csrf_service): State<Arc<CsrfService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    Extension(session): Extension<SessionInfo>,
-) -> impl IntoResponse {
-    let base = BaseContext::for_member(&csrf_service, &current_user, &session).await;
-    HtmlTemplate(NewSubmissionTemplate { base })
+pub async fn new_submission_page(viewer: Viewer) -> Response {
+    HtmlTemplate(NewSubmissionTemplate {
+        base: viewer.base().await,
+        form: SubmissionInput::default(),
+        refusal: Refusal::default(),
+    })
+    .into_response()
 }
 
 pub async fn create_submission(
     State(settings): State<Arc<Settings>>,
     State(settings_service): State<Arc<SettingsService>>,
     State(submission_service): State<Arc<SubmissionService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     mut multipart: Multipart,
 ) -> Response {
     let uploads_dir = settings.server.private_uploads_path();
-    let form = parse_submission_form(&uploads_dir, &mut multipart).await;
-    if let Some(err) = form.upload_error {
-        return (StatusCode::UNPROCESSABLE_ENTITY, err).into_response();
-    }
-    let timezone = settings_service.org_timezone().await.name().to_string();
+    let submitted = SubmittedForm::read(&mut multipart, &uploads_dir).await;
 
-    let input = CreateSubmissionInput {
-        title: form.title,
-        abstract_text: form.abstract_text,
-        visibility_requested: form.visibility,
-        attachment_path: form.attachment_path.clone(),
-        preferred_start: form.preferred_start,
-        timezone,
-        duration_minutes: form.duration_minutes,
+    let errors = match submitted.validate() {
+        Ok(typed) => {
+            let input = CreateSubmissionInput {
+                title: submitted.input.title.clone(),
+                abstract_text: submitted.input.abstract_text.clone(),
+                visibility_requested: typed.visibility,
+                attachment_path: submitted.attachment_path.clone(),
+                preferred_start: typed.preferred_start,
+                timezone: settings_service.org_timezone().await.name().to_string(),
+                duration_minutes: typed.duration_minutes,
+            };
+            match submission_service
+                .create(viewer.current_user.member.id, input)
+                .await
+            {
+                Ok(created) => {
+                    return Redirect::to(&format!("/portal/submissions/{}", created.id))
+                        .into_response()
+                }
+                Err(e) => vec![form_page::user_message(&e)],
+            }
+        }
+        Err(errors) => errors,
     };
 
-    match submission_service
-        .create(current_user.member.id, input)
-        .await
-    {
-        Ok(created) => Redirect::to(&format!("/portal/submissions/{}", created.id)).into_response(),
-        Err(e) => {
-            // Roll back an orphaned upload if the create failed after save.
-            crate::web::uploads::delete_if_upload(&uploads_dir, form.attachment_path.as_deref())
-                .await;
-            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()
-        }
-    }
+    let (form, refusal) = submitted.refused(&uploads_dir, errors).await;
+    form_page::page(
+        NewSubmissionTemplate {
+            base: viewer.base().await,
+            form,
+            refusal,
+        },
+        true,
+    )
 }
 
 pub async fn submission_detail_page(
     State(submission_service): State<Arc<SubmissionService>>,
-    State(csrf_service): State<Arc<CsrfService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    Extension(session): Extension<SessionInfo>,
+    viewer: Viewer,
     Path(id): Path<String>,
 ) -> Response {
-    let id = match uuid::Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return viewer.missing(MISSING).await;
     };
-    let submission = match submission_service
-        .get_authorized(current_user.member.id, current_user.member.is_admin, id)
-        .await
-    {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    let base = BaseContext::for_member(&csrf_service, &current_user, &session).await;
-    HtmlTemplate(SubmissionDetailTemplate {
-        base,
-        submission: to_detail(submission),
-    })
-    .into_response()
+    detail_page(&viewer, &submission_service, id, None, Refusal::default()).await
 }
 
 pub async fn update_submission(
     State(settings): State<Arc<Settings>>,
     State(settings_service): State<Arc<SettingsService>>,
     State(submission_service): State<Arc<SubmissionService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     Path(id): Path<String>,
     mut multipart: Multipart,
 ) -> Response {
-    let id = match uuid::Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
     let uploads_dir = settings.server.private_uploads_path();
-    let form = parse_submission_form(&uploads_dir, &mut multipart).await;
-    if let Some(err) = form.upload_error {
-        return (StatusCode::UNPROCESSABLE_ENTITY, err).into_response();
-    }
-    let timezone = settings_service.org_timezone().await.name().to_string();
-
-    let input = UpdateSubmissionInput {
-        title: form.title,
-        abstract_text: form.abstract_text,
-        visibility_requested: form.visibility,
-        preferred_start: form.preferred_start,
-        timezone,
-        duration_minutes: form.duration_minutes,
-        new_attachment_path: form.attachment_path.clone(),
+    let submitted = SubmittedForm::read(&mut multipart, &uploads_dir).await;
+    let Ok(id) = Uuid::parse_str(&id) else {
+        submitted.refused(&uploads_dir, Vec::new()).await;
+        return viewer.missing(MISSING).await;
     };
 
-    match submission_service
-        .update_owned(current_user.member.id, id, input, &uploads_dir)
-        .await
-    {
-        Ok(_) => Redirect::to(&format!("/portal/submissions/{}", id)).into_response(),
-        Err(e) => {
-            crate::web::uploads::delete_if_upload(&uploads_dir, form.attachment_path.as_deref())
-                .await;
-            e.into_response()
+    let errors = match submitted.validate() {
+        Ok(typed) => {
+            let input = UpdateSubmissionInput {
+                title: submitted.input.title.clone(),
+                abstract_text: submitted.input.abstract_text.clone(),
+                visibility_requested: typed.visibility,
+                preferred_start: typed.preferred_start,
+                timezone: settings_service.org_timezone().await.name().to_string(),
+                duration_minutes: typed.duration_minutes,
+                new_attachment_path: submitted.attachment_path.clone(),
+            };
+            match submission_service
+                .update_owned(viewer.current_user.member.id, id, input, &uploads_dir)
+                .await
+            {
+                Ok(_) => {
+                    return Redirect::to(&format!("/portal/submissions/{}", id)).into_response()
+                }
+                // Not the caller's to edit (or not there at all): the same
+                // page either way, and never the detail page — an admin
+                // may view a member's submission but not edit it here.
+                Err(AppError::NotFound(_)) => {
+                    submitted.refused(&uploads_dir, Vec::new()).await;
+                    return viewer.missing(MISSING).await;
+                }
+                Err(e) => vec![form_page::user_message(&e)],
+            }
         }
-    }
+        Err(errors) => errors,
+    };
+
+    let (form, refusal) = submitted.refused(&uploads_dir, errors).await;
+    detail_page(&viewer, &submission_service, id, Some(form), refusal).await
 }
 
 #[derive(serde::Deserialize)]
@@ -361,65 +553,65 @@ pub struct WithdrawQuery {
 
 pub async fn withdraw_submission(
     State(submission_service): State<Arc<SubmissionService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     Path(id): Path<String>,
     Query(query): Query<WithdrawQuery>,
 ) -> Response {
-    let id = match uuid::Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return viewer.missing(MISSING).await;
     };
     match submission_service
-        .withdraw_owned(current_user.member.id, id)
+        .withdraw_owned(viewer.current_user.member.id, id)
         .await
     {
         Ok(_) if query.from.as_deref() == Some("list") => {
             Redirect::to("/portal/submissions").into_response()
         }
         Ok(_) => Redirect::to(&format!("/portal/submissions/{}", id)).into_response(),
-        Err(e) => e.into_response(),
+        Err(e) => action_refused(&viewer, &submission_service, id, e).await,
     }
 }
 
 /// Owner deletes their own terminal (`withdrawn`/`declined`) submission.
-/// Ownership + state guard live in the service; a refusal returns its
-/// error unchanged. On success the row is gone, so redirect to the list.
+/// Ownership + state guard live in the service; a refusal is shown on the
+/// submission's page. On success the row is gone, so redirect to the list.
 pub async fn delete_submission(
     State(settings): State<Arc<Settings>>,
     State(submission_service): State<Arc<SubmissionService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     Path(id): Path<String>,
 ) -> Response {
-    let id = match uuid::Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return viewer.missing(MISSING).await;
     };
     match submission_service
         .delete(
-            current_user.member.id,
+            viewer.current_user.member.id,
             id,
             &settings.server.private_uploads_path(),
         )
         .await
     {
         Ok(_) => Redirect::to("/portal/submissions").into_response(),
-        Err(e) => e.into_response(),
+        Err(e) => action_refused(&viewer, &submission_service, id, e).await,
     }
 }
 
 /// Owner re-opens their own `withdrawn` submission back to `submitted`.
 pub async fn reopen_submission(
     State(submission_service): State<Arc<SubmissionService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     Path(id): Path<String>,
 ) -> Response {
-    let id = match uuid::Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return viewer.missing(MISSING).await;
     };
-    match submission_service.reopen(current_user.member.id, id).await {
+    match submission_service
+        .reopen(viewer.current_user.member.id, id)
+        .await
+    {
         Ok(_) => Redirect::to(&format!("/portal/submissions/{}", id)).into_response(),
-        Err(e) => e.into_response(),
+        Err(e) => action_refused(&viewer, &submission_service, id, e).await,
     }
 }
 
@@ -430,60 +622,58 @@ pub async fn reopen_submission(
 /// viewer's origin. Attachments live in the private uploads root, which
 /// the public `/uploads/:filename` route is not mounted on — this is the
 /// only route that can reach them at all.
+///
+/// Every refusal is the same not-found page, so a denial discloses
+/// nothing about whether the submission or its file exists.
 pub async fn download_attachment(
     State(settings): State<Arc<Settings>>,
     State(submission_repo): State<Arc<dyn SubmissionRepository>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     Path(id): Path<String>,
 ) -> Response {
-    let id = match uuid::Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let submission = match submission_repo.find_by_id(id).await {
-        Ok(Some(s)) => s,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
+    let private_root = settings.server.private_uploads_path();
+    match open_attachment(&submission_repo, &viewer, &id, &private_root).await {
+        Some(file) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/pdf"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"submission.pdf\"",
+                ),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Body::from_stream(ReaderStream::new(file)),
+        )
+            .into_response(),
+        None => viewer.missing(MISSING).await,
+    }
+}
 
-    let is_owner = submission.submitter_member_id == current_user.member.id;
-    let is_admin = current_user.member.is_admin;
+async fn open_attachment(
+    submission_repo: &Arc<dyn SubmissionRepository>,
+    viewer: &Viewer,
+    id: &str,
+    private_root: &str,
+) -> Option<fs::File> {
+    let id = Uuid::parse_str(id).ok()?;
+    let submission = submission_repo.find_by_id(id).await.ok()??;
+
+    let member = &viewer.current_user.member;
+    let is_owner = submission.submitter_member_id == member.id;
     let accepted_public = matches!(
         submission.status,
         SubmissionStatus::Accepted | SubmissionStatus::Scheduled
     ) && submission.visibility_requested == SubmissionVisibility::Public;
-
-    if !(is_owner || is_admin || accepted_public) {
-        // Deny without disclosure.
-        return StatusCode::NOT_FOUND.into_response();
+    if !(is_owner || member.is_admin || accepted_public) {
+        return None;
     }
 
-    let Some(stored) = submission.attachment_path else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some(filename) = crate::web::uploads::upload_filename(&stored) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-
+    let stored = submission.attachment_path?;
+    let filename = crate::web::uploads::upload_filename(&stored)?;
     // Always the private root: attachments live there, and a row still
     // carrying a pre-migration `uploads/` path simply resolves to nothing.
-    let path = PathBuf::from(settings.server.private_uploads_path()).join(filename);
-    let file = match fs::File::open(&path).await {
-        Ok(f) => f,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let stream = ReaderStream::new(file);
-    let body = Body::from_stream(stream);
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/pdf"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"submission.pdf\"",
-            ),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        body,
-    )
-        .into_response()
+    fs::File::open(PathBuf::from(private_root).join(filename))
+        .await
+        .ok()
 }

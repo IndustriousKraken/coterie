@@ -1,0 +1,14 @@
+{# Error banner of a form page re-rendered after a submission that was
+   not saved. Included just above the form card; reads `errors` (a list
+   of messages) and `noun` (what the form saves, e.g. "event type") from
+   the including template. Same markup as the banner in event_new.html. #}
+{% if !errors.is_empty() %}
+<div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-sm text-red-900">
+    <p class="font-medium">The {{ noun }} was not saved. Fix the following and submit again:</p>
+    <ul class="mt-2 ml-6 list-disc space-y-1">
+        {% for error in errors %}
+        <li>{{ error }}</li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}

@@ -76,5 +76,15 @@ pub fn create_web_routes(state: AppState) -> Router {
         .route("/uploads/:filename", get(uploads::serve_upload))
         // Serve static assets (CSS, etc.) — no auth required
         .nest_service("/static", ServeDir::new("static"))
-        .with_state(state)
+        .with_state(state.clone())
+        // Layered here as well as in `api::create_app`: the two routers
+        // are combined with `Router::merge`, and a layer added to one
+        // side before the merge never reaches the other side's routes.
+        // Without this every HTML page (login, the whole portal) went
+        // out with no Content-Security-Policy, X-Frame-Options, nosniff
+        // or HSTS, and with the nonce placeholder left unsubstituted.
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            crate::api::middleware::security_headers::security_headers,
+        ))
 }

@@ -21,6 +21,8 @@
     </div>
 
     <div class="max-w-2xl">
+        {% let noun = "membership type" %}
+        {% include "admin/_form_errors.html" %}
         <div class="bg-white rounded-lg shadow-sm">
             {% if is_edit %}
             {% if let Some(t) = membership_type.as_ref() %}
@@ -104,7 +106,7 @@
                                        id="color-picker"
                                        value="{% if let Some(t) = membership_type.as_ref() %}{% if let Some(c) = t.color.as_ref() %}{{ c }}{% else %}#4CAF50{% endif %}{% else %}#4CAF50{% endif %}"
                                        class="h-10 w-14 rounded border border-gray-300 cursor-pointer"
-                                       onchange="document.getElementById('color-input').value = this.value">
+                                       data-sync-value="#color-input">
                                 <input type="text"
                                        id="color-input"
                                        name="color"
@@ -112,7 +114,7 @@
                                        placeholder="#4CAF50"
                                        pattern="^#[0-9A-Fa-f]{6}$"
                                        class="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-                                       onchange="document.getElementById('color-picker').value = this.value || '#4CAF50'">
+                                       data-sync-value="#color-picker" data-sync-default="#4CAF50">
                             </div>
                             <p class="text-xs text-gray-400 mt-1">Hex color for badges</p>
                         </div>

@@ -6,39 +6,34 @@
 //! is unavailable (simulating a transient DB failure), the underlying
 //! type mutation still commits.
 //!
-//! These tests exercise the handlers directly via their extractor types
-//! (`State`, `Extension`, `Path`, `axum::Form`); we don't spin up a full
-//! axum router because the only behavior under test is the audit-log
-//! write that happens inside each handler after a successful service call.
+//! The mutations are posted through the real portal router as the signed-in
+//! admin, so the audit row is checked for the request an admin's browser
+//! actually sends.
 
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
-    Extension,
+    body::Body,
+    http::{header, Request, StatusCode},
+    Router,
 };
 use coterie::{
-    api::{
-        middleware::auth::CurrentUser,
-        state::{AnnouncementBasicTypeService, EventBasicTypeService},
+    api::middleware::auth::CurrentUser,
+    domain::{
+        BasicTypeKind, CreateBasicTypeRequest, CreateMembershipTypeRequest, Member, MemberStatus,
+        UpdateMemberRequest,
     },
-    domain::{BasicTypeKind, CreateBasicTypeRequest, CreateMembershipTypeRequest, Member},
     error::AppError,
     repository::{
         BasicTypeRepository, MembershipTypeRepository, SqliteBasicTypeRepository,
         SqliteMembershipTypeRepository,
     },
     service::{
-        audit_service::AuditService, basic_type_service::BasicTypeService,
-        membership_type_service::MembershipTypeService,
-    },
-    web::portal::admin::types::{
-        admin_create_basic_type, admin_create_membership_type, admin_delete_basic_type,
-        admin_delete_membership_type, admin_update_basic_type, admin_update_membership_type,
-        BasicTypeForm, MembershipTypeForm,
+        basic_type_service::BasicTypeService, membership_type_service::MembershipTypeService,
     },
 };
 use sqlx::SqlitePool;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 mod common;
@@ -53,8 +48,31 @@ struct H {
     event_svc: Arc<BasicTypeService>,
     announcement_svc: Arc<BasicTypeService>,
     membership_svc: Arc<MembershipTypeService>,
-    audit: Arc<AuditService>,
     current_user: CurrentUser,
+    app: Router,
+    session: String,
+}
+
+impl H {
+    /// Post a form as the signed-in admin and require that it was
+    /// accepted (every successful mutation here answers with a redirect).
+    async fn post(&self, uri: &str, fields: &[(&str, &str)]) {
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::COOKIE, format!("session={}", self.session))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(serde_urlencoded::to_string(fields).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "POST {uri}");
+    }
 }
 
 async fn build_harness() -> H {
@@ -72,9 +90,26 @@ async fn build_harness() -> H {
     let membership_repo: Arc<dyn MembershipTypeRepository> =
         Arc::new(SqliteMembershipTypeRepository::new(pool.clone()));
     let membership_svc = Arc::new(MembershipTypeService::new(membership_repo));
-    let audit = Arc::new(AuditService::new(pool.clone()));
-
     let member_id = common::make_member(&pool).await;
+    let state = common::build_app_state(pool.clone()).await;
+    let members = &state.service_context.member_repo;
+    members
+        .update(
+            member_id,
+            UpdateMemberRequest {
+                status: Some(MemberStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("activate member");
+    members.set_admin(member_id, true).await.expect("set admin");
+    let (_, session) = state
+        .service_context
+        .auth_service
+        .create_session(member_id, 24)
+        .await
+        .expect("create session");
     let member = fetch_member(&pool, member_id).await;
     let current_user = CurrentUser { member };
 
@@ -83,8 +118,9 @@ async fn build_harness() -> H {
         event_svc,
         announcement_svc,
         membership_svc,
-        audit,
         current_user,
+        app: coterie::web::create_web_routes(state),
+        session,
     }
 }
 
@@ -141,28 +177,17 @@ async fn fetch_audit_rows(pool: &SqlitePool, entity_type: &str, entity_id: Uuid)
     .collect()
 }
 
-fn basic_form(name: &str) -> BasicTypeForm {
-    BasicTypeForm {
-        name: name.to_string(),
-        slug: None,
-        description: None,
-        color: None,
-        icon: None,
-        is_active: Some("on".to_string()),
-    }
+fn basic_fields(name: &str) -> [(&'static str, &str); 2] {
+    [("name", name), ("is_active", "on")]
 }
 
-fn membership_form(name: &str) -> MembershipTypeForm {
-    MembershipTypeForm {
-        name: name.to_string(),
-        slug: None,
-        description: None,
-        color: None,
-        icon: None,
-        fee_dollars: "10.00".to_string(),
-        billing_period: "monthly".to_string(),
-        is_active: Some("on".to_string()),
-    }
+fn membership_fields(name: &str) -> [(&'static str, &str); 4] {
+    [
+        ("name", name),
+        ("fee_dollars", "10.00"),
+        ("billing_period", "monthly"),
+        ("is_active", "on"),
+    ]
 }
 
 async fn type_id_for(svc: &BasicTypeService, name: &str) -> Uuid {
@@ -193,13 +218,9 @@ async fn membership_id_for(svc: &MembershipTypeService, name: &str) -> Uuid {
 async fn create_event_type_writes_audit_row() {
     let h = build_harness().await;
 
-    let _ = admin_create_basic_type(
-        State(EventBasicTypeService(h.event_svc.clone())),
-        State(AnnouncementBasicTypeService(h.announcement_svc.clone())),
-        State(h.audit.clone()),
-        Extension(h.current_user.clone()),
-        Path("event".to_string()),
-        axum::Form(basic_form("Workshop")),
+    h.post(
+        "/portal/admin/types/event/new",
+        &basic_fields("Workshop"),
     )
     .await;
 
@@ -238,15 +259,9 @@ async fn update_event_type_writes_audit_row_with_old_and_new_names() {
         .await
         .expect("seed event type");
 
-    let mut form = basic_form("Tournament");
-    form.slug = None;
-    let _ = admin_update_basic_type(
-        State(EventBasicTypeService(h.event_svc.clone())),
-        State(AnnouncementBasicTypeService(h.announcement_svc.clone())),
-        State(h.audit.clone()),
-        Extension(h.current_user.clone()),
-        Path(("event".to_string(), created.id.to_string())),
-        axum::Form(form),
+    h.post(
+        &format!("/portal/admin/types/event/{}", created.id),
+        &basic_fields("Tournament"),
     )
     .await;
 
@@ -274,12 +289,9 @@ async fn delete_event_type_writes_audit_row_with_old_name() {
         .await
         .expect("seed event type");
 
-    let _ = admin_delete_basic_type(
-        State(EventBasicTypeService(h.event_svc.clone())),
-        State(AnnouncementBasicTypeService(h.announcement_svc.clone())),
-        State(h.audit.clone()),
-        Extension(h.current_user.clone()),
-        Path(("event".to_string(), created.id.to_string())),
+    h.post(
+        &format!("/portal/admin/types/event/{}/delete", created.id),
+        &[],
     )
     .await;
 
@@ -299,13 +311,9 @@ async fn delete_event_type_writes_audit_row_with_old_name() {
 async fn create_announcement_type_writes_audit_row() {
     let h = build_harness().await;
 
-    let _ = admin_create_basic_type(
-        State(EventBasicTypeService(h.event_svc.clone())),
-        State(AnnouncementBasicTypeService(h.announcement_svc.clone())),
-        State(h.audit.clone()),
-        Extension(h.current_user.clone()),
-        Path("announcement".to_string()),
-        axum::Form(basic_form("Newsletter")),
+    h.post(
+        "/portal/admin/types/announcement/new",
+        &basic_fields("Newsletter"),
     )
     .await;
 
@@ -335,13 +343,9 @@ async fn update_announcement_type_writes_audit_row() {
         .await
         .expect("seed announcement type");
 
-    let _ = admin_update_basic_type(
-        State(EventBasicTypeService(h.event_svc.clone())),
-        State(AnnouncementBasicTypeService(h.announcement_svc.clone())),
-        State(h.audit.clone()),
-        Extension(h.current_user.clone()),
-        Path(("announcement".to_string(), created.id.to_string())),
-        axum::Form(basic_form("Bulletin")),
+    h.post(
+        &format!("/portal/admin/types/announcement/{}", created.id),
+        &basic_fields("Bulletin"),
     )
     .await;
 
@@ -369,12 +373,9 @@ async fn delete_announcement_type_writes_audit_row() {
         .await
         .expect("seed announcement type");
 
-    let _ = admin_delete_basic_type(
-        State(EventBasicTypeService(h.event_svc.clone())),
-        State(AnnouncementBasicTypeService(h.announcement_svc.clone())),
-        State(h.audit.clone()),
-        Extension(h.current_user.clone()),
-        Path(("announcement".to_string(), created.id.to_string())),
+    h.post(
+        &format!("/portal/admin/types/announcement/{}/delete", created.id),
+        &[],
     )
     .await;
 
@@ -394,11 +395,9 @@ async fn delete_announcement_type_writes_audit_row() {
 async fn create_membership_type_writes_audit_row() {
     let h = build_harness().await;
 
-    let _ = admin_create_membership_type(
-        State(h.membership_svc.clone()),
-        State(h.audit.clone()),
-        Extension(h.current_user.clone()),
-        axum::Form(membership_form("Annual")),
+    h.post(
+        "/portal/admin/types/membership/new",
+        &membership_fields("Annual"),
     )
     .await;
 
@@ -430,12 +429,9 @@ async fn update_membership_type_writes_audit_row() {
         .await
         .expect("seed membership type");
 
-    let _ = admin_update_membership_type(
-        State(h.membership_svc.clone()),
-        State(h.audit.clone()),
-        Extension(h.current_user.clone()),
-        Path(created.id.to_string()),
-        axum::Form(membership_form("Premium")),
+    h.post(
+        &format!("/portal/admin/types/membership/{}", created.id),
+        &membership_fields("Premium"),
     )
     .await;
 
@@ -465,11 +461,9 @@ async fn delete_membership_type_writes_audit_row() {
         .await
         .expect("seed membership type");
 
-    let _ = admin_delete_membership_type(
-        State(h.membership_svc.clone()),
-        State(h.audit.clone()),
-        Extension(h.current_user.clone()),
-        Path(created.id.to_string()),
+    h.post(
+        &format!("/portal/admin/types/membership/{}/delete", created.id),
+        &[],
     )
     .await;
 
@@ -657,13 +651,9 @@ async fn type_mutation_commits_when_audit_insert_fails() {
         .await
         .expect("drop audit_logs");
 
-    let _ = admin_create_basic_type(
-        State(EventBasicTypeService(h.event_svc.clone())),
-        State(AnnouncementBasicTypeService(h.announcement_svc.clone())),
-        State(h.audit.clone()),
-        Extension(h.current_user.clone()),
-        Path("event".to_string()),
-        axum::Form(basic_form("Workshop")),
+    h.post(
+        "/portal/admin/types/event/new",
+        &basic_fields("Workshop"),
     )
     .await;
 

@@ -27,7 +27,7 @@
         <div class="px-6 py-4 border-b">
             <h2 class="text-lg font-semibold text-gray-900">Saved Cards</h2>
         </div>
-        <div id="saved-cards" hx-get="/portal/api/payments/cards" hx-trigger="load" hx-swap="innerHTML">
+        <div id="saved-cards" hx-get="/portal/api/payments/cards" hx-trigger="load, refresh" hx-swap="innerHTML">
             <div class="p-6 text-center text-gray-500">Loading...</div>
         </div>
     </div>

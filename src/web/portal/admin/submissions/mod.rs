@@ -22,10 +22,20 @@ use crate::{
     api::middleware::auth::{CurrentUser, SessionInfo},
     auth::CsrfService,
     domain::{Submission, SubmissionStatus},
+    error::AppError,
     repository::{MemberRepository, SubmissionRepository},
     service::settings_service::SettingsService,
     service::submission_service::{PromoteSchedule, SubmissionService},
-    web::templates::{BaseContext, HtmlTemplate},
+    web::{
+        portal::form_page::{self, Missing, Viewer},
+        templates::{BaseContext, HtmlTemplate},
+    },
+};
+
+const MISSING: Missing = Missing {
+    what: "submission",
+    back_href: "/portal/admin/submissions",
+    back_label: "Back to the review queue",
 };
 
 pub struct AdminSubmissionRow {
@@ -57,8 +67,6 @@ pub struct AdminSubmissionDetail {
     pub is_decidable: bool,
     pub reviewer_note: Option<String>,
     pub attachment_path: Option<String>,
-    pub schedule_default: String,
-    pub duration_minutes: Option<i32>,
     pub created_at: String,
     pub updated_at: String,
     pub event_id: Option<String>,
@@ -69,6 +77,8 @@ pub struct AdminSubmissionDetail {
 pub struct AdminSubmissionDetailTemplate {
     pub base: BaseContext,
     pub submission: AdminSubmissionDetail,
+    pub form: ReviewInput,
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,28 +134,73 @@ pub async fn admin_submissions_page(
     HtmlTemplate(AdminSubmissionsTemplate { base, submissions }).into_response()
 }
 
-pub async fn admin_submission_detail_page(
-    State(submission_service): State<Arc<SubmissionService>>,
-    State(member_repo): State<Arc<dyn MemberRepository>>,
-    State(csrf_service): State<Arc<CsrfService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    Extension(session): Extension<SessionInfo>,
-    Path(id): Path<String>,
+/// What the accept / decline forms show: the member's preferred slot and
+/// blank notes, or what the reviewer typed when a decision was refused.
+#[derive(Default)]
+pub struct ReviewInput {
+    pub schedule_start: String,
+    pub duration_minutes: String,
+    pub accept_note: String,
+    pub decline_note: String,
+}
+
+impl ReviewInput {
+    fn stored(submission: &Submission) -> Self {
+        Self {
+            schedule_start: submission
+                .preferred_start
+                .map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string())
+                .unwrap_or_default(),
+            duration_minutes: submission
+                .duration_minutes
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Which form a refused review action came from, with what was typed in
+/// it. The other form keeps what a fresh page shows.
+enum Typed {
+    Nothing,
+    Accept(ReviewInput),
+    DeclineNote(String),
+}
+
+/// The review page of a submission, or the not-found page. With a
+/// `refusal` it is the 422 answer to a review action that did nothing,
+/// showing what the reviewer typed.
+async fn detail_page(
+    submission_service: &SubmissionService,
+    member_repo: &Arc<dyn MemberRepository>,
+    viewer: &Viewer,
+    id: uuid::Uuid,
+    refusal: Option<(String, Typed)>,
 ) -> Response {
-    let id = match uuid::Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return axum::http::StatusCode::NOT_FOUND.into_response(),
-    };
     // Admins are exempt from ownership — pass is_admin so review works.
     let s = match submission_service
-        .get_authorized(current_user.member.id, true, id)
+        .get_authorized(viewer.current_user.member.id, true, id)
         .await
     {
         Ok(s) => s,
+        Err(AppError::NotFound(_)) => return viewer.missing(MISSING).await,
         Err(e) => return e.into_response(),
     };
-    let (name, email) = submitter_name(&member_repo, &s).await;
-    let base = BaseContext::for_member(&csrf_service, &current_user, &session).await;
+    let (name, email) = submitter_name(member_repo, &s).await;
+    let failed = refusal.is_some();
+    let (error_message, typed) = match refusal {
+        Some((message, typed)) => (Some(message), typed),
+        None => (None, Typed::Nothing),
+    };
+    let form = match typed {
+        Typed::Nothing => ReviewInput::stored(&s),
+        Typed::Accept(typed) => typed,
+        Typed::DeclineNote(decline_note) => ReviewInput {
+            decline_note,
+            ..ReviewInput::stored(&s)
+        },
+    };
     let detail = AdminSubmissionDetail {
         id: s.id.to_string(),
         submitter_name: name,
@@ -161,65 +216,104 @@ pub async fn admin_submission_detail_page(
         ),
         reviewer_note: s.reviewer_note,
         attachment_path: s.attachment_path,
-        schedule_default: s
-            .preferred_start
-            .map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string())
-            .unwrap_or_default(),
-        duration_minutes: s.duration_minutes,
         created_at: s.created_at.format("%b %d, %Y %H:%M").to_string(),
         updated_at: s.updated_at.format("%b %d, %Y %H:%M").to_string(),
         event_id: s.event_id.map(|e| e.to_string()),
     };
-    HtmlTemplate(AdminSubmissionDetailTemplate {
-        base,
-        submission: detail,
-    })
-    .into_response()
+    form_page::page(
+        AdminSubmissionDetailTemplate {
+            base: viewer.base().await,
+            submission: detail,
+            form,
+            error_message,
+        },
+        failed,
+    )
+}
+
+/// What a review action answers: back to the page on success, the page
+/// with the reason (422) when the service refuses.
+async fn action_response(
+    result: Result<Submission, AppError>,
+    submission_service: &SubmissionService,
+    member_repo: &Arc<dyn MemberRepository>,
+    viewer: &Viewer,
+    id: uuid::Uuid,
+    typed: Typed,
+) -> Response {
+    match result {
+        Ok(_) => Redirect::to(&format!("/portal/admin/submissions/{}", id)).into_response(),
+        Err(AppError::NotFound(_)) => viewer.missing(MISSING).await,
+        Err(e) => {
+            let refusal = Some((form_page::user_message(&e), typed));
+            detail_page(submission_service, member_repo, viewer, id, refusal).await
+        }
+    }
+}
+
+pub async fn admin_submission_detail_page(
+    State(submission_service): State<Arc<SubmissionService>>,
+    State(member_repo): State<Arc<dyn MemberRepository>>,
+    viewer: Viewer,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(id) = uuid::Uuid::parse_str(&id) else {
+        return viewer.missing(MISSING).await;
+    };
+    detail_page(&submission_service, &member_repo, &viewer, id, None).await
 }
 
 pub async fn admin_start_review(
     State(submission_service): State<Arc<SubmissionService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    State(member_repo): State<Arc<dyn MemberRepository>>,
+    viewer: Viewer,
     Path(id): Path<String>,
 ) -> Response {
-    let id = match uuid::Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return axum::http::StatusCode::NOT_FOUND.into_response(),
+    let Ok(id) = uuid::Uuid::parse_str(&id) else {
+        return viewer.missing(MISSING).await;
     };
-    match submission_service
-        .start_review(current_user.member.id, id)
-        .await
-    {
-        Ok(_) => Redirect::to(&format!("/portal/admin/submissions/{}", id)).into_response(),
-        Err(e) => e.into_response(),
-    }
+    let result = submission_service
+        .start_review(viewer.current_user.member.id, id)
+        .await;
+    action_response(
+        result,
+        &submission_service,
+        &member_repo,
+        &viewer,
+        id,
+        Typed::Nothing,
+    )
+    .await
 }
 
 pub async fn admin_accept_submission(
     State(submission_service): State<Arc<SubmissionService>>,
+    State(member_repo): State<Arc<dyn MemberRepository>>,
     State(settings_service): State<Arc<SettingsService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     Path(id): Path<String>,
     Form(form): Form<DecisionForm>,
 ) -> Response {
-    let id = match uuid::Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return axum::http::StatusCode::NOT_FOUND.into_response(),
+    let Ok(id) = uuid::Uuid::parse_str(&id) else {
+        return viewer.missing(MISSING).await;
     };
-    let reviewer_note = form.reviewer_note.filter(|s| !s.trim().is_empty());
+    let typed = ReviewInput {
+        schedule_start: form.schedule_start.unwrap_or_default(),
+        duration_minutes: form.duration_minutes.unwrap_or_default(),
+        accept_note: form.reviewer_note.unwrap_or_default(),
+        decline_note: String::new(),
+    };
+    let reviewer_note = Some(typed.accept_note.clone()).filter(|s| !s.trim().is_empty());
 
     // Build a schedule only when the admin supplied a start time.
-    let schedule = match form
-        .schedule_start
-        .as_deref()
-        .and_then(parse_local_datetime)
-    {
+    let schedule = match parse_local_datetime(&typed.schedule_start) {
         Some(start) => {
             let timezone = settings_service.org_timezone().await.name().to_string();
-            let duration_minutes = form
+            let duration_minutes = typed
                 .duration_minutes
-                .as_deref()
-                .and_then(|v| v.trim().parse::<i32>().ok())
+                .trim()
+                .parse::<i32>()
+                .ok()
                 .filter(|d| *d > 0);
             Some(PromoteSchedule {
                 start,
@@ -230,33 +324,44 @@ pub async fn admin_accept_submission(
         None => None,
     };
 
-    match submission_service
-        .accept(current_user.member.id, id, reviewer_note, schedule)
-        .await
-    {
-        Ok(_) => Redirect::to(&format!("/portal/admin/submissions/{}", id)).into_response(),
-        Err(e) => e.into_response(),
-    }
+    let result = submission_service
+        .accept(viewer.current_user.member.id, id, reviewer_note, schedule)
+        .await;
+    action_response(
+        result,
+        &submission_service,
+        &member_repo,
+        &viewer,
+        id,
+        Typed::Accept(typed),
+    )
+    .await
 }
 
 pub async fn admin_decline_submission(
     State(submission_service): State<Arc<SubmissionService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    State(member_repo): State<Arc<dyn MemberRepository>>,
+    viewer: Viewer,
     Path(id): Path<String>,
     Form(form): Form<DecisionForm>,
 ) -> Response {
-    let id = match uuid::Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return axum::http::StatusCode::NOT_FOUND.into_response(),
+    let Ok(id) = uuid::Uuid::parse_str(&id) else {
+        return viewer.missing(MISSING).await;
     };
-    let reviewer_note = form.reviewer_note.filter(|s| !s.trim().is_empty());
-    match submission_service
-        .decline(current_user.member.id, id, reviewer_note)
-        .await
-    {
-        Ok(_) => Redirect::to(&format!("/portal/admin/submissions/{}", id)).into_response(),
-        Err(e) => e.into_response(),
-    }
+    let typed = form.reviewer_note.unwrap_or_default();
+    let reviewer_note = Some(typed.clone()).filter(|s| !s.trim().is_empty());
+    let result = submission_service
+        .decline(viewer.current_user.member.id, id, reviewer_note)
+        .await;
+    action_response(
+        result,
+        &submission_service,
+        &member_repo,
+        &viewer,
+        id,
+        Typed::DeclineNote(typed),
+    )
+    .await
 }
 
 /// Parse an HTML `datetime-local` value into a naive-wall-clock

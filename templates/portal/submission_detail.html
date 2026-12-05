@@ -19,6 +19,23 @@
     </div>
     {% endif %}
 
+    {% if let Some(msg) = refusal.action_message %}
+    <div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-sm text-red-900">{{ msg }}</div>
+    {% endif %}
+    {% if !refusal.errors.is_empty() %}
+    <div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-sm text-red-900">
+        <p class="font-medium">The submission was not saved. Fix the following and submit again:</p>
+        <ul class="mt-2 ml-6 list-disc space-y-1">
+            {% for error in refusal.errors %}
+            <li>{{ error }}</li>
+            {% endfor %}
+        </ul>
+        {% if let Some(note) = refusal.attachment_note %}
+        <p class="mt-2">{{ note }}</p>
+        {% endif %}
+    </div>
+    {% endif %}
+
     {% if submission.is_editable %}
     <form method="post" action="/portal/submissions/{{ submission.id }}/update" enctype="multipart/form-data"
           class="bg-white rounded-lg shadow-sm p-6 space-y-5">
@@ -26,32 +43,31 @@
 
         <div>
             <label for="title" class="block text-sm font-medium text-gray-900">Title</label>
-            <input type="text" id="title" name="title" required maxlength="200" value="{{ submission.title }}"
+            <input type="text" id="title" name="title" required maxlength="200" value="{{ form.title }}"
                    class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm sm:text-sm">
         </div>
         <div>
             <label for="abstract" class="block text-sm font-medium text-gray-900">Abstract</label>
             <textarea id="abstract" name="abstract" rows="6" maxlength="5000"
-                      class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm sm:text-sm">{{ submission.abstract_text }}</textarea>
+                      class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm sm:text-sm">{{ form.abstract_text }}</textarea>
         </div>
         <div>
             <label for="visibility" class="block text-sm font-medium text-gray-900">Requested visibility</label>
             <select id="visibility" name="visibility"
                     class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm sm:text-sm">
-                <option value="members"{% if submission.visibility == "members" %} selected{% endif %}>Members only</option>
-                <option value="public"{% if submission.visibility == "public" %} selected{% endif %}>Open to the public</option>
+                <option value="members">Members only</option>
+                <option value="public" {% if form.visibility == "public" %}selected{% endif %}>Open to the public</option>
             </select>
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
                 <label for="preferred_start" class="block text-sm font-medium text-gray-900">Preferred date/time</label>
-                <input type="datetime-local" id="preferred_start" name="preferred_start" value="{{ submission.preferred_start_input }}"
+                <input type="datetime-local" id="preferred_start" name="preferred_start" value="{{ form.preferred_start }}"
                        class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm sm:text-sm">
             </div>
             <div>
                 <label for="duration_minutes" class="block text-sm font-medium text-gray-900">Duration (minutes)</label>
-                <input type="number" id="duration_minutes" name="duration_minutes" min="1"
-                       {% if let Some(d) = submission.duration_minutes %}value="{{ d }}"{% endif %}
+                <input type="number" id="duration_minutes" name="duration_minutes" min="1" value="{{ form.duration_minutes }}"
                        class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm sm:text-sm">
             </div>
         </div>
@@ -98,7 +114,7 @@
     <form method="post" action="/portal/submissions/{{ submission.id }}/withdraw" class="mt-4">
         <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
         <button type="submit" class="px-4 py-2 bg-red-50 text-red-700 text-sm rounded-md hover:bg-red-100"
-                onclick="return confirm('Withdraw this submission? You can re-open or delete it afterwards.');">
+                data-confirm="Withdraw this submission? You can re-open or delete it afterwards.">
             Withdraw submission
         </button>
     </form>
@@ -117,7 +133,7 @@
     <form method="post" action="/portal/submissions/{{ submission.id }}/delete" class="mt-4">
         <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
         <button type="submit" class="px-4 py-2 bg-red-50 text-red-700 text-sm rounded-md hover:bg-red-100"
-                onclick="return confirm('Delete this submission permanently? This cannot be undone.');">
+                data-confirm="Delete this submission permanently? This cannot be undone.">
             Delete submission
         </button>
     </form>
