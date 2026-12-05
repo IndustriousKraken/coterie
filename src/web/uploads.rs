@@ -21,7 +21,7 @@ use crate::error::{AppError, Result};
 const ALLOWED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp"];
 
 /// Maximum file size (10 MB)
-const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
+pub const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
 
 /// Inspect the first bytes of an image and return its detected format
 /// as a canonical extension string ("jpg", "png", "gif", "webp"). Any
