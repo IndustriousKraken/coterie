@@ -236,10 +236,16 @@ mod pruning {
                 .unwrap();
         }
 
-        assert_eq!(email_tokens::prune_expired_tokens(&pool).await.unwrap(), (1, 1));
+        assert_eq!(
+            email_tokens::prune_expired_tokens(&pool).await.unwrap(),
+            (1, 1)
+        );
         assert_eq!(rows(&pool, "password_reset_tokens").await, 2);
         assert_eq!(rows(&pool, "email_verification_tokens").await, 2);
-        assert_eq!(email_tokens::prune_expired_tokens(&pool).await.unwrap(), (0, 0));
+        assert_eq!(
+            email_tokens::prune_expired_tokens(&pool).await.unwrap(),
+            (0, 0)
+        );
     }
 
     #[tokio::test]

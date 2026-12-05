@@ -1079,7 +1079,12 @@ async fn requesting_a_new_reset_link_retires_the_earlier_one() {
 
 #[tokio::test]
 async fn create_admin_applies_the_password_policy() {
-    for weak in ["short1A", "alllowercase123", "ALLUPPERCASE123", "NoDigitsAtAll"] {
+    for weak in [
+        "short1A",
+        "alllowercase123",
+        "ALLUPPERCASE123",
+        "NoDigitsAtAll",
+    ] {
         let pool = fresh_pool().await;
         let result =
             coterie::admin_cli::run_with_pool(&admin_cli_args("founder", weak), &pool).await;
@@ -1100,8 +1105,14 @@ fn manual_install_instructions_create_the_admin_before_the_first_start() {
     for (file, start) in [
         ("deploy/release-deploy.sh", "systemctl start coterie"),
         ("deploy/install.sh", "systemctl enable --now coterie"),
-        ("docs/deploy/DEPLOY-DIGITALOCEAN.md", "\nsystemctl enable --now coterie"),
-        ("docs/deploy/DEPLOY-AWS.md", "systemctl enable --now coterie"),
+        (
+            "docs/deploy/DEPLOY-DIGITALOCEAN.md",
+            "\nsystemctl enable --now coterie",
+        ),
+        (
+            "docs/deploy/DEPLOY-AWS.md",
+            "systemctl enable --now coterie",
+        ),
         ("docs/deploy/DEPLOY-ALPINE.md", "rc-service coterie start"),
     ] {
         let text = std::fs::read_to_string(root.join(file)).expect("read instructions");
@@ -1294,4 +1305,70 @@ async fn the_reset_password_form_is_marked_no_store() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("RESET-TOKEN-PLAINTEXT"));
     assert_eq!(cache_control(&headers), "no-store");
+}
+
+// ---------------------------------------------------------------------
+// I10: a half-finished login does not outlive the password it used
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_password_change_cancels_a_login_waiting_on_its_second_factor() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, email, _) = active_member(&state, PASSWORD).await;
+    let totp = enrol(&state, member_id, &email).await;
+    let pending = pending_login(&app, &email, PASSWORD).await;
+
+    let (session, csrf) = session_and_csrf(&state, member_id).await;
+    let (_, _, body) = post_portal_form(
+        &app,
+        "/portal/profile/password",
+        &session,
+        form(&[
+            ("csrf_token", &csrf),
+            ("current_password", PASSWORD),
+            ("new_password", "Brand-New-Passw0rd"),
+            ("confirm_password", "Brand-New-Passw0rd"),
+        ]),
+    )
+    .await;
+    assert!(body.contains("Password updated successfully"), "{body}");
+
+    assert_eq!(
+        post_login_totp(&app, &pending, &next_code(&totp)).await,
+        StatusCode::UNAUTHORIZED,
+        "a login begun with the old password must not be completable"
+    );
+}
+
+#[tokio::test]
+async fn a_password_reset_cancels_a_login_waiting_on_its_second_factor() {
+    let (pool, state, app) = harness().await;
+    let (member_id, email, _) = active_member(&state, PASSWORD).await;
+    let totp = enrol(&state, member_id, &email).await;
+    let pending = pending_login(&app, &email, PASSWORD).await;
+
+    let token = coterie::auth::email_tokens::create_password_reset_token(
+        &pool,
+        member_id,
+        chrono::Duration::hours(1),
+    )
+    .await
+    .unwrap()
+    .token;
+    let (status, _, _) = post_form(
+        &app,
+        "/reset-password",
+        form(&[
+            ("token", &token),
+            ("new_password", "Brand-New-Passw0rd"),
+            ("confirm_password", "Brand-New-Passw0rd"),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(
+        post_login_totp(&app, &pending, &next_code(&totp)).await,
+        StatusCode::UNAUTHORIZED
+    );
 }

@@ -113,6 +113,14 @@ pub trait MemberRepository: Send + Sync {
     /// concurrent calls exactly one sees `true` — which is what lets a
     /// caller attach a once-only side effect to verification.
     async fn mark_email_verified(&self, id: Uuid) -> Result<bool>;
+    /// Replace the member's password hash and, in the same transaction,
+    /// delete their `pending_logins`. A pending login is proof that the
+    /// OLD password was presented; left in place it could still be
+    /// completed with a second-factor code for up to five minutes after
+    /// the password was changed or reset. Done here, not by the callers,
+    /// so every way of setting a password gets it. Sessions are the
+    /// caller's to end (`AuthService::invalidate_all_sessions`). An
+    /// unknown id is `Ok` and changes nothing.
     async fn update_password_hash(&self, id: Uuid, password_hash: &str) -> Result<()>;
     /// Set or clear the member's Discord snowflake ID. `None` clears it.
     /// Validation is the caller's responsibility (see
@@ -594,13 +602,20 @@ impl MemberRepository for SqliteMemberRepository {
     async fn update_password_hash(&self, id: Uuid, password_hash: &str) -> Result<()> {
         let id_str = id.to_string();
         let now_naive = Utc::now().naive_utc();
+        let mut tx = self.pool.begin().await.map_err(AppError::Database)?;
         sqlx::query("UPDATE members SET password_hash = ?, updated_at = ? WHERE id = ?")
             .bind(password_hash)
             .bind(now_naive)
             .bind(&id_str)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(AppError::Database)?;
+        sqlx::query("DELETE FROM pending_logins WHERE member_id = ?")
+            .bind(&id_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+        tx.commit().await.map_err(AppError::Database)?;
         Ok(())
     }
 
