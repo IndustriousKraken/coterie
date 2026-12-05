@@ -25,6 +25,10 @@
         <p class="mt-2 text-sm text-gray-500">A payment instrument — Debit Card 1, Petty Cash, etc. Not an accounting account.</p>
     </div>
 
+    {% if let Some(msg) = error_message %}
+    <div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-sm text-red-900">{{ msg }}</div>
+    {% endif %}
+
     <div class="bg-white rounded-lg shadow-sm overflow-x-auto">
         <table class="w-full">
             <thead class="bg-gray-50">

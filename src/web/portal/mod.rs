@@ -3,6 +3,7 @@ mod announcements;
 pub mod dashboard;
 mod donations;
 mod events;
+pub mod form_page;
 mod partials;
 // Public so the annual-dues-statement total (`receipts::annual_dues_cents`)
 // can be unit-tested from the offline Stripe-import integration test.
@@ -52,16 +53,22 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
             crate::api::middleware::auth::require_submissions_enabled,
         ));
 
+    // The two submission forms carry a PDF of up to 10MB, so they opt out
+    // of axum's 2MB extractor default the same way the admin image forms
+    // do below — otherwise a form with an ordinary attachment could not
+    // be read at all.
+    let attachment_limit = DefaultBodyLimit::max(MULTIPART_BODY_LIMIT);
     let member_submission_routes = Router::new()
+        .route("/submissions", get(submissions::submissions_page))
         .route(
             "/submissions",
-            get(submissions::submissions_page).post(submissions::create_submission),
+            post(submissions::create_submission).layer(attachment_limit),
         )
         .route("/submissions/new", get(submissions::new_submission_page))
         .route("/submissions/:id", get(submissions::submission_detail_page))
         .route(
             "/submissions/:id/update",
-            post(submissions::update_submission),
+            post(submissions::update_submission).layer(attachment_limit),
         )
         .route(
             "/submissions/:id/withdraw",

@@ -1,14 +1,19 @@
 use std::sync::Arc;
 
 use askama::Template;
-use axum::{extract::State, response::IntoResponse, Extension};
+use axum::{
+    extract::State,
+    response::{IntoResponse, Redirect, Response},
+};
 use serde::Deserialize;
 
 use crate::{
-    api::middleware::auth::{CurrentUser, SessionInfo},
-    auth::CsrfService,
+    domain::{CreateMemberRequest, MemberStatus, UpdateMemberRequest},
     service::{member_service::MemberService, membership_type_service::MembershipTypeService},
-    web::templates::{BaseContext, HtmlTemplate},
+    web::{
+        portal::form_page::{self, Viewer},
+        templates::{BaseContext, HtmlTemplate},
+    },
 };
 
 use super::MembershipTypeOption;
@@ -18,15 +23,12 @@ use super::MembershipTypeOption;
 pub struct AdminNewMemberTemplate {
     pub base: BaseContext,
     pub type_options: Vec<MembershipTypeOption>,
+    pub form: AdminCreateMemberForm,
+    pub errors: Vec<String>,
 }
 
-pub async fn admin_new_member_page(
-    State(membership_type_service): State<Arc<MembershipTypeService>>,
-    State(csrf_service): State<Arc<CsrfService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    Extension(session_info): Extension<SessionInfo>,
-) -> axum::response::Response {
-    let type_options: Vec<MembershipTypeOption> = membership_type_service
+async fn type_options(service: &MembershipTypeService) -> Vec<MembershipTypeOption> {
+    service
         .list(false)
         .await
         .unwrap_or_default()
@@ -36,17 +38,26 @@ pub async fn admin_new_member_page(
             slug: t.slug,
             name: t.name,
         })
-        .collect();
-
-    let template = AdminNewMemberTemplate {
-        base: BaseContext::for_member(&csrf_service, &current_user, &session_info).await,
-        type_options,
-    };
-
-    HtmlTemplate(template).into_response()
+        .collect()
 }
 
-#[derive(Debug, Deserialize)]
+pub async fn admin_new_member_page(
+    State(membership_type_service): State<Arc<MembershipTypeService>>,
+    viewer: Viewer,
+) -> Response {
+    HtmlTemplate(AdminNewMemberTemplate {
+        base: viewer.base().await,
+        type_options: type_options(&membership_type_service).await,
+        form: AdminCreateMemberForm::default(),
+        errors: Vec::new(),
+    })
+    .into_response()
+}
+
+// Every field defaults so a missing one is reported on the page rather
+// than rejected by the extractor as a bare 422.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct AdminCreateMemberForm {
     pub email: String,
     pub username: String,
@@ -54,93 +65,93 @@ pub struct AdminCreateMemberForm {
     pub password: String,
     pub membership_type_id: String,
     pub status: String,
-    pub notes: Option<String>,
-    #[allow(dead_code)]
-    pub csrf_token: String,
+    pub notes: String,
 }
 
 pub async fn admin_create_member(
     State(member_service): State<Arc<MemberService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    axum::Form(form): axum::Form<AdminCreateMemberForm>,
-) -> axum::response::Response {
-    use crate::domain::{CreateMemberRequest, MemberStatus, UpdateMemberRequest};
+    State(membership_type_service): State<Arc<MembershipTypeService>>,
+    viewer: Viewer,
+    axum::Form(mut form): axum::Form<AdminCreateMemberForm>,
+) -> Response {
+    let actor = viewer.current_user.member.id;
+    // Taken out of the form so a re-rendered page can never carry the
+    // password back; the admin types it again.
+    let password = std::mem::take(&mut form.password);
 
-    fn render_error(message: &str) -> axum::response::Response {
-        axum::response::Html(format!(
-            r#"<!DOCTYPE html>
-            <html>
-            <head>
-                <title>Error - Coterie</title>
-                <link rel="stylesheet" href="/static/style.css">
-            </head>
-            <body class="bg-gray-100 min-h-screen flex items-center justify-center">
-                <div class="bg-white p-8 rounded-lg shadow-md max-w-md">
-                    <h1 class="text-xl font-bold text-red-600 mb-4">Error Creating Member</h1>
-                    <p class="text-gray-700 mb-4">{}</p>
-                    <a href="/portal/admin/members/new" class="text-blue-600 hover:underline">Go back and try again</a>
-                </div>
-            </body>
-            </html>"#,
-            crate::web::escape_html(message),
-        )).into_response()
-    }
-
-    let membership_type_id = match uuid::Uuid::parse_str(&form.membership_type_id) {
-        Ok(id) => id,
-        Err(_) => return render_error("Invalid membership type."),
-    };
-
-    let create_request = CreateMemberRequest {
-        email: form.email.clone(),
-        username: form.username.clone(),
-        full_name: form.full_name.clone(),
-        password: form.password,
-        membership_type_id: Some(membership_type_id),
-        ..Default::default()
-    };
-
-    match member_service
-        .create(current_user.member.id, create_request)
-        .await
-    {
-        Ok(member) => {
-            // Pending is the default already set by `create`, so an
-            // empty / "Pending" form value is a no-op — only override
-            // when the admin picked a different status. Unknown values
-            // (typo, forged form) skip the override rather than silently
-            // landing on a default.
-            let status = match form.status.as_str() {
-                "" | "Pending" => None,
-                s => MemberStatus::from_str(s),
-            };
-
-            if status.is_some() || form.notes.is_some() {
-                let update = UpdateMemberRequest {
-                    status,
-                    notes: form.notes,
+    let created = async {
+        let membership_type_id = uuid::Uuid::parse_str(&form.membership_type_id)
+            .map_err(|_| "Choose a membership type".to_string())?;
+        // The form's `minlength` is only a hint to the browser; the
+        // password policy is enforced here like everywhere else one is set.
+        crate::auth::validate_password_logged(&password, None, None)
+            .map_err(|rule| rule.message())?;
+        member_service
+            .create(
+                actor,
+                CreateMemberRequest {
+                    email: form.email.clone(),
+                    username: form.username.clone(),
+                    full_name: form.full_name.clone(),
+                    password,
+                    membership_type_id: Some(membership_type_id),
                     ..Default::default()
-                };
-                if let Err(e) = member_service
-                    .update(current_user.member.id, member.id, update)
-                    .await
-                {
-                    // Member was created but the status/notes follow-up
-                    // failed. The admin will see the detail page with
-                    // the original (Pending, no notes) state — not
-                    // catastrophic but worth logging so they know why
-                    // the form values didn't take.
-                    tracing::error!(
-                        "Created member {} but follow-up status/notes update failed: {}",
-                        member.id,
-                        e
-                    );
+                },
+            )
+            .await
+            .map_err(|e| {
+                if form_page::is_duplicate(&e) {
+                    "Email or username already exists".to_string()
+                } else {
+                    form_page::user_message(&e)
                 }
-            }
-
-            axum::response::Redirect::to(&format!("/portal/admin/members/{}", member.id))
-                .into_response()
-        }
-        Err(e) => render_error(&e.to_string()),
+            })
     }
+    .await;
+
+    let member = match created {
+        Ok(member) => member,
+        Err(message) => {
+            return form_page::page(
+                AdminNewMemberTemplate {
+                    base: viewer.base().await,
+                    type_options: type_options(&membership_type_service).await,
+                    form,
+                    errors: vec![message],
+                },
+                true,
+            );
+        }
+    };
+
+    // Pending is the default already set by `create`, so an empty /
+    // "Pending" form value is a no-op — only override when the admin
+    // picked a different status. Unknown values (typo, forged form) skip
+    // the override rather than silently landing on a default.
+    let status = match form.status.as_str() {
+        "" | "Pending" => None,
+        s => MemberStatus::from_str(s),
+    };
+    let notes = Some(form.notes).filter(|n| !n.is_empty());
+
+    if status.is_some() || notes.is_some() {
+        let update = UpdateMemberRequest {
+            status,
+            notes,
+            ..Default::default()
+        };
+        if let Err(e) = member_service.update(actor, member.id, update).await {
+            // Member was created but the status/notes follow-up failed.
+            // The admin will see the detail page with the original
+            // (Pending, no notes) state — not catastrophic but worth
+            // logging so they know why the form values didn't take.
+            tracing::error!(
+                "Created member {} but follow-up status/notes update failed: {}",
+                member.id,
+                e
+            );
+        }
+    }
+
+    Redirect::to(&format!("/portal/admin/members/{}", member.id)).into_response()
 }

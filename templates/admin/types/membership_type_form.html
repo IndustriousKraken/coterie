@@ -21,6 +21,8 @@
     </div>
 
     <div class="max-w-2xl">
+        {% let noun = "membership type" %}
+        {% include "admin/_form_errors.html" %}
         <div class="bg-white rounded-lg shadow-sm">
             {% if is_edit %}
             {% if let Some(t) = membership_type.as_ref() %}

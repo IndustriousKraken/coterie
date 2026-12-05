@@ -1,5 +1,8 @@
 //! Expense-category CRUD handlers — list / new / edit / delete /
-//! activate / deactivate.
+//! activate / deactivate. `categories.rs` has the same shape.
+//!
+//! Every action is a full-page POST: a refused save re-renders the form,
+//! a refused row action re-renders the list, each with the reason.
 
 use std::sync::Arc;
 
@@ -7,20 +10,26 @@ use askama::Template;
 use axum::{
     extract::{Path, State},
     response::{IntoResponse, Redirect, Response},
-    Extension,
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    api::middleware::auth::{CurrentUser, SessionInfo},
-    auth::CsrfService,
     domain::{CreateExpenseCategoryRequest, UpdateExpenseCategoryRequest},
+    error::AppError,
     service::expense_category_service::ExpenseCategoryService,
     web::{
-        portal::admin::partials,
+        portal::form_page::{self, Missing, Viewer},
         templates::{BaseContext, HtmlTemplate},
     },
+};
+
+const LIST_PAGE: &str = "/portal/admin/finance/categories";
+
+const MISSING: Missing = Missing {
+    what: "expense category",
+    back_href: LIST_PAGE,
+    back_label: "Back to expense categories",
 };
 
 #[derive(Debug, Clone)]
@@ -36,6 +45,7 @@ pub struct CategoryRow {
 pub struct CategoriesListTemplate {
     pub base: BaseContext,
     pub rows: Vec<CategoryRow>,
+    pub error_message: Option<String>,
 }
 
 #[derive(Template)]
@@ -47,174 +57,210 @@ pub struct CategoryFormTemplate {
     pub name: String,
     pub slug: String,
     pub is_active: bool,
+    pub errors: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct CategoryForm {
     pub name: String,
-    #[serde(default)]
-    pub slug: Option<String>,
-    #[serde(default)]
+    pub slug: String,
     pub is_active: Option<String>,
 }
 
-pub async fn list_page(
-    State(service): State<Arc<ExpenseCategoryService>>,
-    State(csrf_service): State<Arc<CsrfService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    Extension(session_info): Extension<SessionInfo>,
+async fn list(
+    service: &ExpenseCategoryService,
+    viewer: &Viewer,
+    error_message: Option<String>,
 ) -> Response {
-    let base = BaseContext::for_member(&csrf_service, &current_user, &session_info).await;
     let rows = service
         .list(true)
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|c| CategoryRow {
-            id: c.id.to_string(),
-            name: c.name,
-            slug: c.slug,
-            is_active: c.is_active,
+        .map(|a| CategoryRow {
+            id: a.id.to_string(),
+            name: a.name,
+            slug: a.slug,
+            is_active: a.is_active,
         })
         .collect();
-
-    HtmlTemplate(CategoriesListTemplate { base, rows }).into_response()
+    let failed = error_message.is_some();
+    form_page::page(
+        CategoriesListTemplate {
+            base: viewer.base().await,
+            rows,
+            error_message,
+        },
+        failed,
+    )
 }
 
-pub async fn new_page(
-    State(csrf_service): State<Arc<CsrfService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    Extension(session_info): Extension<SessionInfo>,
+/// What a row action answers: back to the list, the list with the reason
+/// it was refused, or not-found for a row that is gone.
+async fn row_action_response(
+    result: Result<(), AppError>,
+    service: &ExpenseCategoryService,
+    viewer: &Viewer,
 ) -> Response {
-    let base = BaseContext::for_member(&csrf_service, &current_user, &session_info).await;
+    match result {
+        Ok(()) => Redirect::to(LIST_PAGE).into_response(),
+        Err(AppError::NotFound(_)) => viewer.missing(MISSING).await,
+        Err(e) => list(service, viewer, Some(form_page::user_message(&e))).await,
+    }
+}
+
+pub async fn list_page(
+    State(service): State<Arc<ExpenseCategoryService>>,
+    viewer: Viewer,
+) -> Response {
+    list(&service, &viewer, None).await
+}
+
+pub async fn new_page(viewer: Viewer) -> Response {
     HtmlTemplate(CategoryFormTemplate {
-        base,
+        base: viewer.base().await,
         is_edit: false,
         id: String::new(),
         name: String::new(),
         slug: String::new(),
         is_active: true,
+        errors: Vec::new(),
     })
     .into_response()
 }
 
 pub async fn edit_page(
     State(service): State<Arc<ExpenseCategoryService>>,
-    State(csrf_service): State<Arc<CsrfService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    Extension(session_info): Extension<SessionInfo>,
+    viewer: Viewer,
     Path(id_str): Path<String>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id_str) {
-        Ok(v) => v,
-        Err(_) => return partials::admin_alert("error", "Invalid id", false).into_response(),
+    let Ok(id) = Uuid::parse_str(&id_str) else {
+        return viewer.missing(MISSING).await;
     };
-    let category = match service.get(id).await {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            return partials::admin_alert("error", "Category not found", false).into_response()
-        }
-        Err(_) => {
-            return partials::admin_alert("error", "Error loading category", false).into_response()
-        }
-    };
-
-    let base = BaseContext::for_member(&csrf_service, &current_user, &session_info).await;
-    HtmlTemplate(CategoryFormTemplate {
-        base,
-        is_edit: true,
-        id: category.id.to_string(),
-        name: category.name,
-        slug: category.slug,
-        is_active: category.is_active,
-    })
-    .into_response()
+    match service.get(id).await {
+        Ok(Some(category)) => HtmlTemplate(CategoryFormTemplate {
+            base: viewer.base().await,
+            is_edit: true,
+            id: category.id.to_string(),
+            name: category.name,
+            slug: category.slug,
+            is_active: category.is_active,
+            errors: Vec::new(),
+        })
+        .into_response(),
+        Ok(None) => viewer.missing(MISSING).await,
+        Err(e) => e.into_response(),
+    }
 }
 
 pub async fn create(
     State(service): State<Arc<ExpenseCategoryService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     axum::Form(form): axum::Form<CategoryForm>,
 ) -> Response {
     let request = CreateExpenseCategoryRequest {
-        name: form.name,
-        slug: form.slug.filter(|s| !s.is_empty()),
+        name: form.name.clone(),
+        slug: Some(form.slug.clone()).filter(|s| !s.is_empty()),
     };
-    match service.create(current_user.member.id, request).await {
-        Ok(_) => Redirect::to("/portal/admin/finance/categories").into_response(),
-        Err(e) => partials::admin_alert("error", &format!("Error: {}", e), false).into_response(),
+    match service.create(viewer.current_user.member.id, request).await {
+        Ok(_) => Redirect::to(LIST_PAGE).into_response(),
+        Err(e) => form_page::page(
+            CategoryFormTemplate {
+                base: viewer.base().await,
+                is_edit: false,
+                id: String::new(),
+                name: form.name,
+                slug: form.slug,
+                is_active: true,
+                errors: vec![form_page::user_message(&e)],
+            },
+            true,
+        ),
     }
 }
 
 pub async fn update(
     State(service): State<Arc<ExpenseCategoryService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     Path(id_str): Path<String>,
     axum::Form(form): axum::Form<CategoryForm>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id_str) {
-        Ok(v) => v,
-        Err(_) => return partials::admin_alert("error", "Invalid id", false).into_response(),
+    let Ok(id) = Uuid::parse_str(&id_str) else {
+        return viewer.missing(MISSING).await;
     };
+    let is_active = form.is_active.is_some();
     let request = UpdateExpenseCategoryRequest {
-        name: Some(form.name),
+        name: Some(form.name.clone()),
         sort_order: None,
-        is_active: Some(form.is_active.is_some()),
+        is_active: Some(is_active),
     };
-    match service.update(current_user.member.id, id, request).await {
-        Ok(_) => Redirect::to("/portal/admin/finance/categories").into_response(),
-        Err(e) => partials::admin_alert("error", &format!("Error: {}", e), false).into_response(),
+    match service
+        .update(viewer.current_user.member.id, id, request)
+        .await
+    {
+        Ok(_) => Redirect::to(LIST_PAGE).into_response(),
+        Err(AppError::NotFound(_)) => viewer.missing(MISSING).await,
+        Err(e) => form_page::page(
+            CategoryFormTemplate {
+                base: viewer.base().await,
+                is_edit: true,
+                id: id_str,
+                name: form.name,
+                slug: form.slug,
+                is_active,
+                errors: vec![form_page::user_message(&e)],
+            },
+            true,
+        ),
     }
 }
 
 pub async fn delete(
     State(service): State<Arc<ExpenseCategoryService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     Path(id_str): Path<String>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id_str) {
-        Ok(v) => v,
-        Err(_) => return partials::admin_alert("error", "Invalid id", false).into_response(),
+    let Ok(id) = Uuid::parse_str(&id_str) else {
+        return viewer.missing(MISSING).await;
     };
-    match service.delete(current_user.member.id, id).await {
-        Ok(_) => Redirect::to("/portal/admin/finance/categories").into_response(),
-        Err(e) => partials::admin_alert("error", &format!("Error: {}", e), false).into_response(),
-    }
+    let result = service.delete(viewer.current_user.member.id, id).await;
+    row_action_response(result, &service, &viewer).await
 }
 
 pub async fn activate(
     State(service): State<Arc<ExpenseCategoryService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     Path(id_str): Path<String>,
 ) -> Response {
-    set_active(&service, current_user.member.id, &id_str, true).await
+    set_active(&service, &viewer, &id_str, true).await
 }
 
 pub async fn deactivate(
     State(service): State<Arc<ExpenseCategoryService>>,
-    Extension(current_user): Extension<CurrentUser>,
+    viewer: Viewer,
     Path(id_str): Path<String>,
 ) -> Response {
-    set_active(&service, current_user.member.id, &id_str, false).await
+    set_active(&service, &viewer, &id_str, false).await
 }
 
 async fn set_active(
     service: &ExpenseCategoryService,
-    actor_id: Uuid,
+    viewer: &Viewer,
     id_str: &str,
     is_active: bool,
 ) -> Response {
-    let id = match Uuid::parse_str(id_str) {
-        Ok(v) => v,
-        Err(_) => return partials::admin_alert("error", "Invalid id", false).into_response(),
+    let Ok(id) = Uuid::parse_str(id_str) else {
+        return viewer.missing(MISSING).await;
     };
     let request = UpdateExpenseCategoryRequest {
         name: None,
         sort_order: None,
         is_active: Some(is_active),
     };
-    match service.update(actor_id, id, request).await {
-        Ok(_) => Redirect::to("/portal/admin/finance/categories").into_response(),
-        Err(e) => partials::admin_alert("error", &format!("Error: {}", e), false).into_response(),
-    }
+    let result = service
+        .update(viewer.current_user.member.id, id, request)
+        .await
+        .map(|_| ());
+    row_action_response(result, service, viewer).await
 }

@@ -20,6 +20,8 @@
     </div>
 
     <div class="max-w-xl">
+        {% let noun = "expense category" %}
+        {% include "admin/_form_errors.html" %}
         <div class="bg-white rounded-lg shadow-sm">
             <form action="{% if is_edit %}/portal/admin/finance/categories/{{ id }}{% else %}/portal/admin/finance/categories{% endif %}"
                   method="POST"
