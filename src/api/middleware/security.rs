@@ -79,14 +79,14 @@ use crate::{
 ///
 /// * **`POST /login`** — the browser portal login form
 ///   (`templates/auth/login.html`) posts here; no `session` cookie
-///   exists yet to bind a CSRF token to. Gated by the per-IP login
-///   rate limiter and SameSite=Lax cookies (the same model as
-///   `/auth/login`).
+///   exists yet to bind a CSRF token to. Gated by the login failure
+///   budget, SameSite=Lax cookies, and the handler's same-origin
+///   `Origin`/`Referer` check (the same model as `/auth/login`).
 ///
 /// * **`POST /login/totp`** — the second-factor step of the portal
 ///   login; the caller holds only a `pending_login` cookie at this
 ///   point, not a `session` cookie, so there's no session id to bind
-///   a CSRF token to.
+///   a CSRF token to. Same `Origin` check as `/login`.
 ///
 /// * **`POST /forgot-password`** — anonymous password-reset request;
 ///   no session exists. Gated by the per-IP login rate limiter and an
@@ -103,17 +103,20 @@ use crate::{
 /// * **`POST /auth/login`** — by definition no session exists yet,
 ///   so there's nothing to bind a CSRF token to. Login CSRF is a
 ///   real but separate threat (an attacker forces you to log into
-///   their account); it's mitigated via SameSite=Lax cookies and
-///   the standard ergonomics of the login form. Adding "anti-login-
-///   CSRF" tokens is a future improvement, not part of the
+///   their account); it's mitigated by SameSite=Lax cookies, by the
+///   handler taking only `application/json` (which a cross-site HTML
+///   form cannot send), and by the handler refusing a request whose
+///   `Origin` header (or, without one, `Referer`) names another site
+///   (`ServerConfig::accepts_origin`). Not part of the
 ///   state-changing-action CSRF contract this layer enforces.
 ///
 /// * **`POST /auth/login/totp`** — same reason as `/auth/login`: the
 ///   caller has only a `pending_login` cookie at this point, not a
 ///   `session` cookie, so there's no session id to bind a CSRF token
 ///   to. The `pending_login` cookie itself is SameSite=Lax + HttpOnly
-///   and lives for 5 minutes; that, the bot rate limit, and the
-///   per-member TOTP code requirement are the auth model here.
+///   and lives for 5 minutes; that, the failure budget, the `Origin`
+///   check, and the per-member TOTP code requirement are the auth
+///   model here.
 ///
 /// `POST /auth/logout` and `POST /logout` are NOT exempt — every
 /// authenticated page renders a CSRF meta tag (via `BaseContext`),

@@ -156,10 +156,14 @@ pub async fn login_handler(
     headers: HeaderMap,
     Json(credentials): Json<LoginRequest>,
 ) -> Response {
+    let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
+    if !settings.server.accepts_origin(&headers, false) {
+        return cross_origin_refused("auth.login", ip);
+    }
+
     // Budget check BEFORE any lookup or hashing, and read-only: the
     // budget is spent at the bottom, only when the credentials are
     // actually wrong.
-    let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
     if !login_limiter
         .0
         .check(ip, &credentials.username, "auth.login")
@@ -529,6 +533,22 @@ pub async fn login_handler(
         .into_response()
 }
 
+/// The answer to a login or second-factor POST whose `Origin` header
+/// names another site (`ServerConfig::accepts_origin`). Refused before
+/// any credential is looked at and without spending any budget.
+fn cross_origin_refused(event: &str, ip: std::net::IpAddr) -> Response {
+    auth_log::denied(event, "cross_origin", None, Some(ip), None, None);
+    (
+        StatusCode::FORBIDDEN,
+        Json(LoginResponse {
+            success: false,
+            redirect: None,
+            error: Some("Please sign in from this site's own login page.".to_string()),
+        }),
+    )
+        .into_response()
+}
+
 // POST /logout
 //
 // CSRF is enforced at the application root by
@@ -684,6 +704,9 @@ pub async fn login_totp_handler(
     // The account budget is checked below, once the pending login names
     // the member — the second factor carries no identifier of its own.
     let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
+    if !settings.server.accepts_origin(&headers, false) {
+        return cross_origin_refused("auth.totp", ip);
+    }
 
     let pending_token = match jar.get(crate::auth::pending_login::COOKIE_NAME) {
         Some(c) => c.value().to_string(),
@@ -788,12 +811,9 @@ pub async fn login_totp_handler(
     // tells them nothing new.
     let budget_key = pending.identifier.as_deref().unwrap_or(&member.email);
     if !login_limiter.0.check(ip, budget_key, "auth.totp")
-        || !login_limiter.0.check_member(
-            ip,
-            member.id,
-            StepUpFactor::SecondFactor,
-            "auth.totp",
-        )
+        || !login_limiter
+            .0
+            .check_member(ip, member.id, StepUpFactor::SecondFactor, "auth.totp")
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,

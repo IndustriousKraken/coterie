@@ -1117,3 +1117,109 @@ fn manual_install_instructions_create_the_admin_before_the_first_start() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// I2: the login handlers refuse a request from another origin
+// ---------------------------------------------------------------------
+
+async fn post_json_with(
+    app: &Router,
+    uri: &str,
+    extra: &[(header::HeaderName, &str)],
+    body: serde_json::Value,
+) -> (StatusCode, HeaderMap, String) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in extra {
+        request = request.header(name, *value);
+    }
+    send(app, request.body(Body::from(body.to_string())).unwrap()).await
+}
+
+#[tokio::test]
+async fn password_login_refuses_a_foreign_origin_on_both_surfaces() {
+    let (_pool, state, app) = harness().await;
+    let (_, email, _) = active_member(&state, PASSWORD).await;
+    let foreign = [(header::ORIGIN, "https://evil.example")];
+    let web = serde_json::json!({ "username": email, "password": PASSWORD });
+    let api = serde_json::json!({ "email": email, "password": PASSWORD });
+
+    let (status, headers, _) = post_json_with(&app, "/login", &foreign, web.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(session_cookie(&headers).is_none());
+
+    let (status, headers, _) = post_json_with(&app, "/auth/login", &foreign, api.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(session_cookie(&headers).is_none());
+
+    // `Origin: null` (sandboxed frame, some redirects) is not this site.
+    let (status, _, _) =
+        post_json_with(&app, "/login", &[(header::ORIGIN, "null")], web.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // No Origin, but a Referer that gives the page away.
+    let (status, _, _) = post_json_with(
+        &app,
+        "/login",
+        &[(header::REFERER, "https://evil.example/landing")],
+        web.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The site's own origin (the test configuration's base_url), and a
+    // request addressed to the host its Origin names, are both fine.
+    let (status, _, body) = post_json_with(
+        &app,
+        "/login",
+        &[(header::ORIGIN, "http://127.0.0.1")],
+        web.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = post_json_with(
+        &app,
+        "/auth/login",
+        &[
+            (header::ORIGIN, "http://localhost:8080"),
+            (header::HOST, "localhost:8080"),
+        ],
+        api,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn the_second_factor_step_refuses_a_foreign_origin_on_both_surfaces() {
+    let (pool, state, app) = harness().await;
+    let (member_id, email, _) = active_member(&state, PASSWORD).await;
+    let totp = enrol(&state, member_id, &email).await;
+    let code = next_code(&totp);
+
+    for uri in ["/login/totp", "/auth/login/totp"] {
+        let pending = pending_login(&app, &email, PASSWORD).await;
+        let cookie = format!("pending_login={pending}");
+        let (status, headers, _) = post_json_with(
+            &app,
+            uri,
+            &[
+                (header::ORIGIN, "https://evil.example"),
+                (header::COOKIE, &cookie),
+            ],
+            serde_json::json!({ "code": code }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        assert!(session_cookie(&headers).is_none(), "{uri}");
+    }
+
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE member_id = ?")
+        .bind(member_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+}

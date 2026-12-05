@@ -57,10 +57,17 @@ pub async fn login(
     jar: CookieJar,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response> {
+    let ip = state::client_ip(&headers, settings.server.trust_forwarded_for());
+    // This surface is reachable from the configured CORS origins by
+    // design; any other site's page is refused.
+    if !settings.server.accepts_origin(&headers, true) {
+        auth_log::denied("auth.login", "cross_origin", None, Some(ip), None, None);
+        return Err(AppError::Forbidden);
+    }
+
     // Budget check BEFORE any hashing, so an over-limit attempt costs no
     // Argon2. Read-only: the budget is spent below, and only if
     // verification actually fails.
-    let ip = state::client_ip(&headers, settings.server.trust_forwarded_for());
     if !login_limiter.0.check(ip, &req.email, "auth.login") {
         return Err(AppError::TooManyRequests);
     }
@@ -230,6 +237,10 @@ pub async fn login_totp(
     // The account budget is checked below, once the pending login names
     // the member — the second factor carries no identifier of its own.
     let ip = state::client_ip(&headers, settings.server.trust_forwarded_for());
+    if !settings.server.accepts_origin(&headers, true) {
+        auth_log::denied("auth.totp", "cross_origin", None, Some(ip), None, None);
+        return Err(AppError::Forbidden);
+    }
 
     let token = jar
         .get(crate::auth::pending_login::COOKIE_NAME)
@@ -318,12 +329,9 @@ pub async fn login_totp(
     // same check in `web::templates::auth::login_totp_handler`.
     let budget_key = pending.identifier.as_deref().unwrap_or(&member.email);
     if !login_limiter.0.check(ip, budget_key, "auth.totp")
-        || !login_limiter.0.check_member(
-            ip,
-            member.id,
-            StepUpFactor::SecondFactor,
-            "auth.totp",
-        )
+        || !login_limiter
+            .0
+            .check_member(ip, member.id, StepUpFactor::SecondFactor, "auth.totp")
     {
         return Err(AppError::TooManyRequests);
     }
