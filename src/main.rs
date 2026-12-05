@@ -331,14 +331,15 @@ async fn main() -> anyhow::Result<()> {
         .register(service_context.public_site_notifier.clone())
         .await;
 
-    // Spawn background cleanup task (runs hourly) for expired sessions
-    // and for pruning old audit-log entries based on the operator-set
-    // retention window.
+    // Spawn background cleanup task (runs hourly) for expired sessions,
+    // pending logins and email tokens, and for pruning old audit-log
+    // entries based on the operator-set retention window.
     {
         let auth_service = service_context.auth_service.clone();
         let audit_service = service_context.audit_service.clone();
         let settings_service = service_context.settings_service.clone();
         let cleanup_pool = db_pool.clone();
+        let pending_login_service = service_context.pending_login_service.clone();
         tokio::spawn(async move {
             let cleanup_interval = tokio::time::Duration::from_secs(60 * 60); // 1 hour
             loop {
@@ -351,6 +352,33 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Err(e) => {
                         tracing::warn!("Failed to cleanup expired sessions: {:?}", e);
+                    }
+                    _ => {}
+                }
+
+                // Half-finished logins (5-minute lifetime).
+                match pending_login_service.cleanup_expired().await {
+                    Ok(count) if count > 0 => {
+                        tracing::info!("Cleaned up {} expired pending logins", count);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to cleanup expired pending logins: {:?}", e);
+                    }
+                    _ => {}
+                }
+
+                // Password-reset and email-verification tokens, once
+                // they are well past expiry.
+                match auth::email_tokens::prune_expired_tokens(&cleanup_pool).await {
+                    Ok((reset, verification)) if reset + verification > 0 => {
+                        tracing::info!(
+                            "Pruned {} password-reset and {} email-verification tokens",
+                            reset,
+                            verification
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to prune expired tokens: {:?}", e);
                     }
                     _ => {}
                 }

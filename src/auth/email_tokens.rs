@@ -125,6 +125,34 @@ async fn cleanup_expired_in_table(pool: &SqlitePool, table: &'static str) -> Res
     Ok(result.rows_affected())
 }
 
+/// How long an expired token row is kept before [`prune_expired_tokens`]
+/// removes it. It stopped being a credential when it expired; it is
+/// kept this long so that a late click on an old reset link is still
+/// logged as "expired" rather than "unknown".
+pub const EXPIRED_TOKEN_RETENTION: Duration = Duration::days(7);
+
+/// Delete reset and verification tokens that expired more than
+/// [`EXPIRED_TOKEN_RETENTION`] ago, consumed or not. Returns the rows
+/// removed as `(reset, verification)`. Idempotent; run from the hourly
+/// maintenance task so neither table grows for the life of the install.
+pub async fn prune_expired_tokens(pool: &SqlitePool) -> Result<(u64, u64)> {
+    let cutoff = (Utc::now() - EXPIRED_TOKEN_RETENTION).naive_utc();
+    let mut removed = [0u64; 2];
+    for (slot, table) in ["password_reset_tokens", "email_verification_tokens"]
+        .into_iter()
+        .enumerate()
+    {
+        let sql = format!("DELETE FROM {} WHERE expires_at <= ?", table);
+        removed[slot] = sqlx::query(&sql)
+            .bind(cutoff)
+            .execute(pool)
+            .await
+            .map_err(AppError::Database)?
+            .rows_affected();
+    }
+    Ok((removed[0], removed[1]))
+}
+
 // --- Public free functions: verification tokens --------------------------
 
 pub async fn create_verification_token(

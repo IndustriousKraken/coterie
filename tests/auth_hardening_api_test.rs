@@ -203,3 +203,79 @@ mod session_secret {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// I6
+// ---------------------------------------------------------------------
+
+mod pruning {
+    use super::{fresh_pool, member};
+    use chrono::{Duration, Utc};
+    use coterie::auth::{email_tokens, PendingLoginService};
+    use sqlx::SqlitePool;
+
+    async fn rows(pool: &SqlitePool, table: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tokens_are_pruned_once_well_past_expiry_and_not_before() {
+        let pool = fresh_pool().await;
+        let member_id = member(&pool).await;
+
+        // Per table: one live, one just expired, one long expired.
+        for ttl in [Duration::hours(1), Duration::hours(-1), Duration::days(-8)] {
+            email_tokens::create_verification_token(&pool, member_id, ttl)
+                .await
+                .unwrap();
+            email_tokens::create_password_reset_token(&pool, member_id, ttl)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(email_tokens::prune_expired_tokens(&pool).await.unwrap(), (1, 1));
+        assert_eq!(rows(&pool, "password_reset_tokens").await, 2);
+        assert_eq!(rows(&pool, "email_verification_tokens").await, 2);
+        assert_eq!(email_tokens::prune_expired_tokens(&pool).await.unwrap(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn expired_pending_logins_are_removed() {
+        let pool = fresh_pool().await;
+        let member_id = member(&pool).await;
+        let service = PendingLoginService::new(pool.clone());
+        let live = service.create(member_id, false, "someone").await.unwrap();
+        service.create(member_id, false, "someone").await.unwrap();
+        sqlx::query(
+            "UPDATE pending_logins SET expires_at = ? \
+             WHERE id = (SELECT MAX(id) FROM pending_logins)",
+        )
+        .bind((Utc::now() - Duration::minutes(1)).naive_utc())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(service.cleanup_expired().await.unwrap(), 1);
+        assert_eq!(rows(&pool, "pending_logins").await, 1);
+        let _ = live;
+    }
+
+    #[test]
+    fn the_hourly_task_prunes_pending_logins_and_tokens() {
+        let main_rs = include_str!("../src/main.rs");
+        let hourly = &main_rs[main_rs
+            .find("Spawn background cleanup task (runs hourly)")
+            .expect("hourly cleanup task")..];
+        let hourly = &hourly[..hourly.find("Spawn daily").expect("next task")];
+        for call in [
+            "cleanup_expired_sessions()",
+            "pending_login_service.cleanup_expired()",
+            "email_tokens::prune_expired_tokens(",
+        ] {
+            assert!(hourly.contains(call), "the hourly task must call {call}");
+        }
+    }
+}

@@ -168,7 +168,6 @@ impl PendingLoginService {
 
     /// Drop all expired pending-logins. Called by the periodic
     /// cleanup task that already prunes `sessions`.
-    #[allow(dead_code)]
     pub async fn cleanup_expired(&self) -> Result<u64> {
         let result = sqlx::query("DELETE FROM pending_logins WHERE expires_at <= ?")
             .bind(Utc::now().naive_utc())
