@@ -12,10 +12,14 @@
 //!     codes. Owned by `recovery_codes.rs`.
 //!
 //! Convention: callers hold the `TotpService` (constructed once at
-//! startup), pass the `Pool` and per-request data in. There's no
-//! global state.
+//! startup), pass the `Pool` and per-request data in. The only state
+//! the service keeps is the map of enrolments in progress: a secret
+//! that has been shown to a member but not yet confirmed lives there,
+//! keyed by the session that started it, and nowhere else.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rand::RngCore;
 use sqlx::SqlitePool;
@@ -43,6 +47,16 @@ const STEP: u64 = 30;
 /// users with slightly-wrong phone clocks get rejected.
 const SKEW: u8 = 1;
 
+/// How long a started enrolment waits for its confirming code. In
+/// memory only: a restart inside the window means starting again.
+const PENDING_ENROLLMENT_TTL: Duration = Duration::from_secs(10 * 60);
+
+struct PendingEnrollment {
+    member_id: Uuid,
+    secret_base32: String,
+    started: Instant,
+}
+
 pub struct TotpService {
     crypto: Arc<SecretCrypto>,
     pool: SqlitePool,
@@ -50,13 +64,30 @@ pub struct TotpService {
     /// `org.name` setting at construction time so it tracks the
     /// configured org name without a DB lookup per enrollment.
     issuer: String,
+    /// Session id -> the secret that session was shown. The confirming
+    /// POST names no secret; it can only confirm the one issued here.
+    pending: Mutex<HashMap<String, PendingEnrollment>>,
+}
+
+/// Result of confirming a session's pending enrolment.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EnrollmentOutcome {
+    Enrolled,
+    /// The code did not match. Carries the pending secret so the page
+    /// can show the manual-entry key again.
+    WrongCode {
+        secret_base32: String,
+    },
+    /// This session has no enrolment in progress (never started, timed
+    /// out, or the process restarted).
+    NotStarted,
+    AlreadyEnabled,
 }
 
 /// What the enrollment-start handler returns to the page so it can
 /// render the QR + manual key. The secret is plaintext (base32) here
-/// because it has to round-trip back from the user's confirmation
-/// POST so we can save it once a TOTP code verifies — the page hides
-/// it inside a hidden field.
+/// because the member has to be able to type it into an authenticator
+/// app; it is displayed, never read back from the request.
 pub struct EnrollmentInit {
     /// `otpauth://totp/...?secret=...&issuer=...` for the QR code.
     pub otpauth_url: String,
@@ -73,6 +104,67 @@ impl TotpService {
             pool,
             crypto,
             issuer,
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingEnrollment>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`Self::begin_enrollment`], remembering the secret against
+    /// `session_id` so [`Self::confirm_enrollment_for_session`] can
+    /// confirm it. Starting again from the same session replaces the
+    /// earlier secret.
+    pub fn begin_enrollment_for_session(
+        &self,
+        session_id: &str,
+        member_id: Uuid,
+        account_name: &str,
+    ) -> Result<EnrollmentInit> {
+        let init = self.begin_enrollment(account_name)?;
+        let mut pending = self.pending();
+        pending.retain(|_, p| p.started.elapsed() < PENDING_ENROLLMENT_TTL);
+        pending.insert(
+            session_id.to_string(),
+            PendingEnrollment {
+                member_id,
+                secret_base32: init.secret_base32.clone(),
+                started: Instant::now(),
+            },
+        );
+        Ok(init)
+    }
+
+    /// Confirm the enrolment `session_id` started for `member_id`. The
+    /// secret comes from the pending entry, never from the caller, and
+    /// an account that already has 2FA is refused before the code is
+    /// looked at. The pending entry is dropped once it is used up.
+    pub async fn confirm_enrollment_for_session(
+        &self,
+        session_id: &str,
+        member_id: Uuid,
+        code: &str,
+        account_name: &str,
+    ) -> Result<EnrollmentOutcome> {
+        if self.is_enabled(member_id).await? {
+            self.pending().remove(session_id);
+            return Ok(EnrollmentOutcome::AlreadyEnabled);
+        }
+        let secret_base32 = match self.pending().get(session_id) {
+            Some(p) if p.member_id == member_id && p.started.elapsed() < PENDING_ENROLLMENT_TTL => {
+                p.secret_base32.clone()
+            }
+            _ => return Ok(EnrollmentOutcome::NotStarted),
+        };
+        if self
+            .confirm_enrollment(member_id, &secret_base32, code, account_name)
+            .await?
+        {
+            self.pending().remove(session_id);
+            Ok(EnrollmentOutcome::Enrolled)
+        } else {
+            Ok(EnrollmentOutcome::WrongCode { secret_base32 })
         }
     }
 
@@ -100,6 +192,11 @@ impl TotpService {
     /// success, persist the encrypted secret + stamp `totp_enabled_at`.
     /// Returns whether enrollment succeeded.
     ///
+    /// Only ever turns 2FA on: the write is conditional on the account
+    /// having none, so a member who is already enrolled keeps their
+    /// secret and gets `false`, whatever code was supplied. Replacing a
+    /// secret goes through `disable`, which demands the current factor.
+    ///
     /// Recovery-code generation is the caller's responsibility (see
     /// `recovery_codes::issue_for_member`) — split that way so the
     /// security-page handler can return the freshly-generated codes
@@ -122,12 +219,12 @@ impl TotpService {
         // `verify_for_member`.
         let encrypted = self.crypto.encrypt(secret_base32)?;
 
-        sqlx::query(
+        let written = sqlx::query(
             "UPDATE members \
              SET totp_secret_encrypted = ?, \
                  totp_enabled_at = CURRENT_TIMESTAMP, \
                  updated_at = CURRENT_TIMESTAMP \
-             WHERE id = ?",
+             WHERE id = ? AND totp_enabled_at IS NULL",
         )
         .bind(&encrypted)
         .bind(member_id.to_string())
@@ -135,7 +232,7 @@ impl TotpService {
         .await
         .map_err(AppError::Database)?;
 
-        Ok(true)
+        Ok(written.rows_affected() == 1)
     }
 
     /// Verify a TOTP code against this member's stored secret. Returns

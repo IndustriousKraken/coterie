@@ -21,7 +21,7 @@ use sqlx::SqlitePool;
 use super::{is_admin, MemberInfo};
 use crate::{
     api::middleware::auth::{CurrentUser, SessionInfo},
-    auth::{CsrfService, TotpService},
+    auth::{totp::EnrollmentOutcome, CsrfService, TotpService},
     service::{
         audit_service::AuditService, membership_type_service::MembershipTypeService,
         settings_service::SettingsService,
@@ -137,9 +137,9 @@ pub async fn security_page(
 
 // --------------------------------------------------------------------
 // Enroll: POST /portal/profile/security/totp/enroll/start
-// Returns the QR + a confirmation form. No persistence yet — the
-// secret round-trips via a hidden field and is only saved once a
-// valid code is entered.
+// Returns the QR + a confirmation form. Nothing is written to the
+// member row yet — the secret waits in the TOTP service, bound to this
+// session, and is only saved once a valid code is entered.
 // --------------------------------------------------------------------
 
 pub async fn enroll_start(
@@ -156,16 +156,14 @@ pub async fn enroll_start(
         .await
         .unwrap_or(false);
     if already {
-        return Html(
-            r#"<div class="p-3 bg-yellow-50 text-yellow-800 rounded-md text-sm">
-                Two-factor authentication is already enabled.
-            </div>"#
-                .to_string(),
-        )
-        .into_response();
+        return already_enabled_html();
     }
 
-    let init = match totp_service.begin_enrollment(&current_user.member.email) {
+    let init = match totp_service.begin_enrollment_for_session(
+        &session_info.session_id,
+        current_user.member.id,
+        &current_user.member.email,
+    ) {
         Ok(i) => i,
         Err(e) => {
             tracing::error!("begin_enrollment failed: {}", e);
@@ -195,13 +193,13 @@ pub async fn enroll_start(
 
 // --------------------------------------------------------------------
 // Enroll confirm: POST /portal/profile/security/totp/enroll/confirm
-// Verifies the code against the round-tripped secret, persists, and
-// returns a fragment showing the freshly-generated recovery codes.
+// Verifies the code against the secret this session was issued by
+// enroll/start, persists, and returns a fragment showing the
+// freshly-generated recovery codes.
 // --------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct EnrollConfirmRequest {
-    pub secret_base32: String,
     pub code: String,
     #[allow(dead_code)]
     pub csrf_token: String,
@@ -223,45 +221,58 @@ pub async fn enroll_confirm(
     axum::Form(form): axum::Form<EnrollConfirmRequest>,
 ) -> Response {
     let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
-    let ok = match totp_service
-        .confirm_enrollment(
+    let outcome = match totp_service
+        .confirm_enrollment_for_session(
+            &session_info.session_id,
             current_user.member.id,
-            &form.secret_base32,
             &form.code,
             &current_user.member.email,
         )
         .await
     {
-        Ok(b) => b,
+        Ok(outcome) => outcome,
         Err(e) => {
             tracing::error!("confirm_enrollment failed: {}", e);
             return error_html("Couldn't verify code. Please try again.");
         }
     };
 
-    let csrf_token = csrf_service
-        .generate_token(&session_info.session_id)
-        .await
-        .unwrap_or_else(|_| String::new());
-
-    if !ok {
+    let denied = |reason: &str| {
         crate::util::auth_log::denied(
             "auth.totp_enrolled",
-            "totp_invalid",
+            reason,
             Some(current_user.member.id),
             Some(ip),
             None,
             None,
         );
-        // Re-render the enroll form with an error so the user can retry
-        // without losing the QR / typed-in secret.
-        return HtmlTemplate(EnrollQrTemplate {
-            csrf_token,
-            secret_base32: form.secret_base32,
-            qr_svg: String::new(), // QR isn't needed on retry — secret unchanged
-            error: Some("Code didn't match — try the next one your app shows.".to_string()),
-        })
-        .into_response();
+    };
+    match outcome {
+        EnrollmentOutcome::Enrolled => {}
+        EnrollmentOutcome::AlreadyEnabled => {
+            denied("already_enabled");
+            return already_enabled_html();
+        }
+        EnrollmentOutcome::NotStarted => {
+            denied("no_pending_enrollment");
+            return error_html("This setup has expired. Reload the page and start again.");
+        }
+        EnrollmentOutcome::WrongCode { secret_base32 } => {
+            denied("totp_invalid");
+            let csrf_token = csrf_service
+                .generate_token(&session_info.session_id)
+                .await
+                .unwrap_or_else(|_| String::new());
+            // Re-render the enroll form with an error so the user can
+            // retry without losing the secret they already scanned.
+            return HtmlTemplate(EnrollQrTemplate {
+                csrf_token,
+                secret_base32,
+                qr_svg: String::new(), // QR isn't needed on retry — secret unchanged
+                error: Some("Code didn't match — try the next one your app shows.".to_string()),
+            })
+            .into_response();
+        }
     }
 
     // Code accepted. Issue recovery codes (this is the ONLY time the
@@ -496,6 +507,16 @@ pub async fn regenerate_recovery_codes(
              each works exactly once."
             .to_string(),
     })
+    .into_response()
+}
+
+fn already_enabled_html() -> Response {
+    Html(
+        r#"<div class="p-3 bg-yellow-50 text-yellow-800 rounded-md text-sm">
+                Two-factor authentication is already enabled.
+            </div>"#
+            .to_string(),
+    )
     .into_response()
 }
 
