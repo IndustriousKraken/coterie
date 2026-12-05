@@ -372,6 +372,11 @@ impl StripeGateway for RealStripeGateway {
     async fn create_checkout_session(&self, input: CreateCheckoutInput) -> Result<CheckoutOutput> {
         let mut params = CreateCheckoutSession::new();
         params.mode = Some(CheckoutSessionMode::Payment);
+        // Cards only, as the SetupIntent below already is. Left unset,
+        // Stripe offers whatever the Dashboard has enabled, including
+        // bank debits that complete Checkout days before the money moves.
+        params.payment_method_types =
+            Some(vec![stripe::CreateCheckoutSessionPaymentMethodTypes::Card]);
         params.success_url = Some(&input.success_url);
         params.cancel_url = Some(&input.cancel_url);
         if let Some(email) = input.customer_email.as_deref() {

@@ -1,5 +1,5 @@
 use chrono::Utc;
-use stripe::CheckoutSession;
+use stripe::{CheckoutSession, CheckoutSessionPaymentStatus};
 
 use crate::{
     domain::{Payer, PaymentKind, PaymentStatus},
@@ -17,6 +17,19 @@ impl WebhookDispatcher {
         billing_service: &BillingService,
     ) -> Result<()> {
         let session_id = session.id.to_string();
+
+        // A completed session is not a paid one: with a delayed method
+        // (bank debit) Stripe sends `completed` at submission and settles
+        // days later, or never. Nothing is credited until the session
+        // says the money arrived; `async_payment_succeeded` brings the
+        // same session back through here once it has.
+        if session.payment_status == CheckoutSessionPaymentStatus::Unpaid {
+            tracing::info!(
+                "Checkout session {} completed but is not paid yet; waiting for settlement",
+                session_id,
+            );
+            return Ok(());
+        }
 
         let payment = match self.payment_repo.find_by_stripe_id(&session_id).await? {
             Some(p) => p,
