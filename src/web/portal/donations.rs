@@ -17,6 +17,7 @@ use crate::{
     error::AppError,
     payments::StripeClient,
     repository::{DonationCampaignRepository, PaymentRepository, SavedCardRepository},
+    service::billing_service::BillingService,
     web::templates::{BaseContext, HtmlTemplate},
 };
 
@@ -128,6 +129,7 @@ pub async fn donate_api(
     State(payment_repo): State<Arc<dyn PaymentRepository>>,
     State(saved_card_repo): State<Arc<dyn SavedCardRepository>>,
     State(donation_campaign_repo): State<Arc<dyn DonationCampaignRepository>>,
+    State(billing_service): State<Arc<BillingService>>,
     Extension(current_user): Extension<CurrentUser>,
     headers: axum::http::HeaderMap,
     Json(request): Json<DonateRequest>,
@@ -219,7 +221,7 @@ pub async fn donate_api(
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };
-        payment_repo.create(pending).await?;
+        payment_repo.create(pending.clone()).await?;
 
         let stripe_payment_id = match stripe_client
             .charge_saved_card(
@@ -242,9 +244,15 @@ pub async fn donate_api(
         // Donation post-work is just the row flip — no dues
         // extension, no rescheduling. So whether we or the webhook
         // wins the flip, the user-visible result is the same.
-        let _ = payment_repo
+        let won_flip = payment_repo
             .complete_pending_payment(payment_id, &stripe_payment_id)
             .await?;
+        if won_flip {
+            billing_service
+                .notifications
+                .notify_donation_received(&pending)
+                .await;
+        }
 
         return Ok((
             StatusCode::OK,

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -479,6 +480,16 @@ impl SettingsService {
     pub async fn get_value(&self, key: &str) -> Result<String> {
         let setting = self.get_setting(key).await?;
         Ok(setting.value)
+    }
+
+    /// The organization's display name, falling back to "Coterie" when
+    /// unset or blank.
+    pub async fn org_name(&self) -> String {
+        self.get_value("org.name")
+            .await
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Coterie".to_string())
     }
 
     /// The organization timezone as a parsed `Tz`, falling back to UTC
@@ -1196,6 +1207,55 @@ impl SettingsService {
         .execute(&self.pool)
         .await
         .map_err(AppError::Database)?;
+        Ok(())
+    }
+
+    /// Every setting whose key starts with `prefix`, as key → raw value,
+    /// in one query. For pages and policies that read a whole family of
+    /// keys at once instead of a round trip per key.
+    pub async fn get_values_with_prefix(&self, prefix: &str) -> Result<HashMap<String, String>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM app_settings WHERE substr(key, 1, ?) = ?")
+                .bind(prefix.len() as i64)
+                .bind(prefix)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(AppError::Database)?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Write several non-sensitive settings in one transaction: either
+    /// every key is updated or none is. A key with no row is an error
+    /// (and rolls the batch back) rather than a silent no-op, because
+    /// settings can only be UPDATEd — a missing row means a migration
+    /// did not seed it, and the caller's save did not happen.
+    ///
+    /// Values are stored as given: this is for typed config owners that
+    /// have already validated them, and it never encrypts.
+    pub async fn set_values_atomic(
+        &self,
+        values: &[(String, String)],
+        updated_by: Uuid,
+    ) -> Result<()> {
+        let now = Utc::now().naive_utc();
+        let updated_by = (!updated_by.is_nil()).then(|| updated_by.to_string());
+        let mut tx = self.pool.begin().await.map_err(AppError::Database)?;
+        for (key, value) in values {
+            let result = sqlx::query(
+                "UPDATE app_settings SET value = ?, updated_by = ?, updated_at = ? WHERE key = ?",
+            )
+            .bind(value)
+            .bind(&updated_by)
+            .bind(now)
+            .bind(key)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+            if result.rows_affected() != 1 {
+                return Err(AppError::NotFound(format!("Setting not found: {}", key)));
+            }
+        }
+        tx.commit().await.map_err(AppError::Database)?;
         Ok(())
     }
 }

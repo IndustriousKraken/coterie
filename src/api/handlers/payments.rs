@@ -73,6 +73,7 @@ pub async fn stripe_webhook(
         if matches!(&e, AppError::BadRequest(msg) if msg.contains("Invalid signature")) {
             integration_manager
                 .handle_event(crate::integrations::IntegrationEvent::AdminAlert {
+                    kind: crate::domain::NotificationKind::StripeWebhookRejected,
                     subject: "Stripe webhook signature failed".to_string(),
                     body: format!(
                         "A Stripe webhook arrived with an invalid signature. \
@@ -92,6 +93,7 @@ pub async fn stripe_webhook(
             // someone notices.
             integration_manager
                 .handle_event(crate::integrations::IntegrationEvent::AdminAlert {
+                    kind: crate::domain::NotificationKind::StripeWebhookRejected,
                     subject: "Stripe webhook rejected — clock drift".to_string(),
                     body: format!(
                         "A Stripe webhook was rejected because the server's \

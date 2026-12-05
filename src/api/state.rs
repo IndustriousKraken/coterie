@@ -31,8 +31,8 @@ use crate::{
         expense_account_service::ExpenseAccountService,
         expense_category_service::ExpenseCategoryService, expense_service::ExpenseService,
         member_service::MemberService, membership_type_service::MembershipTypeService,
-        payment_admin_service::PaymentAdminService, payment_service::PaymentService,
-        recurring_event_service::RecurringEventService,
+        notification_service::NotificationService, payment_admin_service::PaymentAdminService,
+        payment_service::PaymentService, recurring_event_service::RecurringEventService,
         series_enrollment_service::SeriesEnrollmentService, settings_service::SettingsService,
         submission_service::SubmissionService, ServiceContext,
     },
@@ -662,6 +662,12 @@ impl FromRef<AppState> for Arc<ExpenseAccountService> {
 impl FromRef<AppState> for Arc<SubmissionService> {
     fn from_ref(state: &AppState) -> Self {
         state.service_context.submission_service.clone()
+    }
+}
+
+impl FromRef<AppState> for Arc<NotificationService> {
+    fn from_ref(state: &AppState) -> Self {
+        state.service_context.notification_service.clone()
     }
 }
 

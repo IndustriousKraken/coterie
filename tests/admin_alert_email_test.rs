@@ -1,12 +1,17 @@
 //! Integration tests for `AdminAlertEmailIntegration::handle_event`
 //! (`src/integrations/admin_alert_email.rs`).
 //!
-//! This integration's whole job is two branches that were previously
-//! untested: skip when `org.contact_email` is unset, and never let a
-//! send failure bubble up (a notification path must not fail the
-//! originating service call). Pins the **admin-alert-email** capability's
-//! "Outbound admin-alert channel" + "Recipients are configured by
-//! setting" requirements.
+//! Pins the branches of the "organization contact email" recipient
+//! mode: skip when `org.contact_email` is unset, and never let a send
+//! failure bubble up (a notification path must not fail the originating
+//! service call). Pins the **admin-alert-email** capability's "Outbound
+//! admin-alert channel" + "Recipients are configured by setting"
+//! requirements.
+//!
+//! Recipients are now resolved by mode (all admins / contact email /
+//! custom list — see `tests/notifications_test.rs` for the other two),
+//! so each test selects the contact-email mode explicitly rather than
+//! relying on it being the only behaviour.
 //!
 //! Drives the integration directly over the `Integration` trait with a
 //! real in-memory SQLite-backed `SettingsService` and tiny in-test
@@ -19,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use coterie::{
     auth::SecretCrypto,
-    domain::CreateMemberRequest,
+    domain::{CreateMemberRequest, NotificationKind},
     email::{EmailMessage, EmailSender},
     error::{AppError, Result as CoterieResult},
     integrations::{admin_alert_email::AdminAlertEmailIntegration, Integration, IntegrationEvent},
@@ -80,8 +85,30 @@ async fn set_contact_email(pool: &SqlitePool, value: &str) {
         .expect("set org.contact_email");
 }
 
+/// Point admin email at `org.contact_email` (the default mode is "all
+/// admins").
+async fn use_contact_email_mode(pool: &SqlitePool) {
+    sqlx::query(
+        "UPDATE app_settings SET value = 'contact_email' \
+         WHERE key = 'notifications.admin_email_mode'",
+    )
+    .execute(pool)
+    .await
+    .expect("set notifications.admin_email_mode");
+}
+
+fn integration(pool: &SqlitePool, sender: Arc<dyn EmailSender>) -> AdminAlertEmailIntegration {
+    AdminAlertEmailIntegration::new(
+        settings_service(pool),
+        Arc::new(SqliteMemberRepository::new(pool.clone())),
+        sender,
+        "http://127.0.0.1".to_string(),
+    )
+}
+
 fn alert(subject: &str, body: &str) -> IntegrationEvent {
     IntegrationEvent::AdminAlert {
+        kind: NotificationKind::StripeWebhookRejected,
         subject: subject.to_string(),
         body: body.to_string(),
     }
@@ -94,11 +121,12 @@ fn alert(subject: &str, body: &str) -> IntegrationEvent {
 #[tokio::test]
 async fn admin_alert_email_skips_when_contact_email_unset() {
     let pool = fresh_pool().await;
+    use_contact_email_mode(&pool).await;
     set_contact_email(&pool, "").await;
 
     let sent = Arc::new(Mutex::new(Vec::new()));
     let sender = Arc::new(RecordingSender { sent: sent.clone() });
-    let integration = AdminAlertEmailIntegration::new(settings_service(&pool), sender);
+    let integration = integration(&pool, sender);
 
     integration
         .handle_event(&alert("x", "y"))
@@ -118,10 +146,10 @@ async fn admin_alert_email_skips_when_contact_email_unset() {
 #[tokio::test]
 async fn admin_alert_email_send_failure_is_swallowed() {
     let pool = fresh_pool().await;
+    use_contact_email_mode(&pool).await;
     set_contact_email(&pool, "ops@example.org").await;
 
-    let integration =
-        AdminAlertEmailIntegration::new(settings_service(&pool), Arc::new(FailingSender));
+    let integration = integration(&pool, Arc::new(FailingSender));
 
     integration
         .handle_event(&alert("subject", "body"))
@@ -136,11 +164,12 @@ async fn admin_alert_email_send_failure_is_swallowed() {
 #[tokio::test]
 async fn admin_alert_email_sends_to_configured_recipient() {
     let pool = fresh_pool().await;
+    use_contact_email_mode(&pool).await;
     set_contact_email(&pool, "ops@example.org").await;
 
     let sent = Arc::new(Mutex::new(Vec::new()));
     let sender = Arc::new(RecordingSender { sent: sent.clone() });
-    let integration = AdminAlertEmailIntegration::new(settings_service(&pool), sender);
+    let integration = integration(&pool, sender);
 
     integration
         .handle_event(&alert("subject", "body"))
@@ -180,7 +209,7 @@ async fn admin_alert_email_ignores_non_alert_events() {
 
     let sent = Arc::new(Mutex::new(Vec::new()));
     let sender = Arc::new(RecordingSender { sent: sent.clone() });
-    let integration = AdminAlertEmailIntegration::new(settings_service(&pool), sender);
+    let integration = integration(&pool, sender);
 
     integration
         .handle_event(&IntegrationEvent::MemberExpired(member))

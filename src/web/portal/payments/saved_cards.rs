@@ -251,6 +251,7 @@ pub async fn delete_card_api(
     if leaving_with_no_cards {
         integration_manager
             .handle_event(crate::integrations::IntegrationEvent::AdminAlert {
+                kind: crate::domain::NotificationKind::AutoRenewCardRemoved,
                 subject: format!(
                     "Auto-renew member {} deleted their last card",
                     current_user.member.id,

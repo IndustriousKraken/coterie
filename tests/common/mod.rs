@@ -25,7 +25,7 @@ use coterie::{
     auth::{AuthService, CsrfService, PendingLoginService, SecretCrypto, TotpService},
     config::Settings,
     domain::CreateMemberRequest,
-    email::LogSender,
+    email::{EmailSender, LogSender},
     integrations::IntegrationManager,
     repository::{
         AnnouncementRepository, EventRepository, MemberRepository, PaymentRepository,
@@ -199,6 +199,61 @@ async fn build_app_state_with_services_and_cors(
     verifier: Option<Arc<dyn BotChallengeVerifier>>,
     cors_origins: Option<String>,
 ) -> AppState {
+    let email_sender = Arc::new(LogSender::new(
+        "test@example.com".to_string(),
+        "Test".to_string(),
+    ));
+    build_app_state_inner(
+        pool,
+        totp_service,
+        auth_service,
+        stripe_handle_override,
+        verifier,
+        cors_origins,
+        email_sender,
+    )
+    .await
+}
+
+/// Variant of [`build_app_state_custom`] whose every outgoing email
+/// goes through `email_sender` — for tests that assert on what was
+/// sent, and to whom.
+pub async fn build_app_state_with_email_sender(
+    pool: SqlitePool,
+    stripe_handle: Option<Arc<coterie::payments::StripeHandle>>,
+    email_sender: Arc<dyn EmailSender>,
+) -> AppState {
+    let crypto = Arc::new(SecretCrypto::new("test-secret-please-ignore"));
+    let totp_service = Arc::new(TotpService::new(
+        pool.clone(),
+        crypto,
+        "Coterie".to_string(),
+    ));
+    let auth_service = Arc::new(AuthService::new(
+        pool.clone(),
+        "test-session-secret-please-ignore".to_string(),
+    ));
+    build_app_state_inner(
+        pool,
+        totp_service,
+        auth_service,
+        stripe_handle,
+        None,
+        None,
+        email_sender,
+    )
+    .await
+}
+
+async fn build_app_state_inner(
+    pool: SqlitePool,
+    totp_service: Arc<TotpService>,
+    auth_service: Arc<AuthService>,
+    stripe_handle_override: Option<Arc<coterie::payments::StripeHandle>>,
+    verifier: Option<Arc<dyn BotChallengeVerifier>>,
+    cors_origins: Option<String>,
+    email_sender: Arc<dyn EmailSender>,
+) -> AppState {
     let settings = Settings {
         server: coterie::config::ServerConfig {
             host: "127.0.0.1".to_string(),
@@ -238,10 +293,6 @@ async fn build_app_state_with_services_and_cors(
     let pending_login_service = Arc::new(PendingLoginService::new(pool.clone()));
     let settings_service = Arc::new(SettingsService::new(pool.clone(), crypto));
 
-    let email_sender = Arc::new(LogSender::new(
-        "test@example.com".to_string(),
-        "Test".to_string(),
-    ));
     let integration_manager = Arc::new(IntegrationManager::new());
 
     let money_limiter = MoneyLimiter(RateLimiter::new(10, std::time::Duration::from_secs(60)));

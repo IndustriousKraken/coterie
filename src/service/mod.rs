@@ -11,6 +11,7 @@ pub mod expense_service;
 pub mod member_field_service;
 pub mod member_service;
 pub mod membership_type_service;
+pub mod notification_service;
 pub mod payment_admin_service;
 pub mod payment_service;
 pub mod recurring_event_service;
@@ -38,6 +39,7 @@ use expense_service::ExpenseService;
 use member_field_service::MemberFieldService;
 use member_service::MemberService;
 use membership_type_service::MembershipTypeService;
+use notification_service::NotificationService;
 use payment_admin_service::PaymentAdminService;
 use payment_service::PaymentService;
 use recurring_event_service::RecurringEventService;
@@ -100,6 +102,7 @@ pub struct ServiceContext {
     pub expense_account_service: Arc<ExpenseAccountService>,
     pub submission_repo: Arc<dyn SubmissionRepository>,
     pub submission_service: Arc<SubmissionService>,
+    pub notification_service: Arc<NotificationService>,
     pub db_pool: SqlitePool,
 }
 
@@ -203,6 +206,15 @@ impl ServiceContext {
             audit_service.clone(),
         ));
 
+        let notification_service = Arc::new(NotificationService::new(
+            settings_service.clone(),
+            member_repo.clone(),
+            integration_manager.clone(),
+            email_sender.clone(),
+            audit_service.clone(),
+            base_url.clone(),
+        ));
+
         let member_service = Arc::new(MemberService::new(
             member_repo.clone(),
             auth_service.clone(),
@@ -288,6 +300,8 @@ impl ServiceContext {
             submission_repo.clone(),
             event_admin_service.clone(),
             audit_service.clone(),
+            member_repo.clone(),
+            notification_service.clone(),
         ));
 
         Self {
@@ -334,6 +348,7 @@ impl ServiceContext {
             expense_account_service,
             submission_repo,
             submission_service,
+            notification_service,
             db_pool,
         }
     }

@@ -79,7 +79,9 @@ fn admin_alerts(events: &Arc<Mutex<Vec<IntegrationEvent>>>) -> Vec<(String, Stri
         .unwrap()
         .iter()
         .filter_map(|e| match e {
-            IntegrationEvent::AdminAlert { subject, body } => Some((subject.clone(), body.clone())),
+            IntegrationEvent::AdminAlert { subject, body, .. } => {
+                Some((subject.clone(), body.clone()))
+            }
             _ => None,
         })
         .collect()

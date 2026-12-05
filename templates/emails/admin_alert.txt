@@ -1,10 +1,11 @@
-[{{ org_name }} admin alert]
+[{{ org_name }} · {{ heading }}]
 
 {{ subject }}
 
 {{ body }}
 
 --
-This message was sent because the Discord admin-alerts channel
-either isn't configured or couldn't be reached. Once Discord is
-healthy again, future alerts will land there as well.
+You're receiving this because you are an admin notification
+recipient for {{ org_name }}. An administrator can change who
+receives these, and which ones are sent, at:
+{{ manage_url }}

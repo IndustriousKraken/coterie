@@ -38,6 +38,23 @@ fn make_service(pool: SqlitePool) -> SubmissionService {
         Arc::new(SqliteEventSeriesRepository::new(pool.clone()));
     let audit = Arc::new(AuditService::new(pool.clone()));
     let integrations = Arc::new(IntegrationManager::new());
+    let settings = Arc::new(crate::service::settings_service::SettingsService::new(
+        pool.clone(),
+        Arc::new(crate::auth::SecretCrypto::new("test-secret-please-ignore")),
+    ));
+    let member_repo: Arc<dyn MemberRepository> =
+        Arc::new(SqliteMemberRepository::new(pool.clone()));
+    let notifications = Arc::new(NotificationService::new(
+        settings,
+        member_repo.clone(),
+        integrations.clone(),
+        Arc::new(crate::email::LogSender::new(
+            "test@example.com".to_string(),
+            "Test".to_string(),
+        )),
+        audit.clone(),
+        "http://localhost".to_string(),
+    ));
     let recurring = Arc::new(RecurringEventService::new(
         event_repo.clone(),
         event_series_repo.clone(),
@@ -57,7 +74,13 @@ fn make_service(pool: SqlitePool) -> SubmissionService {
         integrations,
         public_site,
     ));
-    SubmissionService::new(submission_repo, event_admin, audit)
+    SubmissionService::new(
+        submission_repo,
+        event_admin,
+        audit,
+        member_repo,
+        notifications,
+    )
 }
 
 async fn make_member(pool: &SqlitePool) -> Uuid {

@@ -205,16 +205,50 @@ pub struct EventRegistrationText<'a> {
 #[template(path = "emails/admin_alert.html")]
 pub struct AdminAlertHtml<'a> {
     pub org_name: &'a str,
+    /// "Admin alert" or "Admin notification", by the kind's tone.
+    pub heading: &'a str,
     pub subject: &'a str,
     pub body: &'a str,
+    pub manage_url: &'a str,
 }
 
 #[derive(Template)]
 #[template(path = "emails/admin_alert.txt")]
 pub struct AdminAlertText<'a> {
     pub org_name: &'a str,
+    pub heading: &'a str,
     pub subject: &'a str,
     pub body: &'a str,
+    pub manage_url: &'a str,
+}
+
+/// Tells a member what happened to their proposal. `title` and
+/// `reviewer_note` are untrusted text (the member's own, and an
+/// admin's); the HTML template auto-escapes both.
+#[derive(Template)]
+#[template(path = "emails/submission_decision.html")]
+pub struct SubmissionDecisionHtml<'a> {
+    pub full_name: &'a str,
+    pub org_name: &'a str,
+    pub title: &'a str,
+    pub headline: &'a str,
+    pub detail: &'a str,
+    pub scheduled_for: Option<&'a str>,
+    pub reviewer_note: Option<&'a str>,
+    pub submission_url: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "emails/submission_decision.txt")]
+pub struct SubmissionDecisionText<'a> {
+    pub full_name: &'a str,
+    pub org_name: &'a str,
+    pub title: &'a str,
+    pub headline: &'a str,
+    pub detail: &'a str,
+    pub scheduled_for: Option<&'a str>,
+    pub reviewer_note: Option<&'a str>,
+    pub submission_url: &'a str,
 }
 
 #[derive(Template)]

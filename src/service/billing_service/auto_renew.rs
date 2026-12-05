@@ -821,6 +821,7 @@ impl AutoRenew {
                             .unwrap_or_else(|| sp.member_id.to_string());
                         self.integration_manager
                             .handle_event(IntegrationEvent::AdminAlert {
+                                kind: crate::domain::NotificationKind::RenewalScheduleFailed,
                                 subject: format!(
                                     "Auto-renew schedule failed after charge — {}",
                                     member_label,
@@ -905,7 +906,11 @@ impl AutoRenew {
                             dues_until,
                         );
                         self.integration_manager
-                            .handle_event(IntegrationEvent::AdminAlert { subject, body })
+                            .handle_event(IntegrationEvent::AdminAlert {
+                                kind: crate::domain::NotificationKind::PaymentFailed,
+                                subject,
+                                body,
+                            })
                             .await;
                     } else {
                         tracing::warn!(

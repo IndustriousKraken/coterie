@@ -21,6 +21,8 @@
 //! - [`bulk_import`] — `bulk_import` (extracted for size)
 //! - [`queries`] — `audit_export`, `membership_type_name`
 //! - [`events`] — `dispatch_member_updated` (private helper)
+//! - [`notify`] — admin notifications (signup awaiting approval, admin role
+//!   granted or revoked)
 
 use std::sync::Arc;
 
@@ -45,6 +47,7 @@ mod bulk_import;
 mod create;
 mod dues;
 mod events;
+mod notify;
 mod queries;
 mod status;
 mod updates;
