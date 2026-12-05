@@ -629,7 +629,7 @@ impl Notifications {
                 true
             }
             Err(e) => {
-                tracing::warn!("Reminder send failed for {}: {}", email_addr, e);
+                tracing::warn!("Reminder send failed for {:?}: {}", email_addr, e);
                 false
             }
         }

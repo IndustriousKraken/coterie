@@ -143,6 +143,23 @@ fn escape_ical_text(s: &str) -> String {
         .replace('\r', "")
 }
 
+/// A members-only event keeps a stable UID so calendar clients can
+/// track it, but not its real id: the JSON projection withholds that,
+/// and the feed must not be the way around it.
+fn ical_uid(event: &Event, is_private: bool) -> String {
+    if !is_private {
+        return event.id.to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("coterie-ical-uid:{}", event.id).as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(16)
+        .map(|b| format!("{:02x}", b))
+        .collect();
+    format!("{}@members-only", hex)
+}
+
 // Helper function to generate iCal feed
 // Private (MembersOnly) events are sanitized to show only time slot
 pub(super) fn generate_ical_feed(events: &[Event]) -> String {
@@ -157,7 +174,7 @@ pub(super) fn generate_ical_feed(events: &[Event]) -> String {
         let is_private = event.visibility != EventVisibility::Public;
 
         ical.push_str("BEGIN:VEVENT\r\n");
-        ical.push_str(&format!("UID:{}\r\n", event.id));
+        ical.push_str(&format!("UID:{}\r\n", ical_uid(event, is_private)));
         ical.push_str(&format!(
             "DTSTART:{}\r\n",
             event.start_time.format("%Y%m%dT%H%M%SZ")
@@ -183,14 +200,16 @@ pub(super) fn generate_ical_feed(events: &[Event]) -> String {
             }
         }
 
-        ical.push_str(&format!(
-            "CREATED:{}\r\n",
-            event.created_at.format("%Y%m%dT%H%M%SZ")
-        ));
-        ical.push_str(&format!(
-            "LAST-MODIFIED:{}\r\n",
-            event.updated_at.format("%Y%m%dT%H%M%SZ")
-        ));
+        if !is_private {
+            ical.push_str(&format!(
+                "CREATED:{}\r\n",
+                event.created_at.format("%Y%m%dT%H%M%SZ")
+            ));
+            ical.push_str(&format!(
+                "LAST-MODIFIED:{}\r\n",
+                event.updated_at.format("%Y%m%dT%H%M%SZ")
+            ));
+        }
         ical.push_str("STATUS:CONFIRMED\r\n");
         ical.push_str("END:VEVENT\r\n");
     }

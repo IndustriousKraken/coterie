@@ -74,7 +74,10 @@ impl MemberService {
 
             // Row-level validation. Each branch records a failure and
             // continues to the next row.
-            if email.is_empty() || !email.contains('@') {
+            if email.is_empty()
+                || !email.contains('@')
+                || email.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
                 summary.failed += 1;
                 summary.failures.push(ImportFailure {
                     row_index,

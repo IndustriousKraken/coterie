@@ -411,3 +411,28 @@ async fn zone_annotation_does_not_shift_stored_wallclock() {
         "derived instant should reflect the frozen zone offset",
     );
 }
+
+#[tokio::test]
+async fn an_unpublished_announcement_is_not_republished_by_the_runner() {
+    let h = build().await;
+
+    // Published by hand ahead of a schedule that has since come due.
+    let scheduled = Utc::now() - Duration::minutes(5);
+    let row = seed_announcement(&h, None, Some(scheduled), "UTC").await;
+    h.service.publish(h.actor, row.id).await.expect("publish");
+    h.service
+        .unpublish(h.actor, row.id)
+        .await
+        .expect("unpublish");
+
+    let count = h
+        .service
+        .publish_scheduled()
+        .await
+        .expect("publish_scheduled");
+    assert_eq!(count, 0, "a withdrawn announcement must stay withdrawn");
+
+    let fetched = h.repo.find_by_id(row.id).await.unwrap().expect("row");
+    assert!(fetched.published_at.is_none());
+    assert!(fetched.scheduled_publish_at.is_none());
+}

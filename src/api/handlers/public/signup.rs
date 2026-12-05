@@ -134,7 +134,10 @@ pub async fn signup(
     let email = request.email.trim();
     let username = request.username.trim();
     let full_name = request.full_name.trim();
-    if email.is_empty() || !email.contains('@') {
+    if email.is_empty()
+        || !email.contains('@')
+        || email.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(AppError::BadRequest("Valid email is required".to_string()));
     }
     if email.len() > 254 {

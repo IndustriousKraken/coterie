@@ -287,6 +287,7 @@ impl AnnouncementAdminService {
         let was_already_published = existing.published_at.is_some();
         let mut updated = existing;
         updated.published_at = Some(Utc::now());
+        updated.scheduled_publish_at = None;
         updated.updated_at = Utc::now();
 
         let saved = self
@@ -409,6 +410,9 @@ impl AnnouncementAdminService {
 
         let mut updated = existing.clone();
         updated.published_at = None;
+        // A schedule left in place would have the runner publish this
+        // again on its next pass, undoing the withdrawal.
+        updated.scheduled_publish_at = None;
         updated.updated_at = Utc::now();
 
         let saved = self

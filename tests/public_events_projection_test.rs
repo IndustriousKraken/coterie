@@ -220,3 +220,41 @@ async fn projection_key_set_equals_the_enumerated_field_list() {
         );
     }
 }
+
+// The calendar outputs must not be the way around the JSON projection:
+// a members-only event gives away neither its id nor when its record
+// was written.
+#[tokio::test]
+async fn calendar_output_withholds_members_only_id_and_record_times() {
+    let pool = fresh_pool().await;
+    let actor = make_member(&pool).await;
+    insert_event(&pool, actor, "MembersOnly").await;
+    let id: String = sqlx::query_scalar("SELECT id FROM events")
+        .fetch_one(&pool)
+        .await
+        .expect("event id");
+
+    for uri in ["/public/feed/calendar", "/public/events?format=ical"] {
+        let app = coterie::api::create_app(build_app_state(pool.clone()).await);
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ical = String::from_utf8(bytes.to_vec()).unwrap();
+
+        assert!(ical.contains("SUMMARY:Members-Only Event"), "{uri}: {ical}");
+        assert!(ical.contains("UID:"), "{uri}");
+        assert!(!ical.contains(&id), "{uri} leaks the event id");
+        assert!(!ical.contains("CREATED:"), "{uri} leaks the record time");
+        assert!(
+            !ical.contains("LAST-MODIFIED:"),
+            "{uri} leaks the record time"
+        );
+    }
+}
