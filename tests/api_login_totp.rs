@@ -279,7 +279,7 @@ async fn json_login_totp_with_valid_code_creates_session() {
     );
 
     // Step 2: submit the TOTP code, carrying the pending cookie.
-    let code = totp.generate_current().expect("current code");
+    let code = common::fresh_totp_code(&totp);
     let resp = app
         .oneshot(post_json(
             "/auth/login/totp",
@@ -351,7 +351,7 @@ async fn json_login_totp_with_wrong_code_returns_unauthorized() {
 
     // Wrong 6-digit code (TOTP code is generated from `totp`; we
     // pick something that's almost certainly not the current window).
-    let real_code = totp.generate_current().expect("current code");
+    let real_code = common::fresh_totp_code(&totp);
     let wrong_code = if real_code == "000000" {
         "111111"
     } else {

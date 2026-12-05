@@ -397,6 +397,23 @@ dig +short coterie.example.com
 
 ## 10. Start Coterie
 
+Create the first admin **before** the first start. Until an admin
+exists, `/setup` lets whoever reaches the site first create one; an
+admin made here means that page is never open. The password needs 10
+or more characters with an upper-case letter, a lower-case letter and a
+digit.
+
+```bash
+umask 077
+printf '%s' 'YOUR-PASSWORD' > /root/coterie-admin-pw
+/opt/coterie/create_admin --email you@example.org \
+    --username admin --full-name "Your Name" \
+    --password-file /root/coterie-admin-pw
+shred -u /root/coterie-admin-pw
+# create_admin ran as root and created the database:
+chown -R coterie:coterie /var/lib/coterie
+```
+
 ```bash
 systemctl enable --now coterie
 journalctl -u coterie -f
@@ -420,16 +437,17 @@ journalctl -u caddy -f
 You should see TLS handshake success messages once the cert is issued
 (usually under 30 seconds after first request to the domain).
 
-Visit `https://coterie.example.com` — you should land on the setup
-page (first-run admin creation).
+Visit `https://coterie.example.com` — you should land on the login
+page.
 
 ---
 
 ## 11. First-run setup
 
-In the browser at `https://coterie.example.com/setup`, create your
-first admin account. After that the setup route auto-disables and
-won't appear again.
+Sign in at `https://coterie.example.com/login` with the admin you
+created in step 10. (`/setup` is the in-browser alternative to
+`create_admin`; it only answers while no admin exists, which is why
+the admin is created before the service is reachable.)
 
 Configure the rest from the admin UI:
 

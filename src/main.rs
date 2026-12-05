@@ -19,7 +19,6 @@ use sqlx::{
 };
 use std::str::FromStr;
 use std::sync::Arc;
-use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
@@ -40,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "coterie=debug,tower_http=debug,axum=debug".into()),
+                .unwrap_or_else(|_| util::request_log::DEFAULT_LOG_FILTER.into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
@@ -50,6 +49,23 @@ async fn main() -> anyhow::Result<()> {
         "Failed to load configuration. \
          Ensure .env exists with all required fields (see .env.example).",
     );
+
+    match settings.auth.session_secret_strength() {
+        config::SessionSecretStrength::Ok => {}
+        config::SessionSecretStrength::Placeholder => anyhow::bail!(
+            "COTERIE__AUTH__SESSION_SECRET is still an example value copied from the \
+             documentation. It keys CSRF tokens and the encryption of stored secrets, so \
+             the server will not start with it. Generate one with `openssl rand -hex 32`."
+        ),
+        config::SessionSecretStrength::Short { bytes } => tracing::warn!(
+            "COTERIE__AUTH__SESSION_SECRET IS ONLY {} BYTES LONG. It keys CSRF tokens and \
+             the encryption of stored secrets; use at least {} random bytes \
+             (`openssl rand -hex 32`). Changing it later means re-entering the stored \
+             SMTP/Stripe/Discord secrets and re-enrolling 2FA — see docs/deploy/OPS.md.",
+            bytes,
+            config::MIN_SESSION_SECRET_BYTES
+        ),
+    }
 
     tracing::info!(
         "Starting Coterie server on {}:{}",
@@ -179,6 +195,19 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize repositories
     let member_repo = Arc::new(repository::SqliteMemberRepository::new(db_pool.clone()));
+    {
+        use repository::MemberRepository;
+        match member_repo.count_usernames_containing_at().await {
+            Ok(0) => {}
+            Ok(count) => tracing::warn!(
+                "{} existing username(s) contain '@', which new usernames may not. They \
+                 keep working, but login matches an identifier containing '@' against \
+                 email addresses first.",
+                count
+            ),
+            Err(e) => tracing::warn!("Could not check existing usernames for '@': {}", e),
+        }
+    }
     let event_repo = Arc::new(repository::SqliteEventRepository::new(db_pool.clone()));
     let announcement_repo = Arc::new(repository::SqliteAnnouncementRepository::new(
         db_pool.clone(),
@@ -302,14 +331,15 @@ async fn main() -> anyhow::Result<()> {
         .register(service_context.public_site_notifier.clone())
         .await;
 
-    // Spawn background cleanup task (runs hourly) for expired sessions
-    // and for pruning old audit-log entries based on the operator-set
-    // retention window.
+    // Spawn background cleanup task (runs hourly) for expired sessions,
+    // pending logins and email tokens, and for pruning old audit-log
+    // entries based on the operator-set retention window.
     {
         let auth_service = service_context.auth_service.clone();
         let audit_service = service_context.audit_service.clone();
         let settings_service = service_context.settings_service.clone();
         let cleanup_pool = db_pool.clone();
+        let pending_login_service = service_context.pending_login_service.clone();
         tokio::spawn(async move {
             let cleanup_interval = tokio::time::Duration::from_secs(60 * 60); // 1 hour
             loop {
@@ -322,6 +352,33 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Err(e) => {
                         tracing::warn!("Failed to cleanup expired sessions: {:?}", e);
+                    }
+                    _ => {}
+                }
+
+                // Half-finished logins (5-minute lifetime).
+                match pending_login_service.cleanup_expired().await {
+                    Ok(count) if count > 0 => {
+                        tracing::info!("Cleaned up {} expired pending logins", count);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to cleanup expired pending logins: {:?}", e);
+                    }
+                    _ => {}
+                }
+
+                // Password-reset and email-verification tokens, once
+                // they are well past expiry.
+                match auth::email_tokens::prune_expired_tokens(&cleanup_pool).await {
+                    Ok((reset, verification)) if reset + verification > 0 => {
+                        tracing::info!(
+                            "Pruned {} password-reset and {} email-verification tokens",
+                            reset,
+                            verification
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to prune expired tokens: {:?}", e);
                     }
                     _ => {}
                 }
@@ -609,7 +666,7 @@ async fn main() -> anyhow::Result<()> {
         // Outermost is deliberate: it wraps CSRF and the setup gate, so
         // requests rejected by those are logged too rather than
         // disappearing before they reach a handler.
-        .layer(TraceLayer::new_for_http());
+        .layer(util::request_log::layer());
 
     let listener =
         tokio::net::TcpListener::bind(format!("{}:{}", settings.server.host, settings.server.port))

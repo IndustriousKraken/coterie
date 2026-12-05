@@ -1,3 +1,4 @@
+use axum::http::{header, HeaderMap, Uri};
 use config::{Config, ConfigError, Environment, File};
 use serde::Deserialize;
 
@@ -18,6 +19,20 @@ pub struct Settings {
 // admins can edit it through the portal UI. The types below describe
 // the shape the SmtpSender expects; they're populated from the DB by
 // the DynamicSender on each send.
+
+/// `(scheme, host, port)` of an origin or URL, lower-cased and with the
+/// scheme's default port filled in, so `https://Example.org` and
+/// `https://example.org:443/` compare equal.
+fn parse_origin(value: &str) -> Option<(String, String, u16)> {
+    let uri: Uri = value.parse().ok()?;
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let port = uri.port_u16().or(match scheme.as_str() {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    })?;
+    Some((scheme, uri.host()?.to_ascii_lowercase(), port))
+}
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct ServerConfig {
@@ -70,6 +85,51 @@ impl ServerConfig {
     // operator actually needs it on a separate volume.
     pub fn private_uploads_path(&self) -> String {
         format!("{}/private-uploads", self.data_dir)
+    }
+
+    /// Whether a request may have been sent by a page of this site,
+    /// judged by its `Origin` header, or by `Referer` when there is no
+    /// `Origin`. The login handlers call this: they are CSRF-exempt (no
+    /// session exists to bind a token to), and this is what stops
+    /// another site from posting to them.
+    ///
+    /// Accepted: neither header (curl, native clients — a browser
+    /// always sends `Origin` on a cross-site POST); the origin of
+    /// `base_url`; and an origin naming the same host and port the
+    /// request was addressed to (`Host`), which is what a development
+    /// server reached under another name than `base_url` looks like.
+    /// With `allow_cors_origins`, an entry of `cors_origins` as well —
+    /// the JSON surface is deliberately callable from those.
+    /// Refused: everything else, including `Origin: null`.
+    pub fn accepts_origin(&self, headers: &HeaderMap, allow_cors_origins: bool) -> bool {
+        let Some(origin) = headers
+            .get(header::ORIGIN)
+            .or_else(|| headers.get(header::REFERER))
+        else {
+            return true;
+        };
+        let Some(origin) = origin.to_str().ok().and_then(parse_origin) else {
+            return false;
+        };
+        if parse_origin(&self.base_url).as_ref() == Some(&origin) {
+            return true;
+        }
+        if allow_cors_origins
+            && self
+                .cors_origins
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .filter_map(|allowed| parse_origin(allowed.trim()))
+                .any(|allowed| allowed == origin)
+        {
+            return true;
+        }
+        headers
+            .get(header::HOST)
+            .and_then(|host| host.to_str().ok())
+            .and_then(|host| parse_origin(&format!("{}://{}", origin.0, host)))
+            .is_some_and(|addressed| addressed == origin)
     }
 
     pub fn cookies_are_secure(&self) -> bool {
@@ -160,6 +220,54 @@ pub struct AuthConfig {
     pub session_secret: String,
     pub session_duration_hours: i64,
     pub totp_issuer: String,
+}
+
+/// What `openssl rand -hex 16` yields; anything shorter is guessable
+/// enough to be worth a warning.
+pub const MIN_SESSION_SECRET_BYTES: usize = 32;
+
+/// The `session_secret` values the repository itself ships: in
+/// `.env.example`, `deploy/.env.staging`, `config.toml` and the deploy
+/// guides. Each is public, and the secret keys the CSRF MAC and the
+/// encryption of every stored credential (TOTP seeds, SMTP password,
+/// Stripe keys), so a server running on one of them has no secret.
+const PLACEHOLDER_SESSION_SECRETS: &[&str] = &[
+    "replace-with-a-long-random-string",
+    "CHANGE_ME_GENERATE_A_RANDOM_STRING",
+    "change-me-in-production-please-use-something-secure",
+    "<paste the openssl rand output>",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSecretStrength {
+    Ok,
+    /// Not a known placeholder, but under [`MIN_SESSION_SECRET_BYTES`].
+    Short {
+        bytes: usize,
+    },
+    /// One of the example values. The server must not start.
+    Placeholder,
+}
+
+impl AuthConfig {
+    /// Classify the configured secret. Surrounding whitespace and case
+    /// are ignored when matching placeholders, so a copy that was
+    /// retyped or quoted differently is still caught.
+    pub fn session_secret_strength(&self) -> SessionSecretStrength {
+        let secret = self.session_secret.trim();
+        if PLACEHOLDER_SESSION_SECRETS
+            .iter()
+            .any(|placeholder| placeholder.eq_ignore_ascii_case(secret))
+        {
+            return SessionSecretStrength::Placeholder;
+        }
+        if secret.len() < MIN_SESSION_SECRET_BYTES {
+            return SessionSecretStrength::Short {
+                bytes: secret.len(),
+            };
+        }
+        SessionSecretStrength::Ok
+    }
 }
 
 // Bot-challenge config now lives in DB-backed `app_settings` (category

@@ -38,7 +38,9 @@ pub struct Cli {
 
 /// Exactly one of these is required. `--password` is convenient for
 /// testing but appears in `ps aux`; production automation should use
-/// `--password-file` with chmod 0600 and shred-after-use.
+/// `--password-file` with chmod 0600 and shred-after-use. Either way
+/// the password must meet the member password policy (10 to 128 bytes,
+/// with an uppercase letter, a lowercase letter and a digit).
 #[derive(clap::Args, Debug)]
 #[group(required = true, multiple = false)]
 pub struct PasswordSource {
@@ -92,10 +94,12 @@ pub async fn run_with_pool(cli: &Cli, pool: &SqlitePool) -> Result<CreateAdminOu
         return Ok(CreateAdminOutcome::AlreadyExists);
     }
 
+    crate::domain::validate_username(&cli.username).map_err(|reason| anyhow!("{reason}"))?;
+
+    // The same policy every other way of setting a password applies;
+    // the first admin is the last account that should be exempt.
     let password = cli.password.resolve()?;
-    if password.is_empty() {
-        return Err(anyhow!("password is empty after trimming"));
-    }
+    crate::auth::validate_password(&password).map_err(|rule| anyhow!("{}", rule.message()))?;
 
     // Same Argon2 parameters as the manual /setup form — `AuthService::
     // hash_password` is the single source of truth so a CLI-bootstrapped

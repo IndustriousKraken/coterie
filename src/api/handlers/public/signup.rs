@@ -38,6 +38,7 @@ use crate::{
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SignupRequest {
     pub email: String,
+    /// 1 to 100 characters from letters, digits, `.`, `_` and `-`.
     pub username: String,
     pub full_name: String,
     pub password: String,
@@ -145,12 +146,8 @@ pub async fn signup(
     if full_name.len() > 200 {
         return Err(AppError::BadRequest("Full name too long".to_string()));
     }
-    if username.is_empty() {
-        return Err(AppError::BadRequest("Username is required".to_string()));
-    }
-    if username.len() > 100 {
-        return Err(AppError::BadRequest("Username too long".to_string()));
-    }
+    crate::domain::validate_username(username)
+        .map_err(|reason| AppError::BadRequest(reason.to_string()))?;
 
     // Validate password strength
     if let Err(rule) = crate::auth::validate_password_logged(&request.password, None, Some(ip)) {

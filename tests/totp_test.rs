@@ -71,11 +71,20 @@ async fn enroll_round_trip_persists_secret_and_enables_2fa() {
 
     // The secret must round-trip via the encrypted column for the next
     // verify_for_member call to work — covers SecretCrypto integration.
-    let next_code = totp.generate_current().unwrap();
+    let next_code = common::fresh_totp_code(&totp);
     assert!(svc
         .verify_for_member(member_id, &next_code, &email)
         .await
         .unwrap());
+
+    // Each code verifies once: the one enrolment used and the one just
+    // accepted are both spent.
+    for spent in [&code, &next_code] {
+        assert!(!svc
+            .verify_for_member(member_id, spent, &email)
+            .await
+            .unwrap());
+    }
 }
 
 #[tokio::test]

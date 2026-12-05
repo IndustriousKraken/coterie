@@ -8,6 +8,7 @@ use axum::extract::FromRef;
 use axum::http::HeaderMap;
 use sqlx::SqlitePool;
 use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
 
 use crate::{
     api::middleware::bot_challenge::BotChallengeVerifier,
@@ -165,7 +166,8 @@ impl RateLimiter {
 }
 
 /// Failure budget for the credential endpoints (`/auth/login`, `/login`,
-/// `/auth/login/totp`, `/login/totp`).
+/// `/auth/login/totp`, `/login/totp`) and for the password and
+/// second-factor prompts inside the portal.
 ///
 /// Two things separate this from [`RateLimiter`]:
 ///
@@ -201,6 +203,11 @@ pub struct CredentialLimiter {
     /// guessing at accounts that do not exist is not a member mistyping
     /// their own password.
     address_breadth: Arc<Mutex<HashMap<IpAddr, HashMap<String, Instant>>>>,
+    /// (Member, factor) -> failure timestamps, for a credential that is
+    /// re-checked once the caller is already known. Its own map, keyed
+    /// by id: `account_failures` is keyed by text the caller typed, and
+    /// a typed identifier must never be able to spend this budget.
+    member_failures: Arc<Mutex<HashMap<(Uuid, StepUpFactor), Vec<Instant>>>>,
     /// Failures allowed per account within `window`.
     max_failures: usize,
     /// Distinct accounts one address may fail against within `window`.
@@ -213,6 +220,7 @@ impl CredentialLimiter {
         Self {
             account_failures: Arc::new(Mutex::new(HashMap::new())),
             address_breadth: Arc::new(Mutex::new(HashMap::new())),
+            member_failures: Arc::new(Mutex::new(HashMap::new())),
             max_failures,
             max_accounts,
             window,
@@ -296,6 +304,52 @@ impl CredentialLimiter {
         identifiers.insert(key, now);
     }
 
+    /// Read-only: has this member failed `factor` fewer than the
+    /// per-account limit of times within the window? Records nothing.
+    ///
+    /// For a credential asked for again after the caller is identified —
+    /// a password or second-factor prompt inside a session. Same
+    /// `max_failures` and `window` as [`Self::check`], but keyed on the
+    /// member, one budget per factor, and with no address budget: the
+    /// caller has already authenticated, so there is no account
+    /// guessing for breadth to measure. Call it BEFORE verifying, for
+    /// the same reason as `check`.
+    pub fn check_member(
+        &self,
+        ip: IpAddr,
+        member_id: Uuid,
+        factor: StepUpFactor,
+        endpoint: &str,
+    ) -> bool {
+        let cutoff = Instant::now() - self.window;
+        let failures = lock_recovering(&self.member_failures)
+            .get(&(member_id, factor))
+            .map_or(0, |ts| ts.iter().filter(|t| **t > cutoff).count());
+        if failures >= self.max_failures {
+            crate::util::auth_log::denied(
+                "auth.rate_limited",
+                "rate_limited",
+                Some(member_id),
+                Some(ip),
+                None,
+                Some(endpoint),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Spend the member's budget for `factor`. Call ONLY after the
+    /// credential failed to verify.
+    pub fn record_member_failure(&self, member_id: Uuid, factor: StepUpFactor) {
+        let now = Instant::now();
+        let cutoff = now - self.window;
+        let mut map = lock_recovering(&self.member_failures);
+        let timestamps = map.entry((member_id, factor)).or_default();
+        timestamps.retain(|t| *t > cutoff);
+        timestamps.push(now);
+    }
+
     /// Prune entries with no recent failures. Call periodically: the
     /// per-address maps are self-bounding (once breadth is reached
     /// nothing more is recorded from that address), but the set of
@@ -310,7 +364,20 @@ impl CredentialLimiter {
             identifiers.retain(|_, t| *t > cutoff);
             !identifiers.is_empty()
         });
+        lock_recovering(&self.member_failures).retain(|_, timestamps| {
+            timestamps.retain(|t| *t > cutoff);
+            !timestamps.is_empty()
+        });
     }
+}
+
+/// Which credential a member-keyed budget in [`CredentialLimiter`]
+/// counts. Separate budgets, so a mistyped authenticator code does not
+/// use up the allowance for the password prompt or the reverse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StepUpFactor {
+    Password,
+    SecondFactor,
 }
 
 #[derive(Clone)]

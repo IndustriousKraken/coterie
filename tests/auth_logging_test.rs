@@ -315,7 +315,7 @@ async fn a_portal_route_produces_a_request_scoped_log_event() {
          applied twice. Got: {spans:#?}"
     );
     assert_eq!(spans[0].f("method"), "GET");
-    assert_eq!(spans[0].f("uri"), "/login");
+    assert_eq!(spans[0].f("path"), "/login");
 
     // ...and the response event carries the status.
     let finished: Vec<_> = capture
@@ -344,10 +344,15 @@ fn the_trace_layer_is_applied_once_and_after_the_merge() {
     let api_mod = include_str!("../src/api/mod.rs");
 
     assert_eq!(
-        main_rs.matches("TraceLayer::new_for_http()").count(),
+        main_rs.matches("request_log::layer()").count(),
         1,
-        "TraceLayer must appear exactly once in main.rs — twice means every \
-         request is logged twice"
+        "the trace layer must appear exactly once in main.rs — twice means \
+         every request is logged twice"
+    );
+    assert!(
+        !main_rs.contains("TraceLayer"),
+        "main.rs must take the trace layer from util::request_log, which \
+         keeps the query string out of the span"
     );
     assert!(
         !api_mod.contains("TraceLayer"),
@@ -360,7 +365,7 @@ fn the_trace_layer_is_applied_once_and_after_the_merge() {
         .find(".merge(web_app)")
         .expect("main.rs should still merge the web router");
     let trace = main_rs
-        .find(".layer(TraceLayer::new_for_http())")
+        .find(".layer(util::request_log::layer())")
         .expect("main.rs should still apply the trace layer");
     assert!(
         trace > merge,
@@ -687,8 +692,10 @@ async fn reset_token_validity_reuse_and_expiry_are_three_distinct_outcomes() {
     let (pool, state, app) = harness().await;
     let (member_id, _email) = active_member(&state, PASSWORD).await;
 
-    let good = reset_token(&pool, member_id, chrono::Duration::hours(1)).await;
+    // Issuing a token retires the member's earlier ones, so the token
+    // meant to work is issued last.
     let expired = reset_token(&pool, member_id, chrono::Duration::seconds(-1)).await;
+    let good = reset_token(&pool, member_id, chrono::Duration::hours(1)).await;
     let new_password = "N3wp4ssword_long_enough";
 
     post_form(&app, "/reset-password", reset_body(&good, new_password)).await;
@@ -740,6 +747,9 @@ async fn a_reset_for_an_unknown_address_is_logged_but_not_revealed() {
         format!("email={}", urlencode(&email)),
     )
     .await;
+    // The send is queued, not awaited; let it finish so its event is
+    // in the capture, ahead of the unknown address's.
+    state.service_context.integration_manager.flush().await;
     let (unknown_status, unknown_body) = post_form(
         &app,
         "/forgot-password",
@@ -932,7 +942,7 @@ async fn disabling_two_factor_writes_exactly_one_audit_row() {
         .expect("confirm"));
 
     let (session, csrf) = session_and_csrf(&state, member_id).await;
-    let disable_code = totp.generate_current().expect("code");
+    let disable_code = common::fresh_totp_code(&totp);
     let body = format!(
         "csrf_token={}&code={}",
         urlencode(&csrf),

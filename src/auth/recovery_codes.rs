@@ -85,7 +85,11 @@ pub async fn issue_for_member(pool: &SqlitePool, member_id: Uuid) -> Result<Vec<
 /// same code can't both succeed — the second sees the rewritten JSON.
 pub async fn try_consume(pool: &SqlitePool, member_id: Uuid, submitted: &str) -> Result<bool> {
     let normalized = normalize(submitted);
-    if normalized.is_empty() {
+    // Anything that is not twelve characters of the code alphabet
+    // cannot be a recovery code. Saying so here keeps a wrong TOTP code
+    // (which every caller tries first, then falls through to this) from
+    // costing an Argon2 verification per stored hash.
+    if !has_code_shape(&normalized) {
         return Ok(false);
     }
 
@@ -191,6 +195,10 @@ fn random_code() -> String {
     // hashing/verifying, so the stored form is irrelevant to the
     // user-facing format.
     pretty(&chars)
+}
+
+fn has_code_shape(normalized: &str) -> bool {
+    normalized.len() == GROUPS * GROUP_LEN && normalized.bytes().all(|b| ALPHABET.contains(&b))
 }
 
 /// Strip whitespace + hyphens, uppercase. The user might paste with

@@ -92,6 +92,15 @@ impl MemberService {
                 });
                 continue;
             }
+            if let Err(reason) = crate::domain::validate_username(&username) {
+                summary.failed += 1;
+                summary.failures.push(ImportFailure {
+                    row_index,
+                    email: Some(email.clone()),
+                    reason: reason.to_string(),
+                });
+                continue;
+            }
             if full_name.is_empty() {
                 summary.failed += 1;
                 summary.failures.push(ImportFailure {

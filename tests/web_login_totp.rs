@@ -353,7 +353,9 @@ async fn totp_completion_applies_the_same_destination_allow_list() {
     let app = build_app(state.clone());
 
     for (requested, expected) in destination_cases() {
-        // Each completion consumes the pending row, so mint a fresh one.
+        // Each completion consumes the pending row, so mint a fresh one,
+        // and uses up its code, so let the clock "move on".
+        common::forget_last_totp_step(&pool, member_id).await;
         let pending = state
             .service_context
             .pending_login_service

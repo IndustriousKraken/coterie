@@ -217,12 +217,27 @@ First-install bootstrap complete. Next steps:
 
   2. Configure Caddy (see deploy/Caddyfile.example) and DNS.
 
-  3. Start the service:
+  3. Create the first admin BEFORE starting the service. Until an
+     admin exists, https://your-domain/setup lets whoever reaches
+     it first create one; done here, that page is never open.
+     The password needs 10+ characters with upper case, lower
+     case and a digit.
+
+       umask 077
+       printf '%s' 'YOUR-PASSWORD' > /root/coterie-admin-pw
+       /opt/coterie/create_admin --email you@example.org \\
+           --username admin --full-name "Your Name" \\
+           --password-file /root/coterie-admin-pw
+       shred -u /root/coterie-admin-pw
+       # create_admin ran as root and created the database:
+       chown -R coterie:coterie /var/lib/coterie   # your data_dir
+
+  4. Start the service:
        systemctl start coterie
        systemctl enable coterie    # start on boot
        systemctl status coterie
 
-  4. Visit https://your-domain/setup to create the first admin.
+  5. Sign in at https://your-domain/login with that account.
 
 For subsequent updates, re-run this script (or update.sh) — it
 delegates to the hardened 'coterie-provision update' path.

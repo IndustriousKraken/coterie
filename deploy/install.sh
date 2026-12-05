@@ -75,7 +75,8 @@ cat <<EOF
 
 Coterie scaffolding is in place. Remaining steps:
 
-  1. Drop the binary in $APP_DIR/coterie (chmod 0755, owned by $USER_NAME)
+  1. Drop the binaries in $APP_DIR/coterie and $APP_DIR/create_admin
+     (chmod 0755, owned by $USER_NAME)
 
   2. Copy and edit .env:
        sudo cp .env.example $APP_DIR/.env
@@ -92,11 +93,22 @@ Coterie scaffolding is in place. Remaining steps:
        COTERIE__SERVER__DATA_DIR=$DATA_DIR
        COTERIE__DATABASE__URL=sqlite://coterie.db
 
-  4. Enable + start:
+  4. Create the first admin BEFORE the first start. Until an admin
+     exists, /setup lets whoever reaches the site first create one;
+     done here, that page is never open. The password needs 10+
+     characters with upper case, lower case and a digit.
+       sudo sh -c "umask 077; printf '%s' 'YOUR-PASSWORD' > /root/coterie-admin-pw"
+       sudo $APP_DIR/create_admin --email you@example.org \\
+           --username admin --full-name "Your Name" \\
+           --password-file /root/coterie-admin-pw
+       sudo shred -u /root/coterie-admin-pw
+       sudo chown -R $USER_NAME:$GROUP_NAME $DATA_DIR
+
+  5. Enable + start:
        sudo systemctl enable --now coterie
        sudo journalctl -u coterie -f
 
-  5. Install daily backups (the provisioning wizard does this for you;
+  6. Install daily backups (the provisioning wizard does this for you;
      do it by hand here). Each run bundles the database AND both
      upload roots — see docs/deploy/RESTORE.md:
        sudo cp deploy/coterie-backup.service /etc/systemd/system/
@@ -109,6 +121,6 @@ Coterie scaffolding is in place. Remaining steps:
      If this host has a second volume, set COTERIE_BACKUP_DIR in
      /etc/default/coterie-backup to point at it.
 
-  6. (Optional) Reverse proxy with Caddy. See deploy/Caddyfile.example.
+  7. (Optional) Reverse proxy with Caddy. See deploy/Caddyfile.example.
 
 EOF

@@ -486,6 +486,31 @@ pub async fn make_member_with_email(pool: &SqlitePool) -> (Uuid, String) {
     (member.id, email)
 }
 
+/// A TOTP code the verifier has not seen yet: the one for the next time
+/// step, which the one-step clock-skew allowance already accepts.
+///
+/// A code is accepted once, and enrolment uses up the current step's.
+/// A test that enrols and then presents a code in the same 30 seconds
+/// needs this one; `generate_current()` would be a replay.
+pub fn fresh_totp_code(totp: &totp_rs::TOTP) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_secs();
+    totp.generate(now + 30)
+}
+
+/// Forget which TOTP code the member last used, as the passing of a
+/// time step would. For a test that completes the second factor several
+/// times in a row and is not about replay.
+pub async fn forget_last_totp_step(pool: &SqlitePool, member_id: Uuid) {
+    sqlx::query("UPDATE members SET totp_last_step = NULL WHERE id = ?")
+        .bind(member_id.to_string())
+        .execute(pool)
+        .await
+        .expect("clear totp_last_step");
+}
+
 /// Assemble the final router the way `main.rs` does: merge, then the
 /// setup gate, then CSRF, then request tracing OUTERMOST.
 ///
@@ -507,7 +532,7 @@ pub fn merged_router(app_state: AppState) -> axum::Router {
             app_state,
             coterie::api::middleware::security::csrf_protect_unless_exempt,
         ))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(coterie::util::request_log::layer())
 }
 
 // ---------------------------------------------------------------------

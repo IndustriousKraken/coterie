@@ -163,6 +163,32 @@ pub struct MemberProfile {
     pub discord_id: Option<String>,
 }
 
+pub const MAX_USERNAME_BYTES: usize = 100;
+
+/// The rule a new username must meet: 1 to 100 ASCII letters, digits,
+/// `.`, `_` or `-`.
+///
+/// The character set exists to keep `@` out. Login takes a username or
+/// an email in one field, so a username that is somebody's email
+/// address would answer for that member when they sign in. Applied
+/// where a member is created; rows older than the rule are not
+/// rewritten (login resolves an `@` identifier by email first instead).
+pub fn validate_username(username: &str) -> std::result::Result<(), &'static str> {
+    if username.is_empty() {
+        return Err("Username is required");
+    }
+    if username.len() > MAX_USERNAME_BYTES {
+        return Err("Username too long");
+    }
+    if !username
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("Username may only contain letters, digits, '.', '_' and '-'");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CreateMemberRequest {
     pub email: String,

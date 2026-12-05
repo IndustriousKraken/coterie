@@ -65,7 +65,17 @@ pub struct MemberExportRow {
 
 #[async_trait]
 pub trait MemberRepository: Send + Sync {
+    /// Insert a new `Pending` member. Refuses, with `BadRequest` and
+    /// before anything is written, a username that fails
+    /// [`crate::domain::validate_username`] — this is the one door every
+    /// creation path shares, so the rule cannot be skipped by adding a
+    /// new path. A duplicate email or username surfaces as the
+    /// database's unique-constraint error.
     async fn create(&self, member: CreateMemberRequest) -> Result<Member>;
+    /// How many stored usernames contain `@`. Read-only. Such rows can
+    /// only predate the username rule; the startup check reports the
+    /// count so an operator can rename them.
+    async fn count_usernames_containing_at(&self) -> Result<i64>;
     async fn find_by_id(&self, id: Uuid) -> Result<Option<Member>>;
     async fn find_by_email(&self, email: &str) -> Result<Option<Member>>;
     async fn find_by_username(&self, username: &str) -> Result<Option<Member>>;
@@ -103,6 +113,14 @@ pub trait MemberRepository: Send + Sync {
     /// concurrent calls exactly one sees `true` — which is what lets a
     /// caller attach a once-only side effect to verification.
     async fn mark_email_verified(&self, id: Uuid) -> Result<bool>;
+    /// Replace the member's password hash and, in the same transaction,
+    /// delete their `pending_logins`. A pending login is proof that the
+    /// OLD password was presented; left in place it could still be
+    /// completed with a second-factor code for up to five minutes after
+    /// the password was changed or reset. Done here, not by the callers,
+    /// so every way of setting a password gets it. Sessions are the
+    /// caller's to end (`AuthService::invalidate_all_sessions`). An
+    /// unknown id is `Ok` and changes nothing.
     async fn update_password_hash(&self, id: Uuid, password_hash: &str) -> Result<()>;
     /// Set or clear the member's Discord snowflake ID. `None` clears it.
     /// Validation is the caller's responsibility (see
@@ -290,7 +308,17 @@ impl SqliteMemberRepository {
 
 #[async_trait]
 impl MemberRepository for SqliteMemberRepository {
+    async fn count_usernames_containing_at(&self) -> Result<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE instr(username, '@') > 0")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(AppError::Database)
+    }
+
     async fn create(&self, request: CreateMemberRequest) -> Result<Member> {
+        crate::domain::validate_username(&request.username)
+            .map_err(|reason| AppError::BadRequest(reason.to_string()))?;
+
         let id = Uuid::new_v4();
         let now = Utc::now();
         let status = MemberStatus::Pending;
@@ -574,13 +602,20 @@ impl MemberRepository for SqliteMemberRepository {
     async fn update_password_hash(&self, id: Uuid, password_hash: &str) -> Result<()> {
         let id_str = id.to_string();
         let now_naive = Utc::now().naive_utc();
+        let mut tx = self.pool.begin().await.map_err(AppError::Database)?;
         sqlx::query("UPDATE members SET password_hash = ?, updated_at = ? WHERE id = ?")
             .bind(password_hash)
             .bind(now_naive)
             .bind(&id_str)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(AppError::Database)?;
+        sqlx::query("DELETE FROM pending_logins WHERE member_id = ?")
+            .bind(&id_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+        tx.commit().await.map_err(AppError::Database)?;
         Ok(())
     }
 

@@ -19,7 +19,6 @@
           hx-target="#totp-section"
           hx-swap="innerHTML">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="secret_base32" value="{{ secret_base32 }}">
 
         <label for="confirm-code" class="block text-sm font-medium text-gray-900">
             Enter the 6-digit code from your app
