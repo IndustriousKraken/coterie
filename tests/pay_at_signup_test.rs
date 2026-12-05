@@ -39,13 +39,17 @@ const PAID_SLUG: &str = "paid-tier";
 const FREE_SLUG: &str = "free-tier";
 
 async fn set_signup_mode(pool: &SqlitePool, mode: &str) {
-    let updated = sqlx::query("UPDATE app_settings SET value = ? WHERE key = 'membership.signup_mode'")
-        .bind(mode)
-        .execute(pool)
-        .await
-        .expect("update signup_mode")
-        .rows_affected();
-    assert_eq!(updated, 1, "membership.signup_mode row must be seeded by migration 037");
+    let updated =
+        sqlx::query("UPDATE app_settings SET value = ? WHERE key = 'membership.signup_mode'")
+            .bind(mode)
+            .execute(pool)
+            .await
+            .expect("update signup_mode")
+            .rows_affected();
+    assert_eq!(
+        updated, 1,
+        "membership.signup_mode row must be seeded by migration 037"
+    );
 }
 
 async fn insert_membership_type(pool: &SqlitePool, slug: &str, fee_cents: i32) {
@@ -147,12 +151,13 @@ async fn member_id_of(pool: &SqlitePool, email: &str) -> Uuid {
 /// endpoint — retry-path tests need a verified member but don't exercise
 /// the verify handler itself.
 async fn mark_verified(pool: &SqlitePool, email: &str) {
-    let updated = sqlx::query("UPDATE members SET email_verified_at = datetime('now') WHERE email = ?")
-        .bind(email)
-        .execute(pool)
-        .await
-        .expect("mark verified")
-        .rows_affected();
+    let updated =
+        sqlx::query("UPDATE members SET email_verified_at = datetime('now') WHERE email = ?")
+            .bind(email)
+            .execute(pool)
+            .await
+            .expect("mark verified")
+            .rows_affected();
     assert_eq!(updated, 1, "exactly one member row marked verified");
 }
 
@@ -320,7 +325,10 @@ async fn verifying_paid_signup_opens_checkout_with_contract_metadata() {
         Some("membership"),
     );
     assert_eq!(
-        session.metadata.get("membership_type_slug").map(String::as_str),
+        session
+            .metadata
+            .get("membership_type_slug")
+            .map(String::as_str),
         Some(PAID_SLUG),
     );
     assert_eq!(
@@ -470,7 +478,11 @@ async fn completed_payment_activates_pending_member_and_dispatches_event() {
     let member_id = member_id_of(&pool, "c@x.com").await;
     let token = verification_token(&pool, member_id).await;
     let resp = get_verify(web, &token).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "verify opens checkout");
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "verify opens checkout"
+    );
 
     // Drive the dues extension exactly as the checkout webhook does
     // (extend_member_dues_by_slug is the shared choke point for the
@@ -585,12 +597,20 @@ async fn payment_mode_rate_limit_precedes_bot_challenge() {
     let body = signup_body("e@x.com", "echo", PAID_SLUG);
     for i in 0..10 {
         let (status, _) = post_signup(app.clone(), &body).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "request {i} fails the challenge");
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "request {i} fails the challenge"
+        );
     }
     assert_eq!(verifier.calls.load(Ordering::SeqCst), 10);
 
     let (status, _) = post_signup(app, &body).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "11th request is rate-limited");
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "11th request is rate-limited"
+    );
     assert_eq!(
         verifier.calls.load(Ordering::SeqCst),
         10,
@@ -616,12 +636,20 @@ async fn approval_mode_rate_limit_precedes_bot_challenge() {
     let body = signup_body("g@x.com", "golf", FREE_SLUG);
     for i in 0..10 {
         let (status, _) = post_signup(app.clone(), &body).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "request {i} fails the challenge");
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "request {i} fails the challenge"
+        );
     }
     assert_eq!(verifier.calls.load(Ordering::SeqCst), 10);
 
     let (status, _) = post_signup(app, &body).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "11th request is rate-limited");
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "11th request is rate-limited"
+    );
     assert_eq!(
         verifier.calls.load(Ordering::SeqCst),
         10,
@@ -688,6 +716,45 @@ async fn duplicate_signup_retry_rules() {
         .unwrap();
     let (status, _) = post_signup(app, &body).await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+// Password guesses through the retry spend the same per-account budget
+// as failed logins: once it is gone, even the right password gets the
+// generic duplicate outcome until the window passes.
+#[tokio::test]
+async fn wrong_retry_passwords_spend_the_login_failure_budget() {
+    let pool = fresh_pool().await;
+    insert_membership_type(&pool, PAID_SLUG, 4500).await;
+    set_signup_mode(&pool, "payment").await;
+    let (state, fake) = state_with_fake_stripe(&pool, None).await;
+    let login_limiter = state.login_limiter.clone();
+    let app = coterie::api::create_app(state);
+
+    let body = signup_body("guess@x.com", "guessed", PAID_SLUG);
+    let (status, _) = post_signup(app.clone(), &body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    mark_verified(&pool, "guess@x.com").await;
+
+    let mut wrong = body.clone();
+    wrong["password"] = serde_json::json!("WrongPassw0rd!");
+    for _ in 0..5 {
+        let (status, _) = post_signup(app.clone(), &wrong).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    let loopback = std::net::IpAddr::from([127, 0, 0, 1]);
+    assert!(
+        !login_limiter.check(loopback, "guess@x.com", "auth.login"),
+        "five wrong retry passwords exhaust the account's login budget"
+    );
+
+    let (status, retry) = post_signup(app, &body).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "an exhausted budget answers as any duplicate does: {retry}"
+    );
+    assert_eq!(create_checkout_sessions(&fake), 0);
 }
 
 // ---------------------------------------------------------------------
@@ -769,8 +836,11 @@ async fn duplicate_signup_409_is_identical_across_branches() {
 
     // (a) Unknown email but colliding username → username unique
     // violation, find_by_email misses → verify_dummy, then Ok(None).
-    let (s_unknown, b_unknown) =
-        post_signup_raw(app.clone(), &signup_body("nobody@x.com", "alpha", PAID_SLUG)).await;
+    let (s_unknown, b_unknown) = post_signup_raw(
+        app.clone(),
+        &signup_body("nobody@x.com", "alpha", PAID_SLUG),
+    )
+    .await;
 
     // (b) Email matches a non-Pending (Active) member → verify_dummy,
     // then Ok(None).
@@ -814,13 +884,11 @@ async fn retry_reuses_open_session_without_new_payment_row() {
     assert_eq!(create_checkout_sessions(&fake), 1);
 
     // The previous session is still open on Stripe → the next retry resumes it.
-    fake.next_retrieve_checkout_session(
-        coterie::payments::gateway::RetrievedCheckoutSession {
-            payment_intent_id: None,
-            is_open: true,
-            url: Some("https://stripe.test/still-open".to_string()),
-        },
-    );
+    fake.next_retrieve_checkout_session(coterie::payments::gateway::RetrievedCheckoutSession {
+        payment_intent_id: None,
+        is_open: true,
+        url: Some("https://stripe.test/still-open".to_string()),
+    });
 
     let (status, retry) = post_signup(app, &body).await;
     assert_eq!(status, StatusCode::OK);
@@ -901,9 +969,10 @@ async fn verify_checkout_carries_customer_and_save_card_by_default() {
 
     let calls = fake.calls();
     assert!(
-        calls
-            .iter()
-            .any(|c| matches!(c, coterie::payments::fake_gateway::FakeCall::CreateCustomer(_))),
+        calls.iter().any(|c| matches!(
+            c,
+            coterie::payments::fake_gateway::FakeCall::CreateCustomer(_)
+        )),
         "a Stripe customer is created for the member"
     );
     let session = calls
@@ -913,7 +982,10 @@ async fn verify_checkout_carries_customer_and_save_card_by_default() {
             _ => None,
         })
         .expect("session created");
-    assert!(session.customer_id.is_some(), "session bound to the customer");
+    assert!(
+        session.customer_id.is_some(),
+        "session bound to the customer"
+    );
     assert!(session.save_card_for_offsession, "card saved off-session");
     assert_eq!(
         session.metadata.get("save_card").map(String::as_str),
@@ -946,9 +1018,10 @@ async fn verify_checkout_auto_renew_off_keeps_one_off_checkout() {
 
     let calls = fake.calls();
     assert!(
-        !calls
-            .iter()
-            .any(|c| matches!(c, coterie::payments::fake_gateway::FakeCall::CreateCustomer(_))),
+        !calls.iter().any(|c| matches!(
+            c,
+            coterie::payments::fake_gateway::FakeCall::CreateCustomer(_)
+        )),
         "no customer creation when the setting is off"
     );
     let session = calls

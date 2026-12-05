@@ -16,7 +16,10 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    api::{middleware::bot_challenge::BotChallengeVerifier, state::MoneyLimiter},
+    api::{
+        middleware::bot_challenge::BotChallengeVerifier,
+        state::{CredentialLimiter, LoginLimiter, MoneyLimiter},
+    },
     auth::AuthService,
     config::Settings,
     domain::{
@@ -92,6 +95,7 @@ pub async fn signup(
     State(settings_service): State<Arc<SettingsService>>,
     State(db_pool): State<SqlitePool>,
     State(money_limiter): State<MoneyLimiter>,
+    State(login_limiter): State<LoginLimiter>,
     State(stripe_client): State<Option<Arc<StripeClient>>>,
     State(payment_repo): State<Arc<dyn PaymentRepository>>,
     headers: HeaderMap,
@@ -210,7 +214,14 @@ pub async fn signup(
             // password, already paid, non-Pending — falls through to
             // the exact pre-existing generic outcome so this path
             // discloses nothing duplicate detection doesn't already.
-            if signup_mode == SignupMode::Payment {
+            //
+            // The retry checks a password, so it draws on the same
+            // per-account failure budget as login. Out of budget, it
+            // is not attempted at all and the caller gets the generic
+            // outcome — the answer a wrong password gets.
+            if signup_mode == SignupMode::Payment
+                && login_limiter.0.check(ip, email, "public.signup_retry")
+            {
                 if let Some(response) = retry_pending_checkout(
                     member_repo.as_ref(),
                     payment_repo.as_ref(),
@@ -220,6 +231,8 @@ pub async fn signup(
                     &settings,
                     email_sender.as_ref(),
                     &db_pool,
+                    &login_limiter.0,
+                    ip,
                     email,
                     &request.password,
                 )
@@ -421,6 +434,9 @@ pub(crate) async fn initiate_checkout_on_verify(
 /// that member's hash, Stripe is configured, and their membership type
 /// has a fee. Any other case returns `None` and the caller emits the
 /// exact pre-existing generic duplicate outcome.
+///
+/// The caller has already checked `login_limiter`; a password that does
+/// not verify is recorded against it here.
 #[allow(clippy::too_many_arguments)]
 async fn retry_pending_checkout(
     member_repo: &dyn MemberRepository,
@@ -431,28 +447,38 @@ async fn retry_pending_checkout(
     settings: &Settings,
     email_sender: &dyn EmailSender,
     db_pool: &SqlitePool,
+    login_limiter: &CredentialLimiter,
+    ip: std::net::IpAddr,
     email: &str,
     password: &str,
 ) -> Result<Option<(StatusCode, Json<SignupResponse>)>> {
+    // Every branch that does not verify the password spends the account's
+    // failure budget, real hash or dummy alike: spending it only on a
+    // real mismatch would make the budget itself say which emails belong
+    // to a Pending member.
     let Some(member) = member_repo.find_by_email(email).await? else {
         // Unique violation on username, not email — not a retry. Burn the
         // same Argon2 time the verify branch does so the 409's latency
         // can't distinguish a Pending-unpaid email from other outcomes.
         AuthService::verify_dummy(password).await;
+        login_limiter.record_failure(ip, email);
         return Ok(None);
     };
     if member.status != MemberStatus::Pending {
         AuthService::verify_dummy(password).await;
+        login_limiter.record_failure(ip, email);
         return Ok(None);
     }
     let Some((_, hash)) = crate::auth::get_password_hash(db_pool, email).await? else {
         AuthService::verify_dummy(password).await;
+        login_limiter.record_failure(ip, email);
         return Ok(None);
     };
     if !AuthService::verify_password(password, &hash)
         .await
         .unwrap_or(false)
     {
+        login_limiter.record_failure(ip, email);
         return Ok(None);
     }
     let payments = payment_repo.find_by_member(member.id).await?;
