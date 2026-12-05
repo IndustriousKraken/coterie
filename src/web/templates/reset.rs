@@ -1,9 +1,10 @@
 //! Password reset flow:
 //!   GET /forgot-password  -> form asking for email
-//!   POST /forgot-password -> generate token + send email (always
-//!                            returns the same response regardless of
-//!                            whether the email matches a member, to
-//!                            avoid enumeration)
+//!   POST /forgot-password -> queue "generate token + send email" on
+//!                            the background worker (always returns
+//!                            the same response, in the same time,
+//!                            whether or not the email matches a
+//!                            member, to avoid enumeration)
 //!   GET /reset-password?token=X  -> new-password form
 //!   POST /reset-password  -> verify token, hash new password, update,
 //!                            invalidate all sessions
@@ -34,6 +35,7 @@ use crate::{
         templates::{ResetHtml, ResetText},
         EmailSender,
     },
+    integrations::IntegrationManager,
     repository::MemberRepository,
     service::{audit_service::AuditService, settings_service::SettingsService},
     util::auth_log,
@@ -69,6 +71,7 @@ pub async fn forgot_password_handler(
     State(db_pool): State<SqlitePool>,
     State(settings_service): State<Arc<SettingsService>>,
     State(email_sender): State<Arc<dyn EmailSender>>,
+    State(integration_manager): State<Arc<IntegrationManager>>,
     headers: HeaderMap,
     Form(form): Form<ForgotPasswordForm>,
 ) -> Response {
@@ -88,95 +91,28 @@ pub async fn forgot_password_handler(
             .into_response();
     }
 
-    let identifier = auth_log::safe_identifier(&form.email);
+    let identifier = auth_log::safe_identifier(&form.email).to_string();
 
     // Look up the member. Whether or not we find one, return the same
     // response — leaking membership via this endpoint would undo the
-    // enumeration protection we added on signup.
+    // enumeration protection we added on signup. "The same" includes
+    // how long it takes: for a member, everything that costs time
+    // (issuing the token, rendering, the SMTP round trip) is handed to
+    // the background worker, so both branches answer after one lookup.
     if let Ok(Some(member)) = member_repo.find_by_email(&form.email).await {
-        // Generate token and send email. Soft-fail: we don't expose any
-        // error to the caller; the tracing log captures the failure.
-        match auth::email_tokens::create_password_reset_token(
-            &db_pool,
-            member.id,
-            chrono::Duration::hours(1),
-        )
-        .await
-        {
-            Ok(created) => {
-                let reset_url = format!(
-                    "{}/reset-password?token={}",
-                    settings.server.base_url.trim_end_matches('/'),
-                    created.token,
-                );
-                let org_name = settings_service
-                    .get_value("org.name")
-                    .await
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Coterie".to_string());
-                let html = ResetHtml {
-                    full_name: &member.full_name,
-                    org_name: &org_name,
-                    reset_url: &reset_url,
-                };
-                let text = ResetText {
-                    full_name: &member.full_name,
-                    org_name: &org_name,
-                    reset_url: &reset_url,
-                };
-                match email::message_from_templates(
-                    member.email.clone(),
-                    format!("Reset your {} password", org_name),
-                    &html,
-                    &text,
-                ) {
-                    Ok(message) => {
-                        if let Err(e) = email_sender.send(&message).await {
-                            tracing::error!("Reset email send failed: {}", e);
-                            auth_log::denied(
-                                "auth.password_reset_requested",
-                                "email_send_failed",
-                                Some(member.id),
-                                Some(ip),
-                                Some(identifier),
-                                None,
-                            );
-                        } else {
-                            auth_log::ok(
-                                "auth.password_reset_requested",
-                                Some(member.id),
-                                Some(ip),
-                                Some(identifier),
-                                None,
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!("Reset email render failed: {}", e);
-                        auth_log::denied(
-                            "auth.password_reset_requested",
-                            "email_render_failed",
-                            Some(member.id),
-                            Some(ip),
-                            Some(identifier),
-                            None,
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::error!("Reset token create failed: {}", e);
-                auth_log::denied(
-                    "auth.password_reset_requested",
-                    "token_create_failed",
-                    Some(member.id),
-                    Some(ip),
-                    Some(identifier),
-                    None,
-                );
-            }
-        }
+        let base_url = settings.server.base_url.clone();
+        integration_manager.run_in_background("password reset email", async move {
+            send_reset_email(
+                &db_pool,
+                &settings_service,
+                email_sender.as_ref(),
+                &base_url,
+                &member,
+                ip,
+                &identifier,
+            )
+            .await;
+        });
     } else {
         // Not a member (or DB error). The response is identical either
         // way — only the log knows the difference, which is the whole
@@ -186,7 +122,7 @@ pub async fn forgot_password_handler(
             "unknown_email",
             None,
             Some(ip),
-            Some(identifier),
+            Some(&identifier),
             None,
         );
     }
@@ -196,6 +132,90 @@ pub async fn forgot_password_handler(
         submitted: true,
     })
     .into_response()
+}
+
+/// Issue the member's reset token and mail the link. Runs on the
+/// background worker, after the response has gone out. Soft-fail: no
+/// error reaches the requester; the log records what happened.
+async fn send_reset_email(
+    db_pool: &SqlitePool,
+    settings_service: &SettingsService,
+    email_sender: &dyn EmailSender,
+    base_url: &str,
+    member: &crate::domain::Member,
+    ip: std::net::IpAddr,
+    identifier: &str,
+) {
+    let denied = |reason: &str| {
+        auth_log::denied(
+            "auth.password_reset_requested",
+            reason,
+            Some(member.id),
+            Some(ip),
+            Some(identifier),
+            None,
+        );
+    };
+
+    let created = match auth::email_tokens::create_password_reset_token(
+        db_pool,
+        member.id,
+        chrono::Duration::hours(1),
+    )
+    .await
+    {
+        Ok(created) => created,
+        Err(e) => {
+            tracing::error!("Reset token create failed: {}", e);
+            return denied("token_create_failed");
+        }
+    };
+
+    let reset_url = format!(
+        "{}/reset-password?token={}",
+        base_url.trim_end_matches('/'),
+        created.token,
+    );
+    let org_name = settings_service
+        .get_value("org.name")
+        .await
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Coterie".to_string());
+    let html = ResetHtml {
+        full_name: &member.full_name,
+        org_name: &org_name,
+        reset_url: &reset_url,
+    };
+    let text = ResetText {
+        full_name: &member.full_name,
+        org_name: &org_name,
+        reset_url: &reset_url,
+    };
+    let message = match email::message_from_templates(
+        member.email.clone(),
+        format!("Reset your {} password", org_name),
+        &html,
+        &text,
+    ) {
+        Ok(message) => message,
+        Err(e) => {
+            tracing::error!("Reset email render failed: {}", e);
+            return denied("email_render_failed");
+        }
+    };
+
+    if let Err(e) = email_sender.send(&message).await {
+        tracing::error!("Reset email send failed: {}", e);
+        return denied("email_send_failed");
+    }
+    auth_log::ok(
+        "auth.password_reset_requested",
+        Some(member.id),
+        Some(ip),
+        Some(identifier),
+        None,
+    );
 }
 
 // ----- Reset password -----

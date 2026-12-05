@@ -198,6 +198,7 @@ async fn a_reset_requested_in_a_different_case_is_issued() {
         "email=mia%40rupecreativehouse.com".to_string(),
     )
     .await;
+    state.service_context.integration_manager.flush().await;
 
     let tokens: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE member_id = ?")

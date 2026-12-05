@@ -31,7 +31,7 @@ pub struct ConsumedToken {
 // --- Private SQL helpers (table-parameterized) ----------------------------
 
 async fn insert_token(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     table: &'static str,
     member_id: Uuid,
     ttl: Duration,
@@ -53,7 +53,7 @@ async fn insert_token(
         .bind(member_id.to_string())
         .bind(&token_hash)
         .bind(expires_at_naive)
-        .execute(pool)
+        .execute(conn)
         .await
         .map_err(AppError::Database)?;
 
@@ -132,7 +132,8 @@ pub async fn create_verification_token(
     member_id: Uuid,
     ttl: Duration,
 ) -> Result<CreatedToken> {
-    insert_token(pool, "email_verification_tokens", member_id, ttl).await
+    let mut conn = pool.acquire().await.map_err(AppError::Database)?;
+    insert_token(&mut *conn, "email_verification_tokens", member_id, ttl).await
 }
 
 pub async fn consume_verification_token(
@@ -156,12 +157,27 @@ pub async fn cleanup_expired_verification_tokens(pool: &SqlitePool) -> Result<u6
 
 // --- Public free functions: password-reset tokens ------------------------
 
+/// Issue a reset token for the member and retire every earlier one
+/// they have not used, in one transaction: at most one reset link per
+/// member is live at a time, so repeated requests replace the link
+/// instead of piling up valid ones.
 pub async fn create_password_reset_token(
     pool: &SqlitePool,
     member_id: Uuid,
     ttl: Duration,
 ) -> Result<CreatedToken> {
-    insert_token(pool, "password_reset_tokens", member_id, ttl).await
+    let mut tx = pool.begin().await.map_err(AppError::Database)?;
+    sqlx::query(
+        "UPDATE password_reset_tokens SET consumed_at = CURRENT_TIMESTAMP \
+         WHERE member_id = ? AND consumed_at IS NULL",
+    )
+    .bind(member_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(AppError::Database)?;
+    let created = insert_token(&mut *tx, "password_reset_tokens", member_id, ttl).await?;
+    tx.commit().await.map_err(AppError::Database)?;
+    Ok(created)
 }
 
 pub async fn consume_password_reset_token(
@@ -213,10 +229,10 @@ pub async fn classify_password_reset_failure(pool: &SqlitePool, token: &str) -> 
     match row {
         None => ResetTokenDenial::Unknown,
         // Expiry is checked FIRST because it is unambiguous. `consumed_at`
-        // is also set by the sweep that a later successful reset runs over
-        // every outstanding token for the member, so a stale-and-swept
-        // token would otherwise be reported as "you already used this"
-        // when the member never clicked it at all.
+        // is also set when a newer token is issued for the member and by
+        // the sweep a successful reset runs over every outstanding one,
+        // so a stale-and-swept token would otherwise be reported as "you
+        // already used this" when the member never clicked it at all.
         Some((_, expires_at)) if expires_at <= Utc::now().naive_utc() => ResetTokenDenial::Expired,
         Some((Some(_), _)) => ResetTokenDenial::AlreadyUsed,
         // Unconsumed and unexpired, yet the consume failed — a racing

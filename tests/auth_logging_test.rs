@@ -692,8 +692,10 @@ async fn reset_token_validity_reuse_and_expiry_are_three_distinct_outcomes() {
     let (pool, state, app) = harness().await;
     let (member_id, _email) = active_member(&state, PASSWORD).await;
 
-    let good = reset_token(&pool, member_id, chrono::Duration::hours(1)).await;
+    // Issuing a token retires the member's earlier ones, so the token
+    // meant to work is issued last.
     let expired = reset_token(&pool, member_id, chrono::Duration::seconds(-1)).await;
+    let good = reset_token(&pool, member_id, chrono::Duration::hours(1)).await;
     let new_password = "N3wp4ssword_long_enough";
 
     post_form(&app, "/reset-password", reset_body(&good, new_password)).await;
@@ -745,6 +747,9 @@ async fn a_reset_for_an_unknown_address_is_logged_but_not_revealed() {
         format!("email={}", urlencode(&email)),
     )
     .await;
+    // The send is queued, not awaited; let it finish so its event is
+    // in the capture, ahead of the unknown address's.
+    state.service_context.integration_manager.flush().await;
     let (unknown_status, unknown_body) = post_form(
         &app,
         "/forgot-password",

@@ -952,3 +952,122 @@ async fn signing_in_under_another_identifier_does_not_refill_the_second_factor_b
         "five wrong codes close the second factor for the member, however they sign in"
     );
 }
+
+// ---------------------------------------------------------------------
+// A8: forgot-password does not wait on the mail, and keeps one live link
+// ---------------------------------------------------------------------
+
+/// Records what it is asked to send, after waiting for a permit when
+/// `gate` is set — a stand-in for a slow SMTP server.
+#[derive(Default)]
+struct RecordingSender {
+    bodies: std::sync::Mutex<Vec<String>>,
+    gate: Option<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl coterie::email::EmailSender for RecordingSender {
+    async fn send(&self, message: &coterie::email::EmailMessage) -> coterie::error::Result<()> {
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.expect("gate open").forget();
+        }
+        self.bodies.lock().unwrap().push(message.text_body.clone());
+        Ok(())
+    }
+}
+
+async fn harness_with_sender(
+    sender: std::sync::Arc<RecordingSender>,
+) -> (SqlitePool, AppState, Router) {
+    let pool = fresh_pool().await;
+    let state = common::build_app_state_with_email_sender(pool.clone(), None, sender).await;
+    state
+        .admin_exists_observed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let app = merged_router(state.clone());
+    (pool, state, app)
+}
+
+async fn post_form(app: &Router, uri: &str, body: String) -> (StatusCode, HeaderMap, String) {
+    send(
+        app,
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await
+}
+
+fn reset_token_in(body: &str) -> String {
+    let start = body.find("token=").expect("reset link") + "token=".len();
+    body[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect()
+}
+
+#[tokio::test]
+async fn forgot_password_answers_without_waiting_for_the_email() {
+    let sender = std::sync::Arc::new(RecordingSender {
+        gate: Some(tokio::sync::Semaphore::new(0)),
+        ..Default::default()
+    });
+    let (_pool, state, app) = harness_with_sender(sender.clone()).await;
+    let (_, email, _) = active_member(&state, PASSWORD).await;
+
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        post_form(&app, "/forgot-password", form(&[("email", &email)])),
+    )
+    .await;
+    let (status, _, _) = answered.expect("the response must not wait on the mail server");
+    assert_eq!(status, StatusCode::OK);
+    assert!(sender.bodies.lock().unwrap().is_empty());
+
+    sender.gate.as_ref().unwrap().add_permits(1);
+    state.service_context.integration_manager.flush().await;
+    assert_eq!(
+        sender.bodies.lock().unwrap().len(),
+        1,
+        "the email still goes out"
+    );
+}
+
+#[tokio::test]
+async fn requesting_a_new_reset_link_retires_the_earlier_one() {
+    let sender = std::sync::Arc::new(RecordingSender::default());
+    let (_pool, state, app) = harness_with_sender(sender.clone()).await;
+    let (_, email, _) = active_member(&state, PASSWORD).await;
+
+    for _ in 0..2 {
+        post_form(&app, "/forgot-password", form(&[("email", &email)])).await;
+        state.service_context.integration_manager.flush().await;
+    }
+    let tokens: Vec<String> = sender
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|body| reset_token_in(body))
+        .collect();
+    assert_eq!(tokens.len(), 2);
+
+    let reset = |token: &str| {
+        form(&[
+            ("token", token),
+            ("new_password", "Brand-New-Passw0rd"),
+            ("confirm_password", "Brand-New-Passw0rd"),
+        ])
+    };
+    let (status, _, _) = post_form(&app, "/reset-password", reset(&tokens[0])).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the first link must stop working once a second is issued"
+    );
+    let (status, _, _) = post_form(&app, "/reset-password", reset(&tokens[1])).await;
+    assert_eq!(status, StatusCode::OK);
+}
