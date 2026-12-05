@@ -45,6 +45,9 @@ pub enum AppError {
 
     #[error("Too many requests")]
     TooManyRequests,
+
+    #[error("Unsupported media type")]
+    UnsupportedMediaType,
 }
 
 impl IntoResponse for AppError {
@@ -87,6 +90,9 @@ impl IntoResponse for AppError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many requests. Please try again later.",
             ),
+            AppError::UnsupportedMediaType => {
+                (StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported media type")
+            }
         };
 
         let body = Json(json!({

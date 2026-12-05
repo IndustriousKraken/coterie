@@ -37,7 +37,7 @@ use coterie::{
         audit_service::AuditService,
         billing_service::BillingService,
         event_admin_service::EventAdminService,
-        event_registration_service::RegistrationOutcome,
+        event_registration_service::{EventRegistrationService, RegistrationOutcome},
         membership_type_service::MembershipTypeService,
         payment_admin_service::{PaymentAdminService, RefundError},
         payment_service::{PaymentService, RecordManualPaymentInput},
@@ -65,6 +65,7 @@ struct Harness {
     payment_repo: Arc<dyn PaymentRepository>,
     member_repo: Arc<dyn MemberRepository>,
     enrollment: Arc<SeriesEnrollmentService>,
+    registration: EventRegistrationService,
     recurring: Arc<RecurringEventService>,
     event_admin: EventAdminService,
     dispatcher: WebhookDispatcher,
@@ -175,6 +176,23 @@ async fn build_harness() -> Harness {
         )))),
     );
 
+    let registration = EventRegistrationService::new(
+        event_repo.clone(),
+        series_repo.clone(),
+        enrollment_repo.clone(),
+        payment_repo.clone(),
+        stripe_handle.clone(),
+        Arc::new(coterie::email::LogSender::new(
+            "test@example.com".to_string(),
+            "Test".to_string(),
+        )),
+        Arc::new(SettingsService::new(
+            pool.clone(),
+            Arc::new(SecretCrypto::new("test-secret-please-ignore")),
+        )),
+        "http://localhost:3000".to_string(),
+    );
+
     let enrollment = Arc::new(SeriesEnrollmentService::new(
         event_repo.clone(),
         enrollment_repo.clone(),
@@ -191,6 +209,7 @@ async fn build_harness() -> Harness {
         payment_repo,
         member_repo,
         enrollment,
+        registration,
         recurring,
         event_admin,
         dispatcher,
@@ -1595,5 +1614,138 @@ async fn a_comped_enrollment_charges_nothing_and_shows_on_each_night() {
             "the pass-holder belongs on occurrence {:?}'s roster",
             occ.occurrence_index,
         );
+    }
+}
+
+// ---------------------------------------------------------------------
+// The pass is the only way onto a session of a paid class
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_session_of_a_paid_class_cannot_be_joined_without_the_pass() {
+    let h = build_harness().await;
+    let creator = h.active_member("creator").await;
+    let series = h.class(creator.id, paid(4000), &[7, 14]).await;
+    let m = h.active_member("m").await;
+
+    for occ in h.occurrences(series.id).await {
+        assert_eq!(occ.member_price_cents, 0, "the session itself is unpriced");
+        let err = h.registration.register(&m, &occ).await.unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)), "got: {err:?}");
+        assert_eq!(h.attendance(occ.id, m.id).await, None);
+    }
+
+    // An in-flight checkout has paid for nothing yet.
+    let outcome = h
+        .enrollment
+        .enroll(&m, &series, "Intro to Lockpicking")
+        .await
+        .unwrap();
+    assert!(matches!(outcome, RegistrationOutcome::Checkout { .. }));
+    let first = h.occurrences(series.id).await.remove(0);
+    assert!(h.registration.register(&m, &first).await.is_err());
+    assert_ne!(
+        h.attendance(first.id, m.id).await,
+        Some(AttendanceStatus::Registered),
+    );
+
+    // With the pass confirmed, a session the holder dropped can be
+    // rejoined, and nothing more is charged for it.
+    h.complete_pass(series.id, m.id).await;
+    h.event_repo
+        .cancel_attendance(first.id, &Attendee::Member(m.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.registration.register(&m, &first).await.unwrap(),
+        RegistrationOutcome::Registered,
+    );
+    assert_eq!(
+        h.attendance(first.id, m.id).await,
+        Some(AttendanceStatus::Registered),
+    );
+    assert_eq!(h.payment_count().await, 1, "only the pass was paid for");
+}
+
+#[tokio::test]
+async fn a_guest_cannot_join_a_session_of_a_class_sold_by_pass() {
+    let h = build_harness().await;
+    let creator = h.active_member("creator").await;
+    let series = h.class(creator.id, paid_for_all(4000), &[7]).await;
+    let occ = h.occurrences(series.id).await.remove(0);
+
+    let err = h
+        .registration
+        .register_guest(&occ, "Ada Lovelace", "ada@example.com")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::BadRequest(_)), "got: {err:?}");
+    let guest = Attendee::Guest {
+        name: "Ada Lovelace".to_string(),
+        email: "ada@example.com".to_string(),
+    };
+    assert_eq!(
+        h.event_repo
+            .attendance_status(occ.id, &guest)
+            .await
+            .unwrap(),
+        None,
+    );
+}
+
+#[tokio::test]
+async fn a_session_of_a_free_class_still_takes_an_rsvp() {
+    let h = build_harness().await;
+    let creator = h.active_member("creator").await;
+    let series = h
+        .class_with_until(creator.id, SeriesPassPricing::default(), &[7], None)
+        .await;
+    let m = h.active_member("m").await;
+    let occ = h.occurrences(series.id).await.remove(0);
+
+    assert_eq!(
+        h.registration.register(&m, &occ).await.unwrap(),
+        RegistrationOutcome::Registered,
+    );
+}
+
+#[tokio::test]
+async fn free_enrollment_is_refused_when_a_remaining_session_is_priced() {
+    let h = build_harness().await;
+    let creator = h.active_member("creator").await;
+    let series = h
+        .class_with_until(creator.id, SeriesPassPricing::default(), &[7, 14], None)
+        .await;
+    let m = h.active_member("m").await;
+
+    let mut priced = h.occurrences(series.id).await.remove(1);
+    priced.member_price_cents = 1500;
+    priced.guest_price_cents = 1500;
+    h.event_repo
+        .update(priced.id, priced.clone())
+        .await
+        .unwrap();
+
+    let err = h
+        .enrollment
+        .enroll(&m, &series, "Intro to Lockpicking")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::BadRequest(_)), "got: {err:?}");
+    let err = h
+        .enrollment
+        .enroll_guest(&series, "Intro to Lockpicking", "Ada", "ada@example.com")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::BadRequest(_)), "got: {err:?}");
+
+    assert!(h
+        .enrollment_repo
+        .find(series.id, &Attendee::Member(m.id))
+        .await
+        .unwrap()
+        .is_none());
+    for occ in h.occurrences(series.id).await {
+        assert_eq!(h.attendance(occ.id, m.id).await, None);
     }
 }

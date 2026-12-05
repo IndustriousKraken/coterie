@@ -4,12 +4,14 @@ use askama::Template;
 use axum::{extract::State, response::IntoResponse, Extension};
 use serde::Serialize;
 
-use super::{events::render_rsvp_button, partials, MemberInfo};
+use super::{events::ClassOffers, partials, MemberInfo};
 use crate::{
     api::middleware::auth::{CurrentUser, SessionInfo},
     auth::CsrfService,
-    domain::{AttendanceStatus, Attendee},
-    repository::{EventRepository, PaymentRepository},
+    domain::Attendee,
+    repository::{
+        EventRepository, EventSeriesRepository, PaymentRepository, SeriesEnrollmentRepository,
+    },
     service::membership_type_service::MembershipTypeService,
     service::settings_service::SettingsService,
     web::templates::{filters, BaseContext, HtmlTemplate},
@@ -121,23 +123,21 @@ pub async fn member_dashboard(
 // API endpoint for upcoming events
 #[derive(Serialize)]
 struct EventSummary {
-    id: String,
     title: String,
     date: String,
     time: String,
     location: Option<String>,
     image_url: Option<String>,
-    // Full RSVP status (not just a bool) so we can render the shared
-    // register/cancel control — a member registered elsewhere must be able to
-    // cancel from here after a reload, matching the Events page.
-    rsvp: Option<AttendanceStatus>,
-    /// Drives the control's label ("RSVP" vs "Register — $30"), same
-    /// rule as the Events page.
-    member_price_cents: i64,
+    /// The shared register/cancel/enroll control from the Events page, so
+    /// a member registered elsewhere can cancel from here after a reload
+    /// and a paid class offers its pass rather than a per-session RSVP.
+    control: String,
 }
 
 pub async fn upcoming_events(
     State(event_repo): State<Arc<dyn EventRepository>>,
+    State(series_repo): State<Arc<dyn EventSeriesRepository>>,
+    State(enrollment_repo): State<Arc<dyn SeriesEnrollmentRepository>>,
     Extension(current_user): Extension<CurrentUser>,
 ) -> impl IntoResponse {
     // Authenticated members see both public and members-only events;
@@ -157,6 +157,7 @@ pub async fn upcoming_events(
     // Transform to our summary format, checking attendance for each event
     let member_id = current_user.member.id;
     let mut event_summaries: Vec<EventSummary> = Vec::new();
+    let mut class_offers = ClassOffers::new(series_repo, enrollment_repo);
 
     for event in events {
         let rsvp = event_repo
@@ -173,15 +174,15 @@ pub async fn upcoming_events(
             event.zone_abbr()
         );
 
+        let control = class_offers.control(&event, member_id, rsvp.as_ref()).await;
+
         event_summaries.push(EventSummary {
-            id: event.id.to_string(),
             title: event.title,
             date: event.start_time.format("%B %d, %Y").to_string(),
             time,
             location: event.location,
             image_url: event.image_url,
-            rsvp,
-            member_price_cents: event.member_price_cents,
+            control,
         });
     }
 
@@ -220,11 +221,7 @@ pub async fn upcoming_events(
                         crate::web::escape_html(&l)
                     ))
                     .unwrap_or_default(),
-                // Shared control from the Events page: self-wrapped in
-                // div.text-right with hx-target="closest div.text-right", so the
-                // RSVP <-> cancel toggle works in both directions, including for a
-                // member who registered elsewhere and then reloaded the dashboard.
-                render_rsvp_button(&event.id, event.rsvp.as_ref(), event.member_price_cents)
+                event.control,
             ));
         }
         html.push_str("</div>");
@@ -249,7 +246,10 @@ mod tests {
 
     use crate::{
         domain::{CreateMemberRequest, Event, EventType, EventVisibility, Member},
-        repository::{MemberRepository, SqliteEventRepository, SqliteMemberRepository},
+        repository::{
+            EventSeriesRepository, MemberRepository, SeriesEnrollmentRepository,
+            SqliteEventRepository, SqliteMemberRepository,
+        },
     };
 
     async fn migrated_pool() -> sqlx::SqlitePool {
@@ -321,27 +321,7 @@ mod tests {
             .await
             .unwrap();
 
-        let app = Router::new()
-            .route("/portal/api/events/upcoming", get(upcoming_events))
-            .layer(Extension(CurrentUser { member }))
-            .with_state(event_repo);
-
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/portal/api/events/upcoming")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
+        let body = upcoming_body(&pool, event_repo, member).await;
 
         assert!(
             body.contains("Cancel RSVP"),
@@ -357,12 +337,48 @@ mod tests {
         );
     }
 
+    /// What `upcoming_events` extracts.
+    #[derive(Clone)]
+    struct WidgetState {
+        event_repo: Arc<dyn EventRepository>,
+        series_repo: Arc<dyn EventSeriesRepository>,
+        enrollment_repo: Arc<dyn SeriesEnrollmentRepository>,
+    }
+
+    impl axum::extract::FromRef<WidgetState> for Arc<dyn EventRepository> {
+        fn from_ref(s: &WidgetState) -> Self {
+            s.event_repo.clone()
+        }
+    }
+    impl axum::extract::FromRef<WidgetState> for Arc<dyn EventSeriesRepository> {
+        fn from_ref(s: &WidgetState) -> Self {
+            s.series_repo.clone()
+        }
+    }
+    impl axum::extract::FromRef<WidgetState> for Arc<dyn SeriesEnrollmentRepository> {
+        fn from_ref(s: &WidgetState) -> Self {
+            s.enrollment_repo.clone()
+        }
+    }
+
     /// Body of `GET /portal/api/events/upcoming` as `member`.
-    async fn upcoming_body(event_repo: Arc<dyn EventRepository>, member: Member) -> String {
+    async fn upcoming_body(
+        pool: &sqlx::SqlitePool,
+        event_repo: Arc<dyn EventRepository>,
+        member: Member,
+    ) -> String {
         let app = Router::new()
             .route("/portal/api/events/upcoming", get(upcoming_events))
             .layer(Extension(CurrentUser { member }))
-            .with_state(event_repo);
+            .with_state(WidgetState {
+                event_repo,
+                series_repo: Arc::new(crate::repository::SqliteEventSeriesRepository::new(
+                    pool.clone(),
+                )),
+                enrollment_repo: Arc::new(
+                    crate::repository::SqliteSeriesEnrollmentRepository::new(pool.clone()),
+                ),
+            });
 
         let resp = app
             .oneshot(
@@ -436,7 +452,7 @@ mod tests {
                 .unwrap();
         }
 
-        let body = upcoming_body(event_repo.clone(), member.clone()).await;
+        let body = upcoming_body(&pool, event_repo.clone(), member.clone()).await;
         assert!(body.contains("Open Social"), "got: {body}");
         assert!(
             !body.contains("Board Revocation Hearing"),
@@ -447,11 +463,94 @@ mod tests {
             is_admin: true,
             ..member
         };
-        let body = upcoming_body(event_repo, admin).await;
+        let body = upcoming_body(&pool, event_repo, admin).await;
         assert!(body.contains("Open Social"), "got: {body}");
         assert!(
             body.contains("Board Revocation Hearing"),
             "an admin must still see admin-only events: {body}"
+        );
+    }
+
+    // A session of a paid class is bought with the class pass, so the
+    // widget must offer the enroll control the Events page offers, never
+    // a per-session RSVP.
+    #[tokio::test]
+    async fn paid_class_session_offers_the_pass_not_an_rsvp() {
+        let pool = migrated_pool().await;
+
+        let member_repo: Arc<dyn MemberRepository> =
+            Arc::new(SqliteMemberRepository::new(pool.clone()));
+        let member: Member = member_repo
+            .create(CreateMemberRequest {
+                email: "member@example.com".to_string(),
+                username: "member".to_string(),
+                full_name: "Member".to_string(),
+                password: "p4ssword_long_enough".to_string(),
+                membership_type_id: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let series_repo = crate::repository::SqliteEventSeriesRepository::new(pool.clone());
+        let series = series_repo
+            .create(crate::domain::EventSeries {
+                id: Uuid::new_v4(),
+                rule_kind: "weekly_by_day".to_string(),
+                rule_json: r#"{"kind":"weekly_by_day","interval":1,"weekdays":["tue"]}"#
+                    .to_string(),
+                until_date: Some(now + chrono::Duration::days(30)),
+                materialized_through: now + chrono::Duration::days(30),
+                member_price_cents: 4000,
+                guest_price_cents: 0,
+                guest_registration_enabled: false,
+                max_enrollments: None,
+                created_by: member.id,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let event_repo: Arc<dyn EventRepository> =
+            Arc::new(SqliteEventRepository::new(pool.clone()));
+        let event_id = Uuid::new_v4();
+        event_repo
+            .create(Event {
+                id: event_id,
+                title: "Intro to Lockpicking".to_string(),
+                description: "Body".to_string(),
+                event_type: EventType::Workshop,
+                event_type_id: None,
+                visibility: EventVisibility::MembersOnly,
+                start_time: now + chrono::Duration::days(7),
+                end_time: None,
+                timezone: "UTC".to_string(),
+                location: None,
+                max_attendees: None,
+                rsvp_required: false,
+                member_price_cents: 0,
+                guest_price_cents: 0,
+                guest_registration_enabled: false,
+                image_url: None,
+                created_by: member.id,
+                created_at: now,
+                updated_at: now,
+                series_id: Some(series.id),
+                occurrence_index: Some(1),
+            })
+            .await
+            .unwrap();
+
+        let body = upcoming_body(&pool, event_repo, member).await;
+        assert!(
+            body.contains(&format!("/portal/api/series/{}/enroll", series.id)),
+            "a paid class session must offer the class pass, got: {body}"
+        );
+        assert!(
+            !body.contains(&format!("/portal/api/events/{event_id}/rsvp")),
+            "a paid class session must not offer a per-session RSVP, got: {body}"
         );
     }
 }

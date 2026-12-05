@@ -530,7 +530,13 @@ impl StripeClient {
     /// row even if the synchronous response is lost — closing the
     /// "charged but no record" silent-loss case.
     ///
+    /// `membership_type_slug` names the membership type a dues charge
+    /// buys (`None` for a donation). It rides on PI metadata too, so the
+    /// webhook extends dues by the type that was paid for rather than
+    /// whatever type the member happens to be assigned.
+    ///
     /// Returns the PaymentIntent ID if successful.
+    #[allow(clippy::too_many_arguments)]
     pub async fn charge_saved_card(
         &self,
         member_id: Uuid,
@@ -539,6 +545,7 @@ impl StripeClient {
         description: &str,
         idempotency_key: &str,
         payment_id: Uuid,
+        membership_type_slug: Option<&str>,
     ) -> Result<String> {
         // Get the member's stripe_customer_id
         let customer_id = self
@@ -551,6 +558,9 @@ impl StripeClient {
         let mut metadata = std::collections::HashMap::new();
         metadata.insert("member_id".to_string(), member_id.to_string());
         metadata.insert("payment_id".to_string(), payment_id.to_string());
+        if let Some(slug) = membership_type_slug {
+            metadata.insert("membership_type_slug".to_string(), slug.to_string());
+        }
 
         let result = self
             .gateway

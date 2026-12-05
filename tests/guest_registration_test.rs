@@ -552,3 +552,102 @@ async fn a_paid_guest_registration_holds_the_seat_and_redirects_to_checkout() {
     );
     assert_eq!(payment_count(&pool).await, 1, "one Pending placeholder");
 }
+
+// ---------------------------------------------------------------------
+// Only a declared form or JSON body is read
+// ---------------------------------------------------------------------
+
+/// POST `body` to the event's register endpoint with `content_type`
+/// (omitted when `None`). Returns the status and the response body.
+async fn post_as(
+    app: &Router,
+    event_id: Uuid,
+    content_type: Option<&str>,
+    body: &str,
+) -> (StatusCode, String) {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(format!("/public/events/{}/register", event_id));
+    if let Some(ct) = content_type {
+        req = req.header("content-type", ct);
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&body).to_string())
+}
+
+// JSON under any label a browser will send cross-origin without a
+// preflight is refused, so the CORS allowlist is what admits a `fetch`.
+#[tokio::test]
+async fn json_under_another_content_type_is_refused() {
+    let pool = fresh_pool().await;
+    let app = build(&pool, None, None).await;
+    let event = make_event(&pool, EventVisibility::Public, 0, 0, true, None).await;
+    let json = serde_json::json!({ "name": "Ada", "email": GUEST_EMAIL }).to_string();
+
+    for content_type in [
+        Some("text/plain"),
+        Some("text/plain;charset=UTF-8"),
+        Some("multipart/form-data"),
+        Some("application/jsonp"),
+        None,
+    ] {
+        let (status, _) = post_as(&app, event.id, content_type, &json).await;
+        assert_eq!(
+            status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content type {content_type:?}",
+        );
+    }
+    assert_eq!(seat_count(&pool).await, 0, "a refused body seats nobody");
+
+    let class_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/public/series/{}/enroll", Uuid::new_v4()))
+                .header("content-type", "text/plain")
+                .body(Body::from(json.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(class_resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let (status, _) = post_as(
+        &app,
+        event.id,
+        Some("application/json; charset=utf-8"),
+        &json,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        guest_status(&pool, event.id, GUEST_EMAIL).await,
+        Some(AttendanceStatus::Registered),
+    );
+}
+
+// A free registration answers the same whether or not the address was
+// already seated, so the endpoint does not say who is attending.
+#[tokio::test]
+async fn a_repeat_free_registration_answers_exactly_as_the_first() {
+    let pool = fresh_pool().await;
+    let app = build(&pool, None, None).await;
+    let event = make_event(&pool, EventVisibility::Public, 0, 0, true, None).await;
+    let json = serde_json::json!({ "name": "Ada", "email": GUEST_EMAIL }).to_string();
+
+    let first = post_as(&app, event.id, Some("application/json"), &json).await;
+    let second = post_as(&app, event.id, Some("application/json"), &json).await;
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(first, second);
+    assert_eq!(seat_count(&pool).await, 1);
+}

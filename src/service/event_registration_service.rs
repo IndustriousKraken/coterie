@@ -24,17 +24,29 @@
 //! the same `register_attendance` upsert they used before paid events
 //! existed, with capacity still advisory. A free *guest* registration
 //! claims through the capacity guard first, because a public door with
-//! no capacity check is a roster nobody can trust.
+//! no capacity check is a roster nobody can trust, and sends its own
+//! confirmation email exactly once.
 
 use std::sync::Arc;
 
 use uuid::Uuid;
 
 use crate::{
-    domain::{Attendee, Event, Member, MemberStatus, PaymentStatus, StripeRef, MAX_PAYMENT_CENTS},
+    domain::{
+        AttendanceStatus, Attendee, Event, EventSeries, Member, MemberStatus, PaymentStatus,
+        StripeRef, MAX_PAYMENT_CENTS,
+    },
+    email::EmailSender,
     error::{AppError, Result},
     payments::StripeHandle,
-    repository::{EventRepository, PaymentRepository},
+    repository::{
+        EventRepository, EventSeriesRepository, PaymentRepository, SeatClaim,
+        SeriesEnrollmentRepository,
+    },
+    service::{
+        billing_service::notifications::dispatch_guest_event_confirmation,
+        settings_service::SettingsService,
+    },
 };
 
 /// Longest guest name / email accepted on the public endpoint. Mirrors
@@ -56,24 +68,37 @@ pub enum RegistrationOutcome {
 
 pub struct EventRegistrationService {
     event_repo: Arc<dyn EventRepository>,
+    series_repo: Arc<dyn EventSeriesRepository>,
+    enrollment_repo: Arc<dyn SeriesEnrollmentRepository>,
     payment_repo: Arc<dyn PaymentRepository>,
     /// Read `current()` per call so a portal key rotation reaches this
     /// path without a restart, same as every other money path.
     stripe_handle: Arc<StripeHandle>,
+    email_sender: Arc<dyn EmailSender>,
+    settings_service: Arc<SettingsService>,
     base_url: String,
 }
 
 impl EventRegistrationService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         event_repo: Arc<dyn EventRepository>,
+        series_repo: Arc<dyn EventSeriesRepository>,
+        enrollment_repo: Arc<dyn SeriesEnrollmentRepository>,
         payment_repo: Arc<dyn PaymentRepository>,
         stripe_handle: Arc<StripeHandle>,
+        email_sender: Arc<dyn EmailSender>,
+        settings_service: Arc<SettingsService>,
         base_url: String,
     ) -> Self {
         Self {
             event_repo,
+            series_repo,
+            enrollment_repo,
             payment_repo,
             stripe_handle,
+            email_sender,
+            settings_service,
             base_url,
         }
     }
@@ -91,6 +116,19 @@ impl EventRegistrationService {
         }
 
         let attendee = Attendee::Member(member.id);
+
+        if let Some(series) = self.series_of(event).await? {
+            if series.is_paid_class() {
+                let enrollment = self.enrollment_repo.find(series.id, &attendee).await?;
+                if enrollment.map(|e| e.status) != Some(AttendanceStatus::Registered) {
+                    return Err(pass_required());
+                }
+                self.event_repo
+                    .register_attendance(event.id, &attendee)
+                    .await?;
+                return Ok(RegistrationOutcome::Registered);
+            }
+        }
 
         // Free event: today's behavior, untouched. No payment row, no
         // session, capacity still advisory.
@@ -126,6 +164,17 @@ impl EventRegistrationService {
     ) -> Result<RegistrationOutcome> {
         let attendee = guest_attendee(name, email)?;
 
+        // A guest pass holder is already seated on every session, so the
+        // per-session door has nothing to offer them; answering the same
+        // for every address keeps it from saying who holds a pass.
+        if self
+            .series_of(event)
+            .await?
+            .is_some_and(|series| series.is_paid_for_guests())
+        {
+            return Err(pass_required());
+        }
+
         if !event.is_paid_for_guests() {
             return self.register_free_guest(event, &attendee).await;
         }
@@ -134,49 +183,64 @@ impl EventRegistrationService {
             .await
     }
 
+    /// The class `event` is a session of, if any. A class sold by pass is
+    /// bought once, at series scope: the pass is the registration,
+    /// whatever the session's own price says.
+    async fn series_of(&self, event: &Event) -> Result<Option<EventSeries>> {
+        match event.series_id {
+            Some(series_id) => self.series_repo.find_by_id(series_id).await,
+            None => Ok(None),
+        }
+    }
+
     /// Free public registration: claim the seat through the capacity
     /// guard, then confirm it immediately. No payment row and no
     /// Checkout session — the same short-circuit a free member
     /// registration takes, with the capacity check kept because a free
     /// public door is exactly where seat-squatting shows up.
     ///
-    /// There is no payment row to deduplicate against here, so the
-    /// already-seated check plus the `UNIQUE(event_id, guest_email)`
-    /// constraint are what stop a double booking.
+    /// The confirmation email is sent from here, once, by the call that
+    /// seated the guest. A repeat submission for a seat that already
+    /// exists answers the same and mails nothing: the address is
+    /// unverified, so anything else would let a stranger send mail to it
+    /// at will, carrying a name of their choosing.
     async fn register_free_guest(
         &self,
         event: &Event,
         attendee: &Attendee,
     ) -> Result<RegistrationOutcome> {
-        use crate::domain::AttendanceStatus;
-
-        // Re-submitting returns the existing seat rather than resetting
-        // it — claiming again would drop a confirmed seat back to
-        // `PendingPayment` and hand out a second confirmation.
-        if let Some(AttendanceStatus::Registered) = self
-            .event_repo
-            .attendance_status(event.id, attendee)
-            .await?
-        {
-            return Ok(RegistrationOutcome::Registered);
-        }
-
         // Claim (capacity-enforcing) then confirm. Two statements rather
-        // than one because the claim is what serializes the race; the
-        // upsert to `Registered` is what a41's free member path already
-        // does.
+        // than one because the claim is what serializes the race for the
+        // last seat; the conditional confirm is what picks one winner
+        // among calls racing for the same seat.
         //
         // ponytail: if the second call fails the row stays
         // `PendingPayment` with no payment and holds its seat until an
         // admin releases it from the roster — the same bounded, visible
         // ceiling as a41's unlinked claim. A compensating delete here
         // would be a second failure path to get wrong.
-        self.event_repo
+        let claim = self
+            .event_repo
             .claim_seat(event.id, attendee, event.max_attendees)
             .await?;
-        self.event_repo
-            .register_attendance(event.id, attendee)
-            .await?;
+        if claim == SeatClaim::Claimed
+            && self
+                .event_repo
+                .confirm_unpaid_seat(event.id, attendee)
+                .await?
+        {
+            if let Attendee::Guest { name, email } = attendee {
+                dispatch_guest_event_confirmation(
+                    &self.email_sender,
+                    &self.settings_service,
+                    email,
+                    name,
+                    event,
+                    None,
+                )
+                .await;
+            }
+        }
         Ok(RegistrationOutcome::Registered)
     }
 
@@ -234,9 +298,18 @@ impl EventRegistrationService {
         // Claim the seat FIRST. Race-safe and capacity-enforcing; a
         // full event returns BadRequest before any money is involved.
         // Guest and member claims contend for the same rows.
-        self.event_repo
+        //
+        // A seat that is already confirmed with no event fee behind it
+        // (registered while the event was free, or seated by a class
+        // pass) stays confirmed and is not charged for again.
+        if self
+            .event_repo
             .claim_seat(event.id, attendee, event.max_attendees)
-            .await?;
+            .await?
+            == SeatClaim::AlreadyRegistered
+        {
+            return Ok(RegistrationOutcome::Registered);
+        }
 
         let runtime = self.stripe_handle.current();
         let Some(stripe_client) = runtime.client.as_ref() else {
@@ -334,6 +407,12 @@ impl EventRegistrationService {
             .ok()?;
         session.is_open.then_some(session.url).flatten()
     }
+}
+
+fn pass_required() -> AppError {
+    AppError::BadRequest(
+        "This session is part of a class. Enroll in the class to attend.".to_string(),
+    )
 }
 
 /// Validate and bound a guest identity at the boundary, before it

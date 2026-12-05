@@ -421,6 +421,45 @@ async fn save_card_flow_still_works() {
     assert_eq!(cards[0].stripe_payment_method_id, "pm_card_visa");
 }
 
+// The card endpoints and the portal checkout create Stripe objects on
+// every call, so each sits behind the per-address money limiter (10 a
+// minute in this harness, as in production).
+#[tokio::test]
+async fn card_and_checkout_endpoints_are_rate_limited() {
+    let save_card = serde_json::json!({ "stripe_payment_method_id": "pm_card_visa" }).to_string();
+    let checkout = serde_json::json!({ "membership_type_slug": "member" }).to_string();
+
+    for (uri, body) in [
+        ("/api/payments/cards/setup-intent", String::new()),
+        ("/api/payments/cards", save_card),
+        ("/portal/api/payments/checkout", checkout),
+    ] {
+        let h = build_harness().await;
+        let mut statuses = Vec::new();
+        for _ in 0..11 {
+            let req = auth_request(
+                &h,
+                "POST",
+                uri,
+                Body::from(body.clone()),
+                Some("application/json"),
+            );
+            statuses.push(h.app.clone().oneshot(req).await.unwrap().status());
+        }
+        assert!(
+            statuses[..10]
+                .iter()
+                .all(|s| *s != StatusCode::TOO_MANY_REQUESTS),
+            "{uri}: the first ten calls are within budget: {statuses:?}"
+        );
+        assert_eq!(
+            statuses[10],
+            StatusCode::TOO_MANY_REQUESTS,
+            "{uri}: the eleventh call in a minute is refused: {statuses:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn html_list_endpoint_returns_fragment() {
     // GET /portal/api/payments/cards stays; this is the HTMX swap

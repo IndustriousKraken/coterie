@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::{
     api::{
         middleware::auth::CurrentUser,
-        state::{client_ip, WebhookFailureLimiter},
+        state::{client_ip, MoneyLimiter, WebhookFailureLimiter},
     },
     config::Settings,
     domain::{NotificationKind, SavedCard},
@@ -171,9 +171,17 @@ pub struct SaveCardRequest {
 
 /// Create a SetupIntent for adding a new payment method
 pub async fn create_setup_intent(
+    State(settings): State<Arc<Settings>>,
+    State(money_limiter): State<MoneyLimiter>,
     State(stripe_client): State<Option<Arc<StripeClient>>>,
     Extension(user): Extension<CurrentUser>,
+    headers: HeaderMap,
 ) -> Result<Json<SetupIntentResponse>> {
+    let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
+    if !money_limiter.0.check_and_record(ip, "api.setup_intent") {
+        return Err(AppError::TooManyRequests);
+    }
+
     let stripe_client = stripe_client.as_ref().ok_or_else(|| {
         AppError::ServiceUnavailable("Payment processing not configured".to_string())
     })?;
@@ -186,14 +194,23 @@ pub async fn create_setup_intent(
 }
 
 /// Save a payment method after SetupIntent succeeds
+#[allow(clippy::too_many_arguments)]
 pub async fn save_card(
+    State(settings): State<Arc<Settings>>,
+    State(money_limiter): State<MoneyLimiter>,
     State(stripe_client): State<Option<Arc<StripeClient>>>,
     State(saved_card_repo): State<Arc<dyn SavedCardRepository>>,
     State(billing_service): State<Arc<BillingService>>,
     State(audit_service): State<Arc<AuditService>>,
     Extension(user): Extension<CurrentUser>,
+    headers: HeaderMap,
     Json(request): Json<SaveCardRequest>,
 ) -> Result<(StatusCode, Json<SavedCardResponse>)> {
+    let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
+    if !money_limiter.0.check_and_record(ip, "api.save_card") {
+        return Err(AppError::TooManyRequests);
+    }
+
     let stripe_client = stripe_client.as_ref().ok_or_else(|| {
         AppError::ServiceUnavailable("Payment processing not configured".to_string())
     })?;

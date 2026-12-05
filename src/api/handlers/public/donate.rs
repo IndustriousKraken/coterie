@@ -17,7 +17,7 @@ use crate::{
     config::Settings,
     error::{AppError, Result},
     payments::StripeClient,
-    repository::{DonationCampaignRepository, MemberRepository},
+    repository::DonationCampaignRepository,
 };
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -50,9 +50,13 @@ pub struct PublicDonateResponse {
 /// Flow:
 ///   1. Validate amount + email + name + campaign-if-given
 ///   2. Check IP rate limit (money_limiter, 10/min/IP)
-///   3. If donor's email matches an existing member → attach donation
-///      to that member's payment history. Otherwise → record as a
-///      public donation with donor_name + donor_email on the row.
+///   3. Record a public donation with donor_name + donor_email on the
+///      row. The email is NEVER looked up against the member directory:
+///      it is unverified input from an unauthenticated caller, and
+///      matching it would let anyone write payments into a named
+///      member's history (and learn who is a member) by typing their
+///      address. Member-attributed donations come from the logged-in
+///      `/portal/api/donate` only.
 ///   4. Create Stripe Checkout session, return URL.
 ///   5. (Webhook side) When the session completes, the existing
 ///      payment_intent.succeeded / checkout.session.completed handlers
@@ -81,7 +85,6 @@ pub async fn donate(
     State(bot_challenge_verifier): State<Arc<dyn BotChallengeVerifier>>,
     State(donation_campaign_repo): State<Arc<dyn DonationCampaignRepository>>,
     State(stripe_client): State<Option<Arc<StripeClient>>>,
-    State(member_repo): State<Arc<dyn MemberRepository>>,
     headers: HeaderMap,
     Json(request): Json<PublicDonateRequest>,
 ) -> Result<(StatusCode, Json<PublicDonateResponse>)> {
@@ -148,10 +151,6 @@ pub async fn donate(
         _ => (None, "General donation".to_string()),
     };
 
-    // Email match → existing member? If yes, route through the
-    // member-attributed donation flow so the donation appears in their
-    // payment history. If no, public-donation flow with donor identity
-    // captured on the payment row directly.
     let stripe_client = stripe_client.as_ref().ok_or_else(|| {
         AppError::ServiceUnavailable("Payment processing not configured".to_string())
     })?;
@@ -159,35 +158,17 @@ pub async fn donate(
     let success_url = format!("{}/portal/payments/success", settings.server.base_url);
     let cancel_url = format!("{}/portal/payments/cancel", settings.server.base_url);
 
-    let existing_member = member_repo.find_by_email(email).await?;
-
-    let (checkout_url, payment_id) = match existing_member {
-        Some(member) => {
-            stripe_client
-                .create_donation_checkout_session(
-                    member.id,
-                    &campaign_name,
-                    campaign_id,
-                    request.amount_cents,
-                    success_url,
-                    cancel_url,
-                )
-                .await?
-        }
-        None => {
-            stripe_client
-                .create_public_donation_checkout_session(
-                    name,
-                    email,
-                    &campaign_name,
-                    campaign_id,
-                    request.amount_cents,
-                    success_url,
-                    cancel_url,
-                )
-                .await?
-        }
-    };
+    let (checkout_url, payment_id) = stripe_client
+        .create_public_donation_checkout_session(
+            name,
+            email,
+            &campaign_name,
+            campaign_id,
+            request.amount_cents,
+            success_url,
+            cancel_url,
+        )
+        .await?;
 
     Ok((
         StatusCode::OK,

@@ -1,8 +1,7 @@
-use chrono::Utc;
 use stripe::{CheckoutSession, CheckoutSessionPaymentStatus};
 
 use crate::{
-    domain::{Payer, PaymentKind, PaymentStatus},
+    domain::{Payer, PaymentKind},
     error::{AppError, Result},
     integrations::IntegrationEvent,
     service::billing_service::BillingService,
@@ -432,16 +431,22 @@ impl WebhookDispatcher {
     /// so failing the payment releases the seat as a side effect —
     /// and the attendance row survives, which is what lets the admin
     /// roster show "started paying, didn't finish".
+    ///
+    /// Only a row still `Pending` is failed: an out-of-order delivery
+    /// must not undo a payment that has since settled.
     pub(super) async fn handle_expired_session(&self, session: CheckoutSession) -> Result<()> {
         let session_id = session.id.to_string();
 
-        if let Some(mut payment) = self.payment_repo.find_by_stripe_id(&session_id).await? {
-            payment.status = PaymentStatus::Failed;
-            payment.updated_at = Utc::now();
-
-            self.payment_repo.update(payment.id, payment).await?;
-
-            tracing::info!("Checkout session expired: {}", session_id);
+        if let Some(payment) = self.payment_repo.find_by_stripe_id(&session_id).await? {
+            if self.payment_repo.fail_pending_payment(payment.id).await? {
+                tracing::info!("Checkout session expired: {}", session_id);
+            } else {
+                tracing::info!(
+                    "Ignoring expiry of session {}: payment {} is no longer pending",
+                    session_id,
+                    payment.id,
+                );
+            }
         }
 
         Ok(())

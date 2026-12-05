@@ -31,8 +31,8 @@ use uuid::Uuid;
 
 use crate::{
     domain::{
-        AttendanceStatus, Attendee, EventSeries, Member, MemberStatus, PaymentStatus, StripeRef,
-        MAX_PAYMENT_CENTS,
+        AttendanceStatus, Attendee, Event, EventSeries, Member, MemberStatus, PaymentStatus,
+        StripeRef, MAX_PAYMENT_CENTS,
     },
     error::{AppError, Result},
     payments::StripeHandle,
@@ -90,7 +90,9 @@ impl SeriesEnrollmentService {
 
         let enrollee = Attendee::Member(member.id);
         if !series.is_paid_class() {
-            return self.enroll_free(series, &enrollee).await;
+            return self
+                .enroll_free(series, &enrollee, Event::is_paid_for_members)
+                .await;
         }
         self.hold_and_charge(series, &enrollee, series.member_price_cents, class_title)
             .await
@@ -115,7 +117,9 @@ impl SeriesEnrollmentService {
 
         let enrollee = guest_attendee(name, email)?;
         if !series.is_paid_for_guests() {
-            return self.enroll_free(series, &enrollee).await;
+            return self
+                .enroll_free(series, &enrollee, Event::is_paid_for_guests)
+                .await;
         }
         self.hold_and_charge(series, &enrollee, series.guest_price_cents, class_title)
             .await
@@ -152,11 +156,27 @@ impl SeriesEnrollmentService {
     /// payment row and no Checkout session — the same short-circuit a41's
     /// free path takes, with the capacity check kept because a free door
     /// is exactly where place-squatting shows up.
+    ///
+    /// Refused when a session still to come carries its own price for this
+    /// kind of enrollee (`session_is_paid`): a free pass would seat them on
+    /// it without that price ever being charged.
     async fn enroll_free(
         &self,
         series: &EventSeries,
         enrollee: &Attendee,
+        session_is_paid: fn(&Event) -> bool,
     ) -> Result<RegistrationOutcome> {
+        let now = chrono::Utc::now();
+        let occurrences = self.event_repo.list_series_occurrences(series.id).await?;
+        if occurrences
+            .iter()
+            .any(|o| o.start_utc() > now && session_is_paid(o))
+        {
+            return Err(AppError::BadRequest(
+                "This class is priced per session — register for each session instead.".to_string(),
+            ));
+        }
+
         // Re-submitting returns the existing enrollment rather than
         // resetting it — claiming again would drop a confirmed enrollment
         // back to `PendingPayment`.

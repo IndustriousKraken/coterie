@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -86,7 +86,20 @@ fn lock_recovering<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     })
 }
 
-/// Simple in-memory rate limiter keyed by IP address.
+/// The address a per-address budget is kept against.
+///
+/// An IPv6 client is routed a /64 at minimum and can source a request
+/// from any address in it, so a budget keyed on the full address is 2^64
+/// budgets. The /64 is the smallest unit that names one subscriber. IPv4
+/// is keyed whole, including when it arrives IPv4-mapped.
+fn budget_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+        v4 => v4,
+    }
+}
+
+/// Simple in-memory rate limiter keyed by IP address (see [`budget_key`]).
 #[derive(Clone)]
 pub struct RateLimiter {
     /// Map of IP -> list of attempt timestamps within the window.
@@ -120,7 +133,7 @@ impl RateLimiter {
         let now = Instant::now();
         let cutoff = now - self.window;
 
-        let timestamps = map.entry(ip).or_default();
+        let timestamps = map.entry(budget_key(ip)).or_default();
         timestamps.retain(|t| *t > cutoff);
 
         if timestamps.len() >= self.max_attempts {
@@ -238,7 +251,7 @@ impl CredentialLimiter {
             .get(&key)
             .map_or(0, |ts| ts.iter().filter(|t| **t > cutoff).count());
         let address_breadth = lock_recovering(&self.address_breadth)
-            .get(&ip)
+            .get(&budget_key(ip))
             .map_or(0, |ids| ids.values().filter(|t| **t > cutoff).count());
 
         // Either budget rejects, and the rejection is the same one: the
@@ -274,7 +287,7 @@ impl CredentialLimiter {
         }
 
         let mut map = lock_recovering(&self.address_breadth);
-        let identifiers = map.entry(ip).or_default();
+        let identifiers = map.entry(budget_key(ip)).or_default();
         identifiers.retain(|_, t| *t > cutoff);
         // Overwrite rather than append: five failures against one
         // account are one account's worth of breadth, so a member
@@ -821,6 +834,60 @@ mod tests {
     fn xff_single_entry_still_used() {
         let ip = client_ip(&headers("9.9.9.9"), true);
         assert_eq!(ip, "9.9.9.9".parse::<IpAddr>().unwrap());
+    }
+
+    // An IPv6 client owns its whole /64, so rotating the low 64 bits
+    // must not mint a fresh budget.
+    #[test]
+    fn ipv6_addresses_in_one_slash_64_share_a_budget() {
+        let limiter = RateLimiter::new(2, Duration::from_secs(60));
+        let v6 = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        assert!(limiter.check_and_record(v6("2001:db8:1:2::1"), "test"));
+        assert!(limiter.check_and_record(v6("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "test"));
+        assert!(
+            !limiter.check_and_record(v6("2001:db8:1:2:ffff:ffff:ffff:ffff"), "test"),
+            "a third address in the same /64 is the same client"
+        );
+        assert!(
+            limiter.check_and_record(v6("2001:db8:1:3::1"), "test"),
+            "a neighbouring /64 is somebody else"
+        );
+    }
+
+    #[test]
+    fn ipv4_is_budgeted_per_address_even_when_mapped() {
+        let limiter = RateLimiter::new(1, Duration::from_secs(60));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        assert!(limiter.check_and_record(ip("203.0.113.7"), "test"));
+        assert!(limiter.check_and_record(ip("203.0.113.8"), "test"));
+        assert!(
+            !limiter.check_and_record(ip("::ffff:203.0.113.7"), "test"),
+            "the IPv4-mapped form is the same IPv4 client"
+        );
+    }
+
+    #[test]
+    fn credential_breadth_is_counted_per_ipv6_slash_64() {
+        let limiter = CredentialLimiter::new(5, 3, Duration::from_secs(15 * 60));
+        for i in 0..3u16 {
+            let ip: IpAddr = format!("2001:db8:1:2::{:x}", i + 1).parse().unwrap();
+            limiter.record_failure(ip, &format!("victim{i}@example.com"));
+        }
+        assert!(
+            !limiter.check(
+                "2001:db8:1:2::ffff".parse().unwrap(),
+                "another@example.com",
+                "auth.login"
+            ),
+            "failures spread over one /64 add up to one source's breadth"
+        );
+        assert!(limiter.check(
+            "2001:db8:1:3::1".parse().unwrap(),
+            "another@example.com",
+            "auth.login"
+        ));
     }
 
     #[test]
