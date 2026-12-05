@@ -337,6 +337,11 @@ pub struct AppState {
     /// not the authenticated identity (which an attacker controlling
     /// a stolen session would also control).
     pub money_limiter: RateLimiter,
+    /// Budget for Stripe webhook requests whose signature does not
+    /// verify: 10 per minute per IP. Only failures are counted, and only
+    /// failures are refused — a correctly signed webhook is processed
+    /// whatever this says, so nobody can use it to shut Stripe out.
+    pub webhook_failure_limiter: RateLimiter,
     /// Serializes first-admin setup to prevent concurrent requests from
     /// both passing the "no admin exists" check and creating two admins.
     pub setup_lock: Arc<AsyncMutex<()>>,
@@ -388,6 +393,7 @@ impl AppState {
             login_limiter: CredentialLimiter::new(5, 20, Duration::from_secs(15 * 60)),
             recovery_limiter: RateLimiter::new(5, Duration::from_secs(15 * 60)),
             money_limiter: money_limiter.0,
+            webhook_failure_limiter: RateLimiter::new(10, Duration::from_secs(60)),
             setup_lock: Arc::new(AsyncMutex::new(())),
             admin_exists_observed: Arc::new(AtomicBool::new(false)),
             bot_challenge_verifier,
@@ -753,6 +759,9 @@ pub struct RecoveryLimiter(pub RateLimiter);
 #[derive(Clone)]
 pub struct MoneyLimiter(pub RateLimiter);
 
+#[derive(Clone)]
+pub struct WebhookFailureLimiter(pub RateLimiter);
+
 impl FromRef<AppState> for LoginLimiter {
     fn from_ref(state: &AppState) -> Self {
         LoginLimiter(state.login_limiter.clone())
@@ -768,6 +777,12 @@ impl FromRef<AppState> for RecoveryLimiter {
 impl FromRef<AppState> for MoneyLimiter {
     fn from_ref(state: &AppState) -> Self {
         MoneyLimiter(state.money_limiter.clone())
+    }
+}
+
+impl FromRef<AppState> for WebhookFailureLimiter {
+    fn from_ref(state: &AppState) -> Self {
+        WebhookFailureLimiter(state.webhook_failure_limiter.clone())
     }
 }
 

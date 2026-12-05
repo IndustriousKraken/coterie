@@ -4,10 +4,11 @@ use crate::util::background::BackgroundQueue;
 use async_trait::async_trait;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 pub mod admin_alert_email;
+pub mod alert_throttle;
 pub mod discord;
 pub mod discord_client;
 pub mod public_site;
@@ -270,6 +271,7 @@ const BACKGROUND_JOB_TIMEOUT: Duration = Duration::from_secs(90);
 pub struct IntegrationManager {
     integrations: RwLock<Vec<Arc<dyn Integration>>>,
     background: BackgroundQueue,
+    alert_throttle: alert_throttle::AlertThrottle,
 }
 
 impl IntegrationManager {
@@ -277,6 +279,7 @@ impl IntegrationManager {
         Self {
             integrations: RwLock::new(Vec::new()),
             background: BackgroundQueue::new(BACKGROUND_CAPACITY, BACKGROUND_JOB_TIMEOUT),
+            alert_throttle: alert_throttle::AlertThrottle::new(alert_throttle::ADMIN_ALERT_WINDOW),
         }
     }
 
@@ -289,10 +292,16 @@ impl IntegrationManager {
     /// one on a full queue or a restart is acceptable, blocking the
     /// request on SMTP and Discord retries is not. Use `handle_event`
     /// when later code depends on the integrations having run.
+    ///
+    /// A throttled admin alert is dropped here, before it takes a place
+    /// in the queue, so a flood of them cannot crowd out other events.
     pub fn enqueue(self: &Arc<Self>, event: IntegrationEvent) {
+        let Some(event) = self.alert_throttle.admit(event, Instant::now()) else {
+            return;
+        };
         let manager = Arc::clone(self);
         self.background.spawn("integration event", async move {
-            manager.handle_event(event).await;
+            manager.deliver(event).await;
         });
     }
 
@@ -323,6 +332,12 @@ impl IntegrationManager {
     }
 
     pub async fn handle_event(&self, event: IntegrationEvent) {
+        if let Some(event) = self.alert_throttle.admit(event, Instant::now()) {
+            self.deliver(event).await;
+        }
+    }
+
+    async fn deliver(&self, event: IntegrationEvent) {
         let integrations = self.integrations.read().await;
 
         for integration in integrations.iter() {

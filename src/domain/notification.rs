@@ -351,6 +351,17 @@ impl NotificationKind {
         self.info().key
     }
 
+    /// Whether admin alerts of this kind are rate-limited to one per
+    /// window (`integrations::alert_throttle`).
+    ///
+    /// True only for a kind that a request with no account behind it can
+    /// trigger without limit. Every other kind reports a distinct thing
+    /// a member or admin did, and dropping the second of two — a role
+    /// granted, then revoked — would hide exactly what the alert is for.
+    pub fn is_throttled(self) -> bool {
+        matches!(self, NotificationKind::StripeWebhookRejected)
+    }
+
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.key() == key)
     }

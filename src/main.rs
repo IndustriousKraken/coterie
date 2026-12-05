@@ -558,6 +558,16 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    {
+        let limiter = app_state.webhook_failure_limiter.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
+                limiter.cleanup();
+            }
+        });
+    }
+
     let api_app = api::create_app(app_state.clone());
     let web_app = web::create_web_routes(app_state.clone());
 
