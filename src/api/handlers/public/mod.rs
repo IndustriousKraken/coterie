@@ -136,9 +136,12 @@ impl PublicEvent {
     }
 }
 
+/// Ceiling on `limit` for `GET /public/events`.
+const MAX_PUBLIC_EVENTS: i64 = 200;
+
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct PublicEventsQuery {
-    /// Maximum number of events to return (default 50).
+    /// Maximum number of events to return (default 50, at most 200).
     pub limit: Option<i64>,
     /// Response format: omit or `"json"` for JSON; `"ical"` for an
     /// iCal/.ics calendar feed.
@@ -242,8 +245,8 @@ pub async fn list_events(
     // Sort by start time
     events.sort_by(|a, b| a.start_time.cmp(&b.start_time));
 
-    // Apply limit
-    events.truncate(params.limit.unwrap_or(50) as usize);
+    let limit = params.limit.unwrap_or(50).clamp(0, MAX_PUBLIC_EVENTS);
+    events.truncate(limit as usize);
 
     if is_ical {
         let ical = generate_ical_feed(&events);

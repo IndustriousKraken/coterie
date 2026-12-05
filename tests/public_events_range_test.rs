@@ -160,8 +160,14 @@ async fn no_range_still_excludes_past() {
     assert_eq!(status, StatusCode::OK);
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let t = titles(&json);
-    assert!(t.contains(&"Future Public".to_string()), "future kept: {t:?}");
-    assert!(!t.contains(&"Past Public".to_string()), "past excluded: {t:?}");
+    assert!(
+        t.contains(&"Future Public".to_string()),
+        "future kept: {t:?}"
+    );
+    assert!(
+        !t.contains(&"Past Public".to_string()),
+        "past excluded: {t:?}"
+    );
 }
 
 // 2.3 — a malformed (from only), unparseable, or over-wide (> MAX_SPAN)
@@ -245,4 +251,37 @@ async fn ical_ignores_range() {
         !ics.contains("SUMMARY:Past Public"),
         "iCal must ignore the range and stay upcoming-only: {ics}",
     );
+}
+
+// `limit` is bounded: a negative or oversized value cannot turn the feed
+// into a dump of every upcoming event.
+#[tokio::test]
+async fn limit_is_capped() {
+    let pool = fresh_pool().await;
+    let actor = make_member(&pool).await;
+    for i in 0..205 {
+        insert_event(
+            &pool,
+            actor,
+            "Public",
+            &format!("Future {i}"),
+            "2099-06-15 19:00:00",
+            "2099-06-15 21:00:00",
+        )
+        .await;
+    }
+    let state = build_app_state(pool.clone()).await;
+
+    for (query, expected) in [
+        ("limit=-1", 0),
+        ("limit=100000", 200),
+        ("limit=3", 3),
+        ("", 50),
+    ] {
+        let app = coterie::api::create_app(state.clone());
+        let (status, _h, body) = get(app, &format!("/public/events?{query}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(titles(&json).len(), expected, "query `{query}`");
+    }
 }

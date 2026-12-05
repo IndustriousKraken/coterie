@@ -81,12 +81,9 @@ pub async fn root(
                     "calendar": "GET /public/feed/calendar - iCal feed"
                 },
                 "auth": {
-                    "login": "POST /api/auth/login - Authenticate",
-                    "logout": "POST /api/auth/logout - End session"
-                },
-                "members": "GET/POST /api/members - Member management (authenticated)",
-                "events": "GET/POST /api/events - Event management (authenticated)",
-                "payments": "GET/POST /api/payments - Payment management (authenticated)"
+                    "login": "POST /auth/login - Authenticate",
+                    "logout": "POST /auth/logout - End session"
+                }
             },
             "portal": {
                 "login": "/login - Web login page",

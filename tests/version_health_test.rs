@@ -50,3 +50,34 @@ async fn health_reports_embedded_version() {
         "/health version must equal crate::version::current()"
     );
 }
+
+// `/` describes the API to non-browser clients; it must not advertise
+// JSON admin endpoints that do not exist.
+#[tokio::test]
+async fn root_advertises_only_routes_that_exist() {
+    let pool = fresh_pool().await;
+    let state = build_app_state(pool).await;
+    let app = coterie::api::create_app(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/")
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    for stale in ["/api/members", "/api/events", "/api/payments", "/api/auth"] {
+        assert!(
+            !body.contains(stale),
+            "`/` still advertises {stale}: {body}"
+        );
+    }
+}
