@@ -1223,3 +1223,75 @@ async fn the_second_factor_step_refuses_a_foreign_origin_on_both_surfaces() {
         .unwrap();
     assert_eq!(sessions, 0);
 }
+
+// ---------------------------------------------------------------------
+// I3: per-member and token-bearing responses are not cacheable
+// ---------------------------------------------------------------------
+
+fn cache_control(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+}
+
+#[tokio::test]
+async fn authenticated_portal_responses_are_marked_no_store() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, email, _) = active_member(&state, PASSWORD).await;
+    let totp = enrol(&state, member_id, &email).await;
+    let (session, csrf) = session_and_csrf(&state, member_id).await;
+
+    for uri in [
+        "/portal/dashboard",
+        "/portal/profile",
+        "/portal/profile/security",
+        "/portal/payments/methods",
+    ] {
+        let (status, headers, _) = get_with_session(&app, uri, &session).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(cache_control(&headers), "no-store", "{uri}");
+    }
+
+    // The fragment that shows the recovery codes, once.
+    let (_, headers, body) = post_portal_form(
+        &app,
+        "/portal/profile/security/totp/recovery-codes/regenerate",
+        &session,
+        form(&[("csrf_token", &csrf), ("code", &next_code(&totp))]),
+    )
+    .await;
+    assert!(body.contains("New recovery codes generated"), "{body}");
+    assert_eq!(cache_control(&headers), "no-store");
+}
+
+#[tokio::test]
+async fn the_reset_password_form_is_marked_no_store() {
+    let (_pool, _state, app) = harness().await;
+
+    let (status, headers, _) = send(
+        &app,
+        Request::builder()
+            .uri("/reset-password?token=RESET-TOKEN-PLAINTEXT")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_control(&headers), "no-store");
+
+    // Re-rendered with an error, the form still carries the token.
+    let (status, headers, body) = post_form(
+        &app,
+        "/reset-password",
+        form(&[
+            ("token", "RESET-TOKEN-PLAINTEXT"),
+            ("new_password", "Brand-New-Passw0rd"),
+            ("confirm_password", "Different-Passw0rd"),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("RESET-TOKEN-PLAINTEXT"));
+    assert_eq!(cache_control(&headers), "no-store");
+}

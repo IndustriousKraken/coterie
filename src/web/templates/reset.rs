@@ -248,13 +248,17 @@ pub struct ResetPasswordForm {
     pub confirm_password: String,
 }
 
+// Every rendering of the reset form carries the token (it is in the
+// URL, and in a hidden field), so none of them may be cached.
 pub async fn reset_password_page(Query(query): Query<ResetPasswordQuery>) -> Response {
-    HtmlTemplate(ResetPasswordTemplate {
-        base: BaseContext::for_anon(),
-        token: query.token,
-        error: None,
-    })
-    .into_response()
+    crate::api::middleware::auth::no_store(
+        HtmlTemplate(ResetPasswordTemplate {
+            base: BaseContext::for_anon(),
+            token: query.token,
+            error: None,
+        })
+        .into_response(),
+    )
 }
 
 pub async fn reset_password_handler(
@@ -279,26 +283,30 @@ pub async fn reset_password_handler(
             None,
             None,
         );
-        return (
-            StatusCode::BAD_REQUEST,
-            HtmlTemplate(ResetPasswordTemplate {
-                base: BaseContext::for_anon(),
-                token: form.token,
-                error: Some("Passwords do not match.".to_string()),
-            }),
-        )
-            .into_response();
+        return crate::api::middleware::auth::no_store(
+            (
+                StatusCode::BAD_REQUEST,
+                HtmlTemplate(ResetPasswordTemplate {
+                    base: BaseContext::for_anon(),
+                    token: form.token,
+                    error: Some("Passwords do not match.".to_string()),
+                }),
+            )
+                .into_response(),
+        );
     }
     if let Err(rule) = crate::auth::validate_password_logged(&form.new_password, None, Some(ip)) {
-        return (
-            StatusCode::BAD_REQUEST,
-            HtmlTemplate(ResetPasswordTemplate {
-                base: BaseContext::for_anon(),
-                token: form.token,
-                error: Some(rule.message()),
-            }),
-        )
-            .into_response();
+        return crate::api::middleware::auth::no_store(
+            (
+                StatusCode::BAD_REQUEST,
+                HtmlTemplate(ResetPasswordTemplate {
+                    base: BaseContext::for_anon(),
+                    token: form.token,
+                    error: Some(rule.message()),
+                }),
+            )
+                .into_response(),
+        );
     }
 
     // Consume the token atomically. Any further attempts with the same

@@ -200,6 +200,20 @@ fn render_reject(reason: RejectReason, behavior: RejectBehavior, original_uri: &
     }
 }
 
+/// Mark a response as not to be stored by the browser or anything
+/// between it and the server. Every response behind an auth gate gets
+/// this — the pages are per-member (recovery codes, receipts, the
+/// member list) and must not come back out of a cache after logout or
+/// on a shared machine. A handler that set its own `Cache-Control` is
+/// left alone.
+pub fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .entry(axum::http::header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    response
+}
+
 /// Run the shared core and either inject `CurrentUser` + `SessionInfo`
 /// onto the request (and forward) or render the per-policy reject
 /// response. Used by the redirect-style wrappers.
@@ -219,7 +233,7 @@ async fn gate(
             request.extensions_mut().insert(SessionInfo {
                 session_id: auth.session_id,
             });
-            next.run(request).await
+            no_store(next.run(request).await)
         }
         Err(reason) => render_reject(reason, policy.on_reject, &original_uri),
     }
@@ -280,7 +294,7 @@ pub async fn require_auth(
             request.extensions_mut().insert(SessionInfo {
                 session_id: auth.session_id,
             });
-            Ok(next.run(request).await)
+            Ok(no_store(next.run(request).await))
         }
         Err(RejectReason::StatusBlocked(MemberStatus::Pending)) => Err(AppError::Forbidden),
         Err(_) => Err(AppError::Unauthorized),
