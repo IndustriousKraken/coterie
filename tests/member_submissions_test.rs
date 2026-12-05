@@ -294,7 +294,7 @@ async fn script_title_is_escaped_in_admin_detail() {
 #[tokio::test]
 async fn attachment_authorization_is_enforced() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool).await;
+    let (state, _data) = common::scratch_state(pool).await;
     enable_submissions(&state).await;
     // Attachments live in the private root — the public `/uploads` route is
     // not mounted on it, so this is the only place the gated route looks.

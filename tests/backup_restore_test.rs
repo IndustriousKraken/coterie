@@ -23,7 +23,6 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use coterie::{
-    api::state::{AppState, MoneyLimiter},
     domain::{
         CreateMemberRequest, Event, EventType, EventVisibility, MemberStatus, Submission,
         SubmissionStatus, SubmissionVisibility, UpdateMemberRequest,
@@ -32,11 +31,11 @@ use coterie::{
     web::uploads::{save_uploaded_document, save_uploaded_file},
 };
 use sqlx::{Executor, SqlitePool};
-use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 mod common;
+use common::{state_on, TempDir};
 
 const PNG: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xDE, 0xAD];
 const PDF: &[u8] = b"%PDF-1.4 the paper";
@@ -48,28 +47,6 @@ fn repo_root() -> PathBuf {
 // ---------------------------------------------------------------------
 // Scaffolding
 // ---------------------------------------------------------------------
-
-/// A temp directory that removes itself, so a test run leaves nothing
-/// behind even when an assertion blows up mid-way.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("coterie-{tag}-{}", Uuid::new_v4()));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn on_path(binary: &str) -> bool {
     std::env::var_os("PATH")
@@ -511,22 +488,6 @@ async fn file_pool(db_path: &Path) -> SqlitePool {
         .await
         .expect("migrate");
     pool
-}
-
-/// `common::build_app_state` with the data dir pointed at a real
-/// directory, so uploads land where the scripts look for them.
-async fn state_on(pool: SqlitePool, data_dir: &Path) -> AppState {
-    let base = common::build_app_state(pool).await;
-    let mut settings = (*base.settings).clone();
-    settings.server.data_dir = data_dir.to_string_lossy().into_owned();
-    AppState::new(
-        base.service_context.clone(),
-        base.stripe.clone(),
-        base.billing_service.clone(),
-        Arc::new(settings),
-        base.bot_challenge_verifier.clone(),
-        MoneyLimiter(base.money_limiter.clone()),
-    )
 }
 
 fn get(uri: &str, session: &str) -> Request<Body> {

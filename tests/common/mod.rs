@@ -15,6 +15,7 @@
 
 #![allow(dead_code)]
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use coterie::{
@@ -36,6 +37,53 @@ use coterie::{
 };
 use sqlx::{Executor, SqlitePool};
 use uuid::Uuid;
+
+/// A temp directory that removes itself, so a test run leaves nothing
+/// behind even when an assertion blows up mid-way.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("coterie-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// [`build_app_state`] with the data dir pointed at `data_dir` instead of
+/// the shared `./data`. Any test that writes an upload must use this (or
+/// [`scratch_state`]): files written under `./data` outlive the run.
+pub async fn state_on(pool: SqlitePool, data_dir: &Path) -> AppState {
+    let base = build_app_state(pool).await;
+    let mut settings = (*base.settings).clone();
+    settings.server.data_dir = data_dir.to_string_lossy().into_owned();
+    AppState::new(
+        base.service_context.clone(),
+        base.stripe.clone(),
+        base.billing_service.clone(),
+        Arc::new(settings),
+        base.bot_challenge_verifier.clone(),
+        MoneyLimiter(base.money_limiter.clone()),
+    )
+}
+
+/// [`state_on`] a data dir of its own. Hold the returned guard for the
+/// length of the test; dropping it deletes everything the test uploaded.
+pub async fn scratch_state(pool: SqlitePool) -> (AppState, TempDir) {
+    let data = TempDir::new("data");
+    let state = state_on(pool, data.path()).await;
+    (state, data)
+}
 
 /// Fresh in-memory SQLite pool with all migrations applied and
 /// `PRAGMA foreign_keys = ON` enforced on every connection. Pool is

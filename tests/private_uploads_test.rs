@@ -26,7 +26,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod common;
-use common::{build_app_state, fresh_pool};
+use common::{fresh_pool, scratch_state};
 
 /// Smallest byte string `save_uploaded_file` accepts as a real PNG.
 const PNG: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xDE, 0xAD];
@@ -246,7 +246,7 @@ async fn assert_not_served_publicly(app: &Router, filename: &str, session: &str)
 #[tokio::test]
 async fn attachment_is_not_served_by_the_public_route() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool).await;
+    let (state, _data) = scratch_state(pool).await;
     let (owner, session) = make_session(&state, false).await;
     let (_, filename) = attachment_submission(&state, owner, SubmissionStatus::Submitted).await;
     let app = coterie::web::create_web_routes(state.clone());
@@ -258,7 +258,7 @@ async fn attachment_is_not_served_by_the_public_route() {
 #[tokio::test]
 async fn attachment_is_not_served_after_its_row_is_deleted() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool.clone()).await;
+    let (state, _data) = scratch_state(pool.clone()).await;
     let (owner, session) = make_session(&state, false).await;
     let (id, filename) = attachment_submission(&state, owner, SubmissionStatus::Withdrawn).await;
     let app = coterie::web::create_web_routes(state.clone());
@@ -277,7 +277,7 @@ async fn attachment_is_not_served_after_its_row_is_deleted() {
 #[tokio::test]
 async fn deleting_a_member_does_not_publish_their_attachment() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool.clone()).await;
+    let (state, _data) = scratch_state(pool.clone()).await;
     let (owner, _) = make_session(&state, false).await;
     let (_, other_session) = make_session(&state, false).await;
     let (id, filename) = attachment_submission(&state, owner, SubmissionStatus::Submitted).await;
@@ -308,7 +308,7 @@ async fn deleting_a_member_does_not_publish_their_attachment() {
 #[tokio::test]
 async fn gated_route_serves_the_attachment_to_owner_and_admin() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool).await;
+    let (state, _data) = scratch_state(pool).await;
     enable_submissions(&state).await;
     let (owner, owner_session) = make_session(&state, false).await;
     let (_, admin_session) = make_session(&state, true).await;
@@ -344,7 +344,7 @@ async fn gated_route_serves_the_attachment_to_owner_and_admin() {
 #[tokio::test]
 async fn public_event_image_is_still_served_anonymously() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool.clone()).await;
+    let (state, _data) = scratch_state(pool.clone()).await;
     let (_, filename) = event_with_image(&state, &pool, EventVisibility::Public).await;
     let app = coterie::web::create_web_routes(state.clone());
 
@@ -360,7 +360,7 @@ async fn public_event_image_is_still_served_anonymously() {
 #[tokio::test]
 async fn announcement_image_follows_its_public_flag() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool.clone()).await;
+    let (state, _data) = scratch_state(pool.clone()).await;
     let (_, session) = make_session(&state, false).await;
     let public = announcement_with_image(&state, true).await;
     let members_only = announcement_with_image(&state, false).await;
@@ -378,7 +378,7 @@ async fn announcement_image_follows_its_public_flag() {
 #[tokio::test]
 async fn public_route_makes_no_attachment_decision() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool.clone()).await;
+    let (state, _data) = scratch_state(pool.clone()).await;
     let (owner, _) = make_session(&state, false).await;
     let (_, filename) = event_with_image(&state, &pool, EventVisibility::Public).await;
 
@@ -423,7 +423,7 @@ async fn public_route_makes_no_attachment_decision() {
 #[tokio::test]
 async fn deleting_a_members_only_event_leaves_its_image_unreachable() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool.clone()).await;
+    let (state, _data) = scratch_state(pool.clone()).await;
     let (_, session) = make_session(&state, false).await;
     let (event, filename) = event_with_image(&state, &pool, EventVisibility::MembersOnly).await;
     let app = coterie::web::create_web_routes(state.clone());
@@ -449,7 +449,7 @@ async fn deleting_a_members_only_event_leaves_its_image_unreachable() {
 #[tokio::test]
 async fn flipping_visibility_changes_anonymous_reach_without_moving_files() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool.clone()).await;
+    let (state, _data) = scratch_state(pool.clone()).await;
     let (mut event, filename) = event_with_image(&state, &pool, EventVisibility::Public).await;
     let repo = SqliteEventRepository::new(pool.clone());
     let app = coterie::web::create_web_routes(state.clone());
@@ -483,7 +483,7 @@ async fn flipping_visibility_changes_anonymous_reach_without_moving_files() {
 #[tokio::test]
 async fn migration_moves_attachments_once_and_is_idempotent() {
     let pool = fresh_pool().await;
-    let state = build_app_state(pool.clone()).await;
+    let (state, _data) = scratch_state(pool.clone()).await;
     let (owner, _) = make_session(&state, false).await;
 
     // A pre-a49 world: the attachment sits in the public root and the row
