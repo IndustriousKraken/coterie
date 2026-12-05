@@ -17,13 +17,11 @@ use uuid::Uuid;
 use crate::{
     api::{middleware::bot_challenge::BotChallengeVerifier, state::MoneyLimiter},
     config::Settings,
-    email::EmailSender,
     error::{AppError, Result},
     repository::{EventRepository, EventSeriesRepository},
     service::{
         event_registration_service::{EventRegistrationService, RegistrationOutcome},
         series_enrollment_service::SeriesEnrollmentService,
-        settings_service::SettingsService,
     },
 };
 
@@ -86,6 +84,7 @@ pub struct PublicEventRegisterResponse {
             seat is confirmed for a free event", body = PublicEventRegisterResponse),
         (status = 400, description = "Invalid name or email, or the event is full"),
         (status = 403, description = "Bot-challenge verification failed (fail-closed)"),
+        (status = 415, description = "Body is neither `application/json` nor form-encoded"),
         (status = 404, description = "No publicly registerable event with this id — the same \
             response a members-only event and a nonexistent id both get"),
         (status = 429, description = "Rate limited (per-IP money limiter)"),
@@ -98,8 +97,6 @@ pub async fn register_for_event(
     State(bot_challenge_verifier): State<Arc<dyn BotChallengeVerifier>>,
     State(event_repo): State<Arc<dyn EventRepository>>,
     State(registration_service): State<Arc<EventRegistrationService>>,
-    State(email_sender): State<Arc<dyn EmailSender>>,
-    State(settings_service): State<Arc<SettingsService>>,
     axum::extract::Path(event_id): axum::extract::Path<Uuid>,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -144,24 +141,6 @@ pub async fn register_for_event(
     let outcome = registration_service
         .register_guest(&event, &request.name, &request.email)
         .await?;
-
-    // Free registrations are confirmed right here, so this is where their
-    // confirmation email goes out. A paid one is confirmed by the
-    // completion webhook, which sends it there — the seat and the email
-    // stay together in both cases.
-    if let RegistrationOutcome::Registered = outcome {
-        if !event.is_paid_for_guests() {
-            crate::service::billing_service::notifications::dispatch_guest_event_confirmation(
-                &email_sender,
-                &settings_service,
-                &request.email,
-                &request.name,
-                &event,
-                None,
-            )
-            .await;
-        }
-    }
 
     let (checkout_url, status, message) = match outcome {
         RegistrationOutcome::Checkout { url } => (
@@ -224,6 +203,7 @@ pub async fn register_for_event(
             enrollment is confirmed for a free class", body = PublicEventRegisterResponse),
         (status = 400, description = "Invalid name or email, or the class is full"),
         (status = 403, description = "Bot-challenge verification failed (fail-closed)"),
+        (status = 415, description = "Body is neither `application/json` nor form-encoded"),
         (status = 404, description = "No publicly enrollable class with this id"),
         (status = 429, description = "Rate limited (per-IP money limiter)"),
         (status = 503, description = "Payment processing not configured"),
@@ -318,23 +298,36 @@ pub async fn enroll_in_class(
     .into_response())
 }
 
-fn is_form_encoded(headers: &HeaderMap) -> bool {
+/// The request's media type, without parameters (`; charset=...`).
+fn media_type(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("application/x-www-form-urlencoded"))
+        .map(|ct| ct.split(';').next().unwrap_or_default().trim())
+}
+
+fn is_form_encoded(headers: &HeaderMap) -> bool {
+    media_type(headers)
+        .is_some_and(|mt| mt.eq_ignore_ascii_case("application/x-www-form-urlencoded"))
 }
 
 /// Parse the registration body as JSON or as a URL-encoded form. Two
 /// callers, one contract: the marketing site posts JSON cross-origin,
 /// and Coterie's own hosted page posts a plain `<form>` so it works
 /// without JavaScript.
+///
+/// JSON must be declared as `application/json`. That content type is what
+/// forces a browser to preflight a cross-origin `fetch`, which is where
+/// the CORS allowlist applies; JSON accepted under any other label
+/// (`text/plain`, or none) could be posted from any website unasked.
 fn parse_body<T: serde::de::DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Result<T> {
     if is_form_encoded(headers) {
         serde_urlencoded::from_bytes(body)
             .map_err(|e| AppError::BadRequest(format!("Invalid form body: {}", e)))
-    } else {
+    } else if media_type(headers).is_some_and(|mt| mt.eq_ignore_ascii_case("application/json")) {
         serde_json::from_slice(body)
             .map_err(|e| AppError::BadRequest(format!("Invalid JSON body: {}", e)))
+    } else {
+        Err(AppError::UnsupportedMediaType)
     }
 }

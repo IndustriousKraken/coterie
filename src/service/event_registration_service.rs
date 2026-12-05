@@ -24,7 +24,8 @@
 //! the same `register_attendance` upsert they used before paid events
 //! existed, with capacity still advisory. A free *guest* registration
 //! claims through the capacity guard first, because a public door with
-//! no capacity check is a roster nobody can trust.
+//! no capacity check is a roster nobody can trust, and sends its own
+//! confirmation email exactly once.
 
 use std::sync::Arc;
 
@@ -35,10 +36,16 @@ use crate::{
         AttendanceStatus, Attendee, Event, EventSeries, Member, MemberStatus, PaymentStatus,
         StripeRef, MAX_PAYMENT_CENTS,
     },
+    email::EmailSender,
     error::{AppError, Result},
     payments::StripeHandle,
     repository::{
-        EventRepository, EventSeriesRepository, PaymentRepository, SeriesEnrollmentRepository,
+        EventRepository, EventSeriesRepository, PaymentRepository, SeatClaim,
+        SeriesEnrollmentRepository,
+    },
+    service::{
+        billing_service::notifications::dispatch_guest_event_confirmation,
+        settings_service::SettingsService,
     },
 };
 
@@ -67,16 +74,21 @@ pub struct EventRegistrationService {
     /// Read `current()` per call so a portal key rotation reaches this
     /// path without a restart, same as every other money path.
     stripe_handle: Arc<StripeHandle>,
+    email_sender: Arc<dyn EmailSender>,
+    settings_service: Arc<SettingsService>,
     base_url: String,
 }
 
 impl EventRegistrationService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         event_repo: Arc<dyn EventRepository>,
         series_repo: Arc<dyn EventSeriesRepository>,
         enrollment_repo: Arc<dyn SeriesEnrollmentRepository>,
         payment_repo: Arc<dyn PaymentRepository>,
         stripe_handle: Arc<StripeHandle>,
+        email_sender: Arc<dyn EmailSender>,
+        settings_service: Arc<SettingsService>,
         base_url: String,
     ) -> Self {
         Self {
@@ -85,6 +97,8 @@ impl EventRegistrationService {
             enrollment_repo,
             payment_repo,
             stripe_handle,
+            email_sender,
+            settings_service,
             base_url,
         }
     }
@@ -185,41 +199,48 @@ impl EventRegistrationService {
     /// registration takes, with the capacity check kept because a free
     /// public door is exactly where seat-squatting shows up.
     ///
-    /// There is no payment row to deduplicate against here, so the
-    /// already-seated check plus the `UNIQUE(event_id, guest_email)`
-    /// constraint are what stop a double booking.
+    /// The confirmation email is sent from here, once, by the call that
+    /// seated the guest. A repeat submission for a seat that already
+    /// exists answers the same and mails nothing: the address is
+    /// unverified, so anything else would let a stranger send mail to it
+    /// at will, carrying a name of their choosing.
     async fn register_free_guest(
         &self,
         event: &Event,
         attendee: &Attendee,
     ) -> Result<RegistrationOutcome> {
-        // Re-submitting returns the existing seat rather than resetting
-        // it — claiming again would drop a confirmed seat back to
-        // `PendingPayment` and hand out a second confirmation.
-        if let Some(AttendanceStatus::Registered) = self
-            .event_repo
-            .attendance_status(event.id, attendee)
-            .await?
-        {
-            return Ok(RegistrationOutcome::Registered);
-        }
-
         // Claim (capacity-enforcing) then confirm. Two statements rather
-        // than one because the claim is what serializes the race; the
-        // upsert to `Registered` is what a41's free member path already
-        // does.
+        // than one because the claim is what serializes the race for the
+        // last seat; the conditional confirm is what picks one winner
+        // among calls racing for the same seat.
         //
         // ponytail: if the second call fails the row stays
         // `PendingPayment` with no payment and holds its seat until an
         // admin releases it from the roster — the same bounded, visible
         // ceiling as a41's unlinked claim. A compensating delete here
         // would be a second failure path to get wrong.
-        self.event_repo
+        let claim = self
+            .event_repo
             .claim_seat(event.id, attendee, event.max_attendees)
             .await?;
-        self.event_repo
-            .register_attendance(event.id, attendee)
-            .await?;
+        if claim == SeatClaim::Claimed
+            && self
+                .event_repo
+                .confirm_unpaid_seat(event.id, attendee)
+                .await?
+        {
+            if let Attendee::Guest { name, email } = attendee {
+                dispatch_guest_event_confirmation(
+                    &self.email_sender,
+                    &self.settings_service,
+                    email,
+                    name,
+                    event,
+                    None,
+                )
+                .await;
+            }
+        }
         Ok(RegistrationOutcome::Registered)
     }
 
@@ -277,9 +298,18 @@ impl EventRegistrationService {
         // Claim the seat FIRST. Race-safe and capacity-enforcing; a
         // full event returns BadRequest before any money is involved.
         // Guest and member claims contend for the same rows.
-        self.event_repo
+        //
+        // A seat that is already confirmed with no event fee behind it
+        // (registered while the event was free, or seated by a class
+        // pass) stays confirmed and is not charged for again.
+        if self
+            .event_repo
             .claim_seat(event.id, attendee, event.max_attendees)
-            .await?;
+            .await?
+            == SeatClaim::AlreadyRegistered
+        {
+            return Ok(RegistrationOutcome::Registered);
+        }
 
         let runtime = self.stripe_handle.current();
         let Some(stripe_client) = runtime.client.as_ref() else {

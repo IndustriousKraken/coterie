@@ -182,6 +182,14 @@ async fn build_harness() -> Harness {
         enrollment_repo.clone(),
         payment_repo.clone(),
         stripe_handle.clone(),
+        Arc::new(coterie::email::LogSender::new(
+            "test@example.com".to_string(),
+            "Test".to_string(),
+        )),
+        Arc::new(SettingsService::new(
+            pool.clone(),
+            Arc::new(SecretCrypto::new("test-secret-please-ignore")),
+        )),
         "http://localhost:3000".to_string(),
     );
 

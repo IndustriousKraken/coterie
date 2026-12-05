@@ -245,6 +245,8 @@ impl ServiceContext {
             series_enrollment_repo.clone(),
             payment_repo.clone(),
             stripe_handle.clone(),
+            email_sender.clone(),
+            settings_service.clone(),
             base_url.clone(),
         ));
 

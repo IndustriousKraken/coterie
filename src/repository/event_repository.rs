@@ -94,6 +94,15 @@ pub struct RosterEntry {
     pub amount_cents: Option<i64>,
 }
 
+/// What [`EventRepository::claim_seat`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatClaim {
+    /// The seat is now held as `PendingPayment` for this attendee.
+    Claimed,
+    /// The attendee already holds a confirmed seat. Nothing was written.
+    AlreadyRegistered,
+}
+
 #[async_trait]
 pub trait EventRepository: Send + Sync {
     async fn create(&self, event: Event) -> Result<Event>;
@@ -140,12 +149,25 @@ pub trait EventRepository: Send + Sync {
     ///
     /// Guest and member seats compete for the same capacity because they
     /// are rows in the same table and the count is row-based.
+    ///
+    /// On conflict with the attendee's own row: a cancelled or abandoned
+    /// row is re-claimed, taking the name given now. A `Registered` row
+    /// is never touched — the call returns
+    /// [`SeatClaim::AlreadyRegistered`], full event or not, so a repeat
+    /// claim cannot knock a confirmed seat back to `PendingPayment`.
     async fn claim_seat(
         &self,
         event_id: Uuid,
         attendee: &Attendee,
         max_attendees: Option<i32>,
-    ) -> Result<()>;
+    ) -> Result<SeatClaim>;
+
+    /// Promote this attendee's unpaid claim (`PendingPayment`, no payment
+    /// linked) to `Registered` — the confirm step of a free registration.
+    /// Conditional on the row still being that claim, so of two calls
+    /// racing on one claim exactly one returns true: the one that seated
+    /// the attendee.
+    async fn confirm_unpaid_seat(&self, event_id: Uuid, attendee: &Attendee) -> Result<bool>;
 
     /// Point a claimed seat at the payment that will pay for it.
     async fn link_payment(
@@ -780,7 +802,7 @@ impl EventRepository for SqliteEventRepository {
         event_id: Uuid,
         attendee: &Attendee,
         max_attendees: Option<i32>,
-    ) -> Result<()> {
+    ) -> Result<SeatClaim> {
         // One statement, so SQLite holds the write lock across the
         // count AND the insert: two members racing for the last seat
         // cannot both see "one left". An explicit BEGIN/COUNT/INSERT
@@ -801,7 +823,9 @@ impl EventRepository for SqliteEventRepository {
                     LEFT JOIN payments p ON p.id = a.payment_id \
                     WHERE a.event_id = ?2 AND {HELD_SEAT_PREDICATE}) < ?6 \
              ON CONFLICT DO UPDATE \
-             SET status = 'PendingPayment', registered_at = CURRENT_TIMESTAMP, payment_id = NULL",
+             SET status = 'PendingPayment', registered_at = CURRENT_TIMESTAMP, payment_id = NULL, \
+                 guest_name = excluded.guest_name \
+             WHERE event_attendance.status <> 'Registered'",
         );
         let res = sqlx::query(&sql)
             .bind(Uuid::new_v4().to_string())
@@ -814,12 +838,31 @@ impl EventRepository for SqliteEventRepository {
             .await
             .map_err(AppError::Database)?;
 
-        if res.rows_affected() == 0 {
-            return Err(AppError::BadRequest(
-                "This event is full — no seats are available".to_string(),
-            ));
+        if res.rows_affected() > 0 {
+            return Ok(SeatClaim::Claimed);
         }
-        Ok(())
+        if self.attendance_status(event_id, attendee).await? == Some(AttendanceStatus::Registered) {
+            return Ok(SeatClaim::AlreadyRegistered);
+        }
+        Err(AppError::BadRequest(
+            "This event is full — no seats are available".to_string(),
+        ))
+    }
+
+    async fn confirm_unpaid_seat(&self, event_id: Uuid, attendee: &Attendee) -> Result<bool> {
+        let sql = format!(
+            "UPDATE event_attendance SET status = 'Registered' \
+             WHERE event_id = ? AND {ATTENDEE_MATCH} \
+               AND status = 'PendingPayment' AND payment_id IS NULL",
+        );
+        let res = sqlx::query(&sql)
+            .bind(event_id.to_string())
+            .bind(attendee.member_id().map(|id| id.to_string()))
+            .bind(attendee.guest_email())
+            .execute(&self.pool)
+            .await
+            .map_err(AppError::Database)?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn link_payment(

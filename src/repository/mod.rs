@@ -20,7 +20,7 @@ pub mod submission_repository;
 pub use announcement_repository::{AnnouncementRepository, SqliteAnnouncementRepository};
 pub use basic_type_repository::{BasicTypeRepository, SqliteBasicTypeRepository};
 pub use donation_repository::{DonationCampaignRepository, SqliteDonationCampaignRepository};
-pub use event_repository::{EventRepository, RosterEntry, SqliteEventRepository};
+pub use event_repository::{EventRepository, RosterEntry, SeatClaim, SqliteEventRepository};
 pub use event_series_repository::{EventSeriesRepository, SqliteEventSeriesRepository};
 pub use expense_account_repository::{ExpenseAccountRepository, SqliteExpenseAccountRepository};
 pub use expense_category_repository::{ExpenseCategoryRepository, SqliteExpenseCategoryRepository};

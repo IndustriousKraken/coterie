@@ -1006,6 +1006,14 @@ mod tests {
                 pool.clone(),
             )),
             Arc::new(crate::payments::StripeHandle::preloaded(None, None)),
+            Arc::new(crate::email::LogSender::new(
+                "test@example.com".to_string(),
+                "Test".to_string(),
+            )),
+            Arc::new(crate::service::settings_service::SettingsService::new(
+                pool.clone(),
+                Arc::new(crate::auth::SecretCrypto::new("test-secret-please-ignore")),
+            )),
             "http://localhost:3000".to_string(),
         ));
 

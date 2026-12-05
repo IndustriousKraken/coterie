@@ -24,7 +24,7 @@ use coterie::{
         WebhookDispatcher,
     },
     repository::{
-        EventRepository, MemberRepository, PaymentRepository, SqliteEventRepository,
+        EventRepository, MemberRepository, PaymentRepository, SeatClaim, SqliteEventRepository,
         SqliteMemberRepository, SqlitePaymentRepository, SqliteSavedCardRepository,
         SqliteScheduledPaymentRepository,
     },
@@ -148,8 +148,8 @@ async fn build_harness() -> Harness {
         member_repo.clone(),
         event_repo.clone(),
         mt_service,
-        settings,
-        email_sender,
+        settings.clone(),
+        email_sender.clone(),
         integrations.clone(),
         stripe_handle.clone(),
         "http://localhost:3000".to_string(),
@@ -181,6 +181,8 @@ async fn build_harness() -> Harness {
         enrollment_repo.clone(),
         payment_repo.clone(),
         stripe_handle,
+        email_sender,
+        settings,
         "http://localhost:3000".to_string(),
     ));
 
@@ -1335,24 +1337,10 @@ async fn free_guest_confirmation_carries_no_receipt() {
     let creator = h.active_member("creator").await;
     let event = h.guest_event(creator.id, 0, 0, None).await;
 
-    // The free path is confirmed by the public handler, which is what
-    // sends the email; here we call the same dispatch the handler does.
     h.registration
         .register_guest(&event, GUEST.0, GUEST.1)
         .await
         .unwrap();
-    coterie::service::billing_service::notifications::dispatch_guest_event_confirmation(
-        &(h.emails.clone() as Arc<dyn coterie::email::EmailSender>),
-        &coterie::service::settings_service::SettingsService::new(
-            h.pool.clone(),
-            Arc::new(SecretCrypto::new("test-secret-please-ignore")),
-        ),
-        GUEST.1,
-        GUEST.0,
-        &event,
-        None,
-    )
-    .await;
 
     let emails = h.emails.all().await;
     let confirmation = emails.iter().find(|m| m.to == GUEST.1).expect("email sent");
@@ -1874,4 +1862,187 @@ async fn releasing_a_seat_refuses_when_the_attendee_already_paid() {
         None,
         "a seat nobody paid for is still released",
     );
+}
+
+// ---------------------------------------------------------------------
+// A confirmed seat is never handed back to the checkout queue
+// ---------------------------------------------------------------------
+
+impl Harness {
+    fn guest_checkouts(&self) -> usize {
+        self.fake.count_where(|c| {
+            matches!(
+                c,
+                coterie::payments::fake_gateway::FakeCall::CreateCheckoutSession(_)
+            )
+        })
+    }
+}
+
+fn guest() -> Attendee {
+    Attendee::Guest {
+        name: GUEST.0.to_string(),
+        email: GUEST.1.to_string(),
+    }
+}
+
+// The admin comp path: a `Waived` event-fee payment linked to the seat.
+#[tokio::test]
+async fn a_comped_guest_seat_survives_a_public_registration_for_that_email() {
+    let h = build_harness().await;
+    let creator = h.active_member("creator").await;
+    let event = h.guest_event(creator.id, 0, 3000, None).await;
+
+    let payment = h
+        .payment_service
+        .record_manual(
+            RecordManualPaymentInput {
+                payer: guest().as_payer(),
+                amount_cents: 0,
+                kind: PaymentKind::EventFee { event_id: event.id },
+                description: "Event registration — Lockpicking 101".to_string(),
+                payment_method: PaymentMethod::Waived,
+                membership_type_slug: None,
+                actor_id: creator.id,
+            },
+            &h.billing,
+        )
+        .await
+        .unwrap();
+    h.event_repo
+        .register_attendance(event.id, &guest())
+        .await
+        .unwrap();
+    h.event_repo
+        .link_payment(event.id, &guest(), payment.id)
+        .await
+        .unwrap();
+
+    h.registration
+        .register_guest(&event, "Somebody Else", GUEST.1)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.guest_status(event.id, GUEST.1).await,
+        Some(AttendanceStatus::Registered),
+    );
+}
+
+// A seat confirmed with no event-fee payment behind it — registered while
+// the event was free, before a guest price was set.
+#[tokio::test]
+async fn a_seat_confirmed_without_a_payment_survives_a_public_registration() {
+    let h = build_harness().await;
+    let creator = h.active_member("creator").await;
+    let mut event = h.guest_event(creator.id, 0, 0, None).await;
+    h.registration
+        .register_guest(&event, GUEST.0, GUEST.1)
+        .await
+        .unwrap();
+
+    event.guest_price_cents = 3000;
+    let event = h.event_repo.update(event.id, event.clone()).await.unwrap();
+
+    let outcome = h
+        .registration
+        .register_guest(&event, "Somebody Else", GUEST.1)
+        .await
+        .unwrap();
+    assert_eq!(outcome, RegistrationOutcome::Registered);
+    assert_eq!(
+        h.guest_status(event.id, GUEST.1).await,
+        Some(AttendanceStatus::Registered),
+        "a confirmed seat must not drop back to PendingPayment",
+    );
+    assert_eq!(h.guest_checkouts(), 0, "nothing is charged for a held seat");
+    assert_eq!(h.payment_count().await, 0);
+}
+
+#[tokio::test]
+async fn claiming_a_registered_seat_leaves_it_registered() {
+    let h = build_harness().await;
+    let creator = h.active_member("creator").await;
+    let event = h.guest_event(creator.id, 0, 3000, Some(1)).await;
+    h.event_repo
+        .register_attendance(event.id, &guest())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        h.event_repo
+            .claim_seat(event.id, &guest(), event.max_attendees)
+            .await
+            .unwrap(),
+        SeatClaim::AlreadyRegistered,
+    );
+    assert_eq!(
+        h.guest_status(event.id, GUEST.1).await,
+        Some(AttendanceStatus::Registered),
+    );
+
+    // A cancelled seat is still re-claimable, under the name given now.
+    h.event_repo
+        .cancel_attendance(event.id, &guest())
+        .await
+        .unwrap();
+    let renamed = Attendee::Guest {
+        name: "Ada King".to_string(),
+        email: GUEST.1.to_string(),
+    };
+    assert_eq!(
+        h.event_repo
+            .claim_seat(event.id, &renamed, event.max_attendees)
+            .await
+            .unwrap(),
+        SeatClaim::Claimed,
+    );
+    let roster = h.event_repo.roster(event.id).await.unwrap();
+    assert_eq!(roster.len(), 1);
+    assert_eq!(roster[0].name, "Ada King");
+    assert_eq!(roster[0].status, AttendanceStatus::PendingPayment);
+}
+
+// ---------------------------------------------------------------------
+// The free confirmation goes out once, when the seat is created
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_repeat_free_registration_sends_no_second_confirmation() {
+    let h = build_harness().await;
+    h.configure_email().await;
+    let creator = h.active_member("creator").await;
+    let event = h.guest_event(creator.id, 0, 0, None).await;
+
+    h.registration
+        .register_guest(&event, GUEST.0, GUEST.1)
+        .await
+        .unwrap();
+    let first: Vec<_> = h
+        .emails
+        .all()
+        .await
+        .into_iter()
+        .filter(|m| m.to == GUEST.1)
+        .collect();
+    assert_eq!(first.len(), 1, "the new seat is confirmed by email");
+    assert!(first[0].text_body.contains(GUEST.0));
+
+    for _ in 0..3 {
+        assert_eq!(
+            h.registration
+                .register_guest(&event, "Text Chosen By Somebody Else", GUEST.1)
+                .await
+                .unwrap(),
+            RegistrationOutcome::Registered,
+        );
+    }
+    let all: Vec<_> = h
+        .emails
+        .all()
+        .await
+        .into_iter()
+        .filter(|m| m.to == GUEST.1)
+        .collect();
+    assert_eq!(all.len(), 1, "a repeat submission mails nothing");
+    assert!(!all[0].text_body.contains("Somebody Else"));
 }
