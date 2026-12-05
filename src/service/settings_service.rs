@@ -11,6 +11,7 @@ use crate::{
     auth::SecretCrypto,
     domain::{AppSetting, SettingType, SettingsCategory, UpdateSettingRequest},
     error::{AppError, Result},
+    service::audit_service::MIN_RETENTION_DAYS,
 };
 
 /// Process-wide cache of the `submissions.enabled` toggle.
@@ -275,6 +276,42 @@ pub fn is_http_url_or_empty(value: &str) -> bool {
     value.is_empty() || value.starts_with("http://") || value.starts_with("https://")
 }
 
+pub const AUDIT_RETENTION_DAYS: &str = "audit.retention_days";
+
+fn validate_typed_value(key: &str, value_type: &SettingType, value: &str) -> Result<()> {
+    match value_type {
+        SettingType::String => {}
+        SettingType::Number => {
+            let number: i64 = value
+                .parse()
+                .map_err(|_| AppError::BadRequest(format!("'{}' must be a whole number", key)))?;
+            if key == AUDIT_RETENTION_DAYS && number < MIN_RETENTION_DAYS {
+                return Err(AppError::BadRequest(format!(
+                    "'{}' must be at least {} days",
+                    key, MIN_RETENTION_DAYS
+                )));
+            }
+        }
+        SettingType::Boolean => {
+            if value != "true" && value != "false" {
+                return Err(AppError::BadRequest(format!(
+                    "'{}' must be true or false",
+                    key
+                )));
+            }
+        }
+        SettingType::Json => {
+            if serde_json::from_str::<serde_json::Value>(value).is_err() {
+                return Err(AppError::BadRequest(format!(
+                    "'{}' must be valid JSON",
+                    key
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn same_controller(a: &str, b: &str) -> bool {
     a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
 }
@@ -399,6 +436,13 @@ impl SettingsService {
         Ok(categories)
     }
 
+    /// Update one setting through the audited path.
+    ///
+    /// The value must fit the row's `value_type` — a number parses as an
+    /// integer, a boolean is exactly `true` or `false`, JSON parses —
+    /// and `audit.retention_days` may not go below
+    /// [`MIN_RETENTION_DAYS`]. A refused value fails with `BadRequest`
+    /// and leaves the stored one untouched.
     pub async fn update_setting(
         &self,
         key: &str,
@@ -424,6 +468,7 @@ impl SettingsService {
 
         // Get the current setting first
         let current = self.get_setting(key).await?;
+        validate_typed_value(key, &current.value_type, &request.value)?;
 
         // Sensitive settings are encrypted at rest (e.g.
         // `bot_challenge.secret_key` saved from the generic settings page)

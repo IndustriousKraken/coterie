@@ -12,6 +12,7 @@ use crate::{
     api::middleware::auth::{CurrentUser, SessionInfo},
     auth::CsrfService,
     domain::{AppSetting, UpdateSettingRequest},
+    error::AppError,
     service::{audit_service::AuditService, settings_service::SettingsService},
     web::templates::{BaseContext, HtmlTemplate},
 };
@@ -180,6 +181,26 @@ pub async fn admin_update_setting(
     // shows "was X, now Y". Sensitive settings get [REDACTED] on both
     // sides — we don't want SMTP passwords or similar in the log.
     let prior = settings_service.get_setting(&form.setting_key).await.ok();
+
+    // This page saves only what it shows. Every other key belongs to a
+    // dedicated page (email, Discord, Stripe, UniFi, notifications) with
+    // validation of its own, or to no page at all.
+    let editable_here = prior.as_ref().is_some_and(|s| {
+        RENDERED_CATEGORIES
+            .iter()
+            .any(|(name, _, _)| *name == s.category)
+    });
+    if !editable_here {
+        return admin_settings_page_inner(
+            &settings_service,
+            &csrf_service,
+            &current_user,
+            &session_info,
+            None,
+            Some("That setting can't be changed from this page.".to_string()),
+        )
+        .await;
+    }
     let is_sensitive = prior.as_ref().map(|s| s.is_sensitive).unwrap_or(false);
     let old_value: String = if is_sensitive {
         "[REDACTED]".to_string()
@@ -233,6 +254,17 @@ pub async fn admin_update_setting(
             )
             .await
         }
+        Err(AppError::BadRequest(message)) => {
+            admin_settings_page_inner(
+                &settings_service,
+                &csrf_service,
+                &current_user,
+                &session_info,
+                None,
+                Some(message),
+            )
+            .await
+        }
         Err(e) => {
             tracing::error!("Failed to update setting {}: {:?}", form.setting_key, e);
             admin_settings_page_inner(
@@ -252,6 +284,55 @@ pub async fn admin_update_setting(
 // Helper Functions
 // =============================================================================
 
+/// The categories this page renders and saves, in display order, as
+/// (category, heading, description). A setting in any other category is
+/// neither shown here nor accepted by `admin_update_setting`.
+const RENDERED_CATEGORIES: &[(&str, &str, &str)] = &[
+    (
+        "organization",
+        "Organization",
+        "Basic organization information",
+    ),
+    (
+        "membership",
+        "Membership",
+        "Membership approval and duration settings",
+    ),
+    ("payment", "Payment", "Payment amounts and timing"),
+    (
+        "features",
+        "Features",
+        "Enable or disable application features",
+    ),
+    (
+        "integrations",
+        "Integrations",
+        "Third-party service connections",
+    ),
+    ("audit", "Audit", "Audit log retention"),
+    ("auth", "Authentication", "Login policy and access controls"),
+    (
+        "submissions",
+        "Submissions",
+        "Member proposal submissions (talk/session call-for-sessions)",
+    ),
+    (
+        "updates",
+        "Updates",
+        "Update notifications. Enabling the check contacts the public GitHub releases API.",
+    ),
+    (
+        "bot_challenge",
+        "Bot Challenge",
+        "Captcha on public signup/donate. Set provider to turnstile and add the secret key to enable.",
+    ),
+    (
+        "public_site",
+        "Public Site",
+        "Companion website that renders your public events and announcements. Coterie POSTs a signed, content-free change notification to the endpoint so the site can re-read what changed. Leave the endpoint empty to send nothing. This does not replace the site's own periodic polling.",
+    ),
+];
+
 async fn fetch_settings_by_category(
     settings_service: &SettingsService,
 ) -> Vec<SettingsCategoryInfo> {
@@ -260,55 +341,9 @@ async fn fetch_settings_by_category(
         .await
         .unwrap_or_default();
 
-    let category_meta = [
-        (
-            "organization",
-            "Organization",
-            "Basic organization information",
-        ),
-        (
-            "membership",
-            "Membership",
-            "Membership approval and duration settings",
-        ),
-        ("payment", "Payment", "Payment amounts and timing"),
-        (
-            "features",
-            "Features",
-            "Enable or disable application features",
-        ),
-        (
-            "integrations",
-            "Integrations",
-            "Third-party service connections",
-        ),
-        ("audit", "Audit", "Audit log retention"),
-        ("auth", "Authentication", "Login policy and access controls"),
-        (
-            "submissions",
-            "Submissions",
-            "Member proposal submissions (talk/session call-for-sessions)",
-        ),
-        (
-            "updates",
-            "Updates",
-            "Update notifications. Enabling the check contacts the public GitHub releases API.",
-        ),
-        (
-            "bot_challenge",
-            "Bot Challenge",
-            "Captcha on public signup/donate. Set provider to turnstile and add the secret key to enable.",
-        ),
-        (
-            "public_site",
-            "Public Site",
-            "Companion website that renders your public events and announcements. Coterie POSTs a signed, content-free change notification to the endpoint so the site can re-read what changed. Leave the endpoint empty to send nothing. This does not replace the site's own periodic polling.",
-        ),
-    ];
-
     let mut result = Vec::new();
 
-    for (name, display_name, description) in category_meta {
+    for &(name, display_name, description) in RENDERED_CATEGORIES {
         if let Some(category) = all_categories.iter().find(|c| c.name == name) {
             let settings: Vec<SettingInfo> = category
                 .settings

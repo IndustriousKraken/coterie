@@ -11,6 +11,10 @@ use uuid::Uuid;
 
 use crate::error::Result;
 
+/// The shortest audit-log retention window, in days. The settings write
+/// refuses anything below it and the prune clamps to it.
+pub const MIN_RETENTION_DAYS: i64 = 30;
+
 pub struct AuditService {
     pool: SqlitePool,
 }
@@ -95,8 +99,12 @@ impl AuditService {
     /// Delete audit entries older than `retention_days`. Returns the
     /// number of rows removed. Intended to be called periodically by
     /// a background task.
+    ///
+    /// The window is clamped to [`MIN_RETENTION_DAYS`]..=3650 whatever
+    /// is asked for, so no stored setting can make one prune erase
+    /// recent history.
     pub async fn prune_older_than(&self, retention_days: i64) -> Result<u64> {
-        let days = retention_days.clamp(1, 3650); // refuse both absurdly short and absurdly long
+        let days = retention_days.clamp(MIN_RETENTION_DAYS, 3650);
         let result = sqlx::query(
             "DELETE FROM audit_logs WHERE created_at < datetime('now', '-' || ? || ' days')",
         )
@@ -186,20 +194,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prune_older_than_clamps_below_one_day() {
+    async fn prune_older_than_never_reaches_inside_the_minimum_window() {
         let pool = fresh_pool().await;
         insert_row(&pool).await;
+        for (age_days, id) in [(29, "recent"), (31, "old")] {
+            sqlx::query(
+                "INSERT INTO audit_logs (id, action, entity_type, entity_id, created_at) \
+                 VALUES (?, 'test.action', 'test', 'test-entity', \
+                         datetime('now', '-' || ? || ' days'))",
+            )
+            .bind(id)
+            .bind(age_days)
+            .execute(&pool)
+            .await
+            .expect("insert aged audit row");
+        }
         let svc = AuditService::new(pool.clone());
 
-        let removed = svc.prune_older_than(0).await.expect("prune returns Ok");
-        assert_eq!(
-            removed, 0,
-            "clamp must lift 0 to 1 day so today's row is not deleted"
-        );
+        for requested in [0, 1] {
+            let removed = svc
+                .prune_older_than(requested)
+                .await
+                .expect("prune returns Ok");
+            assert!(removed <= 1, "only the row past the minimum window may go");
+        }
         assert_eq!(
             count_rows(&pool).await,
-            1,
-            "row inserted now must NOT be wiped"
+            2,
+            "rows younger than the minimum window must NOT be wiped"
         );
     }
 
