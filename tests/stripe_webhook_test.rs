@@ -1914,6 +1914,48 @@ async fn expired_session_for_unknown_session_is_noop() {
     );
 }
 
+// Stripe does not order deliveries: a failure or expiry report that
+// arrives after the payment settled must leave the Completed row alone.
+#[tokio::test]
+async fn late_failure_and_expiry_reports_leave_a_completed_payment_alone() {
+    let h = build_harness().await;
+    let member_id = insert_member(&h.pool, Some("cus_late"), BillingMode::Manual).await;
+
+    let completed = |external_id: StripeRef| Payment {
+        id: Uuid::new_v4(),
+        payer: Payer::Member(member_id),
+        amount_cents: 50_00,
+        currency: "USD".to_string(),
+        status: PaymentStatus::Completed,
+        payment_method: PaymentMethod::Stripe,
+        external_id: Some(external_id),
+        description: "Dues".to_string(),
+        kind: PaymentKind::Membership,
+        paid_at: Some(Utc::now()),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+
+    let by_intent = completed(StripeRef::PaymentIntent("pi_settled".to_string()));
+    let by_session = completed(StripeRef::CheckoutSession("cs_settled".to_string()));
+    let (intent_row, session_row) = (by_intent.id, by_session.id);
+    insert_pending_payment(&h.pool, by_intent).await;
+    insert_pending_payment(&h.pool, by_session).await;
+
+    h.dispatcher
+        .dispatch_failed_payment("pi_settled".to_string())
+        .await
+        .expect("dispatch ok");
+    assert_eq!(payment_status(&h.pool, intent_row).await, "Completed");
+
+    let session = build_checkout_session("cs_settled", None, json!({}), 5000);
+    h.dispatcher
+        .dispatch_expired_session(session)
+        .await
+        .expect("dispatch ok");
+    assert_eq!(payment_status(&h.pool, session_row).await, "Completed");
+}
+
 // ---------------------------------------------------------------------
 // 9. customer.subscription.updated: refreshes the member's stored
 //    subscription id; unknown customer is a silent no-op.

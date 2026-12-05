@@ -1,8 +1,7 @@
-use chrono::Utc;
 use uuid::Uuid;
 
 use crate::{
-    domain::{PaymentKind, PaymentStatus},
+    domain::PaymentKind,
     error::{AppError, Result},
     service::billing_service::BillingService,
 };
@@ -10,18 +9,24 @@ use crate::{
 use super::WebhookDispatcher;
 
 impl WebhookDispatcher {
+    /// Stripe does not order deliveries, so a failure report can arrive
+    /// after the payment it describes was retried and settled. Only a
+    /// row still `Pending` is failed.
     pub(super) async fn handle_failed_payment(&self, stripe_payment_id: String) -> Result<()> {
-        if let Some(mut payment) = self
+        if let Some(payment) = self
             .payment_repo
             .find_by_stripe_id(&stripe_payment_id)
             .await?
         {
-            payment.status = PaymentStatus::Failed;
-            payment.updated_at = Utc::now();
-
-            self.payment_repo.update(payment.id, payment).await?;
-
-            tracing::warn!("Payment failed: {}", stripe_payment_id);
+            if self.payment_repo.fail_pending_payment(payment.id).await? {
+                tracing::warn!("Payment failed: {}", stripe_payment_id);
+            } else {
+                tracing::info!(
+                    "Ignoring failure report for {}: payment {} is no longer pending",
+                    stripe_payment_id,
+                    payment.id,
+                );
+            }
         }
 
         Ok(())
