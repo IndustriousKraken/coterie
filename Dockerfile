@@ -26,6 +26,11 @@
 # ---------------------------------------------------------------------
 FROM alpine:3.20 AS css-builder
 ARG TAILWIND_VERSION=3.4.17
+# SHA-256 of the v3.4.17 binaries, from the sha256sums.txt published with
+# that release. Change them together with TAILWIND_VERSION (and the
+# copies in the Makefile).
+ARG TAILWIND_SHA256_AMD64=7d24f7fa191d2193b78cd5f5a42a6093e14409521908529f42d80b11fde1f1d4
+ARG TAILWIND_SHA256_ARM64=69b1378b8133192d7d2feb12a116fa12d035594f58db3eff215879e4ad8cf39b
 ARG TARGETARCH
 
 RUN apk add --no-cache curl ca-certificates
@@ -34,12 +39,13 @@ RUN apk add --no-cache curl ca-certificates
 # linux/amd64 → linux-x64; linux/arm64 → linux-arm64.
 RUN set -eux; \
     case "$TARGETARCH" in \
-        amd64) TW_ARCH=linux-x64 ;; \
-        arm64) TW_ARCH=linux-arm64 ;; \
+        amd64) TW_ARCH=linux-x64; TW_SHA256="$TAILWIND_SHA256_AMD64" ;; \
+        arm64) TW_ARCH=linux-arm64; TW_SHA256="$TAILWIND_SHA256_ARM64" ;; \
         *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     curl -fsSL -o /usr/local/bin/tailwindcss \
         "https://github.com/tailwindlabs/tailwindcss/releases/download/v${TAILWIND_VERSION}/tailwindcss-${TW_ARCH}"; \
+    echo "${TW_SHA256}  /usr/local/bin/tailwindcss" | sha256sum -c -; \
     chmod +x /usr/local/bin/tailwindcss
 
 WORKDIR /work
@@ -73,7 +79,7 @@ RUN mkdir -p src src/bin \
     && echo "fn main() {}" > src/main.rs \
     && echo "" > src/lib.rs \
     && echo "fn main() {}" > src/bin/seed.rs \
-    && cargo build --release --bin coterie \
+    && cargo build --release --locked --bin coterie \
     && rm -rf src
 
 # --- Real build ---
@@ -82,7 +88,7 @@ COPY migrations ./migrations
 COPY templates ./templates
 # Touch entrypoints so cargo doesn't think they're stale-but-cached
 RUN touch src/main.rs src/lib.rs src/bin/seed.rs \
-    && cargo build --release --bin coterie
+    && cargo build --release --locked --bin coterie
 
 # ---------------------------------------------------------------------
 # Stage 3: Runtime

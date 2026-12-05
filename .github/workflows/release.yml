@@ -43,16 +43,26 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.ref }}
           fetch-depth: 0  # so we can compute commit count / changelog if needed
 
+      # The tag reaches every script below through the environment, never
+      # by `${{ }}` substitution into the script text: a tag name may
+      # contain `$( )`, `;` and quotes, and substituted text is executed.
+      # It is also refused here unless it looks like a version tag.
       - name: Determine version
         id: version
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF##*/}"
           fi
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+          if [[ ! "$TAG" =~ ^v[0-9A-Za-z.-]+$ ]]; then
+            echo "::error::Refusing to build: the tag is not of the form v[0-9A-Za-z.-]+"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Determine prerelease flag
         id: prerelease
@@ -61,8 +71,9 @@ jobs:
         # `prerelease: true` so `/releases/latest` only returns safe
         # versions. This lets the provisioning wizard default to the
         # latest stable without surprising operators with dev tags.
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
           if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "prerelease=false" >> $GITHUB_OUTPUT
           else
@@ -101,7 +112,10 @@ jobs:
       - name: Run tests
         # Debug (not --release): far faster to compile, same correctness
         # signal. The shipped binaries are still built optimized below.
-        run: cargo test --features test-utils
+        # --locked here as well as on the builds: an unlocked first cargo
+        # run would rewrite Cargo.lock on the runner, and the builds'
+        # --locked would then pass against that file, not the committed one.
+        run: cargo test --locked --features test-utils
         # Tests gate the release. If anything fails here, no
         # tarball is uploaded and the tag still exists but has
         # no asset attached — operator can decide whether to fix
@@ -117,7 +131,7 @@ jobs:
           COTERIE_VERSION: ${{ steps.version.outputs.tag }}
           COTERIE_GIT_SHA: ${{ steps.version.outputs.sha }}
         run: |
-          cargo build --release \
+          cargo build --release --locked \
             --target x86_64-unknown-linux-musl \
             --bins
         # `--bins` builds every binary target (coterie + seed).
@@ -127,13 +141,16 @@ jobs:
 
       - name: Build coterie-provision (musl-static)
         run: |
-          cargo build --release \
+          cargo build --release --locked \
             --target x86_64-unknown-linux-musl \
             -p coterie-provision
 
       - name: Stage release artifacts
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          SHA: ${{ steps.version.outputs.sha }}
         run: |
-          STAGE="coterie-${{ steps.version.outputs.tag }}-x86_64-linux-musl"
+          STAGE="coterie-$TAG-x86_64-linux-musl"
           mkdir -p "dist/$STAGE"
           cp target/x86_64-unknown-linux-musl/release/coterie "dist/$STAGE/"
           cp target/x86_64-unknown-linux-musl/release/seed "dist/$STAGE/"
@@ -149,15 +166,15 @@ jobs:
           # only, but ship them for parity with the staging deploy).
           [ -d config ] && cp -r config "dist/$STAGE/" || true
           [ -d templates ] && cp -r templates "dist/$STAGE/" || true
-          echo "${{ steps.version.outputs.tag }}" > "dist/$STAGE/VERSION"
-          echo "${{ steps.version.outputs.sha }}" >> "dist/$STAGE/VERSION"
+          echo "$TAG" > "dist/$STAGE/VERSION"
+          echo "$SHA" >> "dist/$STAGE/VERSION"
           (cd dist && tar czf "$STAGE.tar.gz" "$STAGE")
           (cd dist && sha256sum "$STAGE.tar.gz" > "$STAGE.tar.gz.sha256")
 
           # Stage coterie-provision as its own tarball so the bash
           # bootstrap can fetch just that binary without pulling down
           # the full Coterie release.
-          PROVISION_STAGE="coterie-provision-${{ steps.version.outputs.tag }}-x86_64-unknown-linux-musl"
+          PROVISION_STAGE="coterie-provision-$TAG-x86_64-unknown-linux-musl"
           mkdir -p "dist/$PROVISION_STAGE"
           cp target/x86_64-unknown-linux-musl/release/coterie-provision "dist/$PROVISION_STAGE/"
           (cd dist && tar czf "$PROVISION_STAGE.tar.gz" -C "$PROVISION_STAGE" coterie-provision)
@@ -172,8 +189,9 @@ jobs:
         # matching section (or no CHANGELOG.md), the file is left empty
         # and `generate_release_notes` below supplies the body — so a
         # release body is never empty.
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
           : > release-body.md
           if [ -f CHANGELOG.md ]; then
             awk -v tag="$TAG" '
