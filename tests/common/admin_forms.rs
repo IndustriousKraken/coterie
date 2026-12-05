@@ -234,6 +234,23 @@ impl Harness {
         .await
     }
 
+    /// An ordinary urlencoded form post as the admin, the CSRF token in
+    /// the body — what the settings pages' plain forms send.
+    pub async fn post_urlencoded(&self, uri: &str, fields: &[(&str, &str)]) -> Response {
+        let body = serde_urlencoded::to_string(with_csrf(&self.admin, fields)).unwrap();
+        self.send(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::COOKIE, format!("session={}", self.admin.session))
+                .header(header::ACCEPT, "text/html,application/xhtml+xml")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+    }
+
     /// An HTMX post of a urlencoded form — what the publish / delete
     /// controls send.
     pub async fn hx_post_urlencoded(&self, uri: &str, body: &str) -> Response {

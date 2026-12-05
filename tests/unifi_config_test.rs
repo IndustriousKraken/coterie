@@ -55,7 +55,7 @@ async fn blank_password_keeps_existing_nonempty_replaces() {
     // still updating the non-secret fields.
     svc.update_unifi_config(
         UpdateUnifiConfig {
-            controller_url: "https://changed.example".into(),
+            site_id: "changed".into(),
             password: None,
             ..base_update(None)
         },
@@ -66,10 +66,7 @@ async fn blank_password_keeps_existing_nonempty_replaces() {
 
     let cfg = svc.get_unifi_config().await.unwrap();
     assert_eq!(cfg.password, "first-pw", "blank password must keep stored");
-    assert_eq!(
-        cfg.controller_url, "https://changed.example",
-        "non-secret fields still update"
-    );
+    assert_eq!(cfg.site_id, "changed", "non-secret fields still update");
 
     // A save with Some(nonempty) must REPLACE.
     svc.update_unifi_config(base_update(Some("second-pw".into())), actor)

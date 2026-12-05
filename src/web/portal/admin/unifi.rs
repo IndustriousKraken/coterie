@@ -18,6 +18,7 @@ use serde::Deserialize;
 use crate::{
     api::middleware::auth::{CurrentUser, SessionInfo},
     auth::CsrfService,
+    error::AppError,
     integrations::unifi,
     service::{
         audit_service::AuditService,
@@ -220,6 +221,17 @@ pub async fn update_unifi_settings(
             )
             .await
         }
+        Err(AppError::BadRequest(message)) => {
+            render_page(
+                &settings_service,
+                &csrf_service,
+                &current_user,
+                &session_info,
+                None,
+                Some(message),
+            )
+            .await
+        }
         Err(e) => {
             tracing::error!("update_unifi_config failed: {}", e);
             render_page(
@@ -237,12 +249,13 @@ pub async fn update_unifi_settings(
 
 #[derive(Debug, Deserialize, Default)]
 pub struct TestUnifiForm {
-    /// The password typed into the form, if any. Blank → test the stored
-    /// password. Never persisted by this handler.
     #[serde(default)]
     pub controller_url: String,
     #[serde(default)]
     pub username: String,
+    /// The password typed into the form, if any. Blank tests the stored
+    /// password, which is only allowed against the stored URL and
+    /// username. Never persisted by this handler.
     #[serde(default)]
     pub password: String,
 }
@@ -255,7 +268,6 @@ pub async fn test_unifi_connection(
     Extension(current_user): Extension<CurrentUser>,
     Form(form): Form<TestUnifiForm>,
 ) -> impl IntoResponse {
-    // Prefer submitted values; fall back to the stored (decrypted) config.
     let stored = settings_service.get_unifi_config().await;
 
     let controller_url = match form.controller_url.trim() {
@@ -272,18 +284,25 @@ pub async fn test_unifi_connection(
             .unwrap_or_default(),
         other => other.to_string(),
     };
-    let password = match form.password.trim() {
-        "" | "__CLEAR__" => match &stored {
-            Ok(c) => c.password.clone(),
-            Err(e) => {
-                return test_result_html(
-                    "unifi-test-result",
-                    false,
-                    &format!("Couldn't load stored UniFi config: {}", e),
-                );
-            }
-        },
-        other => other.to_string(),
+    let typed_password = match form.password.trim() {
+        "__CLEAR__" => "",
+        other => other,
+    };
+    let password = match settings_service
+        .unifi_test_password(&controller_url, &username, typed_password)
+        .await
+    {
+        Ok(password) => password,
+        Err(AppError::BadRequest(message)) => {
+            return test_result_html("unifi-test-result", false, &message);
+        }
+        Err(e) => {
+            return test_result_html(
+                "unifi-test-result",
+                false,
+                &format!("Couldn't load stored UniFi config: {}", e),
+            );
+        }
     };
 
     let (ok, detail) = unifi::test_connection(&controller_url, &username, &password).await;

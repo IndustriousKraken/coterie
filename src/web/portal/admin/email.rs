@@ -23,6 +23,7 @@ use crate::{
         templates::{WelcomeHtml, WelcomeText},
         EmailSender,
     },
+    error::AppError,
     service::{
         audit_service::AuditService,
         settings_service::{SettingsService, UpdateEmailConfig},
@@ -255,6 +256,17 @@ pub async fn update_email_settings(
                 &session_info,
                 Some("Email settings saved.".to_string()),
                 None,
+            )
+            .await
+        }
+        Err(AppError::BadRequest(message)) => {
+            render_page(
+                &settings_service,
+                &csrf_service,
+                &current_user,
+                &session_info,
+                None,
+                Some(message),
             )
             .await
         }

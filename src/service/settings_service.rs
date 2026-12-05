@@ -269,6 +269,10 @@ pub fn is_http_url_or_empty(value: &str) -> bool {
     value.is_empty() || value.starts_with("http://") || value.starts_with("https://")
 }
 
+fn same_controller(a: &str, b: &str) -> bool {
+    a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
+}
+
 /// Bot-challenge configuration loaded from settings. The secret key is
 /// decrypted into plaintext for the siteverify call — it only lives in
 /// memory, never leaves the process, and is never logged.
@@ -611,11 +615,38 @@ impl SettingsService {
     /// Persist an updated email configuration. Encrypts the SMTP
     /// password before storage; leaves it unchanged when `smtp_password`
     /// is `None` (e.g. the form was submitted without re-typing it).
+    ///
+    /// A stored password stays with the server it was saved for: when
+    /// the host, port or username changes and `smtp_password` is `None`,
+    /// nothing is written and the call fails with `BadRequest`.
     pub async fn update_email_config(
         &self,
         config: UpdateEmailConfig,
         updated_by: Uuid,
     ) -> Result<()> {
+        if config.smtp_password.is_none() && self.has_stored_value(email_keys::SMTP_PASSWORD).await
+        {
+            let host = self
+                .get_value(email_keys::SMTP_HOST)
+                .await
+                .unwrap_or_default();
+            let port = self.get_number(email_keys::SMTP_PORT).await.unwrap_or(587) as u16;
+            let username = self
+                .get_value(email_keys::SMTP_USERNAME)
+                .await
+                .unwrap_or_default();
+            if host != config.smtp_host
+                || port != config.smtp_port
+                || username != config.smtp_username
+            {
+                return Err(AppError::BadRequest(
+                    "Re-enter the SMTP password to change the SMTP host, port or username. \
+                     The stored password is only used with the server it was saved for."
+                        .to_string(),
+                ));
+            }
+        }
+
         self.set_value_raw(email_keys::MODE, &config.mode, updated_by)
             .await?;
         self.set_value_raw(email_keys::FROM_ADDRESS, &config.from_address, updated_by)
@@ -998,14 +1029,65 @@ impl SettingsService {
         self.crypto.decrypt(&encrypted).is_err()
     }
 
+    /// The password a connection test may send to `controller_url` as
+    /// `username`. A typed password is returned as given. The stored one
+    /// is released only when both the URL and the username are the stored
+    /// ones; for any other destination the call fails with `BadRequest`
+    /// and nothing is sent anywhere.
+    pub async fn unifi_test_password(
+        &self,
+        controller_url: &str,
+        username: &str,
+        typed_password: &str,
+    ) -> Result<String> {
+        if !typed_password.is_empty() {
+            return Ok(typed_password.to_string());
+        }
+        let stored = self.get_unifi_config().await?;
+        if !same_controller(&stored.controller_url, controller_url)
+            || stored.username != username.trim()
+        {
+            return Err(AppError::BadRequest(
+                "Enter the password to test a controller URL or username other than the saved \
+                 ones. The stored password is only sent to the controller it was saved for."
+                    .to_string(),
+            ));
+        }
+        Ok(stored.password)
+    }
+
     /// Persist updated UniFi configuration. The password is encrypted
     /// before storage; it's left unchanged when `password` is `None` (form
     /// submitted blank).
+    ///
+    /// A stored password stays with the controller it was saved for: when
+    /// the controller URL or username changes and `password` is `None`,
+    /// nothing is written and the call fails with `BadRequest`.
     pub async fn update_unifi_config(
         &self,
         config: UpdateUnifiConfig,
         updated_by: Uuid,
     ) -> Result<()> {
+        if config.password.is_none() && self.has_stored_value(unifi_keys::PASSWORD).await {
+            let controller_url = self
+                .get_value(unifi_keys::CONTROLLER_URL)
+                .await
+                .unwrap_or_default();
+            let username = self
+                .get_value(unifi_keys::USERNAME)
+                .await
+                .unwrap_or_default();
+            if !same_controller(&controller_url, &config.controller_url)
+                || username != config.username
+            {
+                return Err(AppError::BadRequest(
+                    "Re-enter the password to change the controller URL or username. \
+                     The stored password is only used with the controller it was saved for."
+                        .to_string(),
+                ));
+            }
+        }
+
         self.set_value_raw(
             unifi_keys::ENABLED,
             if config.enabled { "true" } else { "false" },
@@ -1180,6 +1262,10 @@ impl SettingsService {
             site_key,
             timeout_ms,
         })
+    }
+
+    async fn has_stored_value(&self, key: &str) -> bool {
+        !self.get_value(key).await.unwrap_or_default().is_empty()
     }
 
     /// Write a setting value directly without going through the audit
