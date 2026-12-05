@@ -65,7 +65,17 @@ pub struct MemberExportRow {
 
 #[async_trait]
 pub trait MemberRepository: Send + Sync {
+    /// Insert a new `Pending` member. Refuses, with `BadRequest` and
+    /// before anything is written, a username that fails
+    /// [`crate::domain::validate_username`] — this is the one door every
+    /// creation path shares, so the rule cannot be skipped by adding a
+    /// new path. A duplicate email or username surfaces as the
+    /// database's unique-constraint error.
     async fn create(&self, member: CreateMemberRequest) -> Result<Member>;
+    /// How many stored usernames contain `@`. Read-only. Such rows can
+    /// only predate the username rule; the startup check reports the
+    /// count so an operator can rename them.
+    async fn count_usernames_containing_at(&self) -> Result<i64>;
     async fn find_by_id(&self, id: Uuid) -> Result<Option<Member>>;
     async fn find_by_email(&self, email: &str) -> Result<Option<Member>>;
     async fn find_by_username(&self, username: &str) -> Result<Option<Member>>;
@@ -290,7 +300,17 @@ impl SqliteMemberRepository {
 
 #[async_trait]
 impl MemberRepository for SqliteMemberRepository {
+    async fn count_usernames_containing_at(&self) -> Result<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE instr(username, '@') > 0")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(AppError::Database)
+    }
+
     async fn create(&self, request: CreateMemberRequest) -> Result<Member> {
+        crate::domain::validate_username(&request.username)
+            .map_err(|reason| AppError::BadRequest(reason.to_string()))?;
+
         let id = Uuid::new_v4();
         let now = Utc::now();
         let status = MemberStatus::Pending;

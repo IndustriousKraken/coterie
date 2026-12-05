@@ -589,9 +589,8 @@ async fn reissue_sessions(
         );
     }
     match auth_service.create_session(member_id, 24).await {
-        Ok((_session, token)) => jar.add(
-            auth_service.create_session_cookie(&token, settings.server.cookies_are_secure()),
-        ),
+        Ok((_session, token)) => jar
+            .add(auth_service.create_session_cookie(&token, settings.server.cookies_are_secure())),
         Err(e) => {
             tracing::error!(
                 "2FA change for member {} succeeded but re-issuing the caller's \

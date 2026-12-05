@@ -179,6 +179,19 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize repositories
     let member_repo = Arc::new(repository::SqliteMemberRepository::new(db_pool.clone()));
+    {
+        use repository::MemberRepository;
+        match member_repo.count_usernames_containing_at().await {
+            Ok(0) => {}
+            Ok(count) => tracing::warn!(
+                "{} existing username(s) contain '@', which new usernames may not. They \
+                 keep working, but login matches an identifier containing '@' against \
+                 email addresses first.",
+                count
+            ),
+            Err(e) => tracing::warn!("Could not check existing usernames for '@': {}", e),
+        }
+    }
     let event_repo = Arc::new(repository::SqliteEventRepository::new(db_pool.clone()));
     let announcement_repo = Arc::new(repository::SqliteAnnouncementRepository::new(
         db_pool.clone(),

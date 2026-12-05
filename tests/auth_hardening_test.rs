@@ -14,8 +14,8 @@ use coterie::{
     domain::{CreateMemberRequest, MemberStatus, UpdateMemberRequest},
 };
 use sqlx::SqlitePool;
-use tower::ServiceExt;
 use totp_rs::{Algorithm, Secret, TOTP};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 mod common;
@@ -376,10 +376,7 @@ async fn enabling_two_factor_ends_the_members_other_sessions() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        body.contains("Two-factor authentication enabled"),
-        "{body}"
-    );
+    assert!(body.contains("Two-factor authentication enabled"), "{body}");
 
     assert!(
         !session_is_live(&app, &other_session).await,
@@ -418,4 +415,169 @@ async fn disabling_two_factor_ends_the_members_other_sessions() {
     assert!(!session_is_live(&app, &other_session).await);
     let reissued = session_cookie(&headers).expect("the caller is handed a new session");
     assert!(session_is_live(&app, &reissued).await);
+}
+
+// ---------------------------------------------------------------------
+// A2: a username is never an email address
+// ---------------------------------------------------------------------
+
+async fn post_json(
+    app: &Router,
+    uri: &str,
+    body: serde_json::Value,
+) -> (StatusCode, HeaderMap, String) {
+    send(
+        app,
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+}
+
+async fn member_count(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM members")
+        .fetch_one(pool)
+        .await
+        .expect("count members")
+}
+
+#[tokio::test]
+async fn signup_refuses_a_username_that_is_an_email_address() {
+    let (pool, state, app) = harness().await;
+    let (_, victim_email, _) = active_member(&state, PASSWORD).await;
+    let before = member_count(&pool).await;
+
+    let (status, _, body) = post_json(
+        &app,
+        "/public/signup",
+        serde_json::json!({
+            "email": "someone-else@example.com",
+            "username": victim_email,
+            "full_name": "Some One",
+            "password": "Sup3rSecret!",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(member_count(&pool).await, before, "no row may be written");
+}
+
+#[tokio::test]
+async fn an_email_login_finds_the_member_with_that_email_first() {
+    let (pool, state, app) = harness().await;
+    let (_, victim_email, _) = active_member(&state, PASSWORD).await;
+
+    // A row from before the username rule, spelling the victim's email.
+    let (squatter, _, _) = active_member(&state, "Another-Password-77").await;
+    sqlx::query("UPDATE members SET username = ? WHERE id = ?")
+        .bind(&victim_email)
+        .bind(squatter.to_string())
+        .execute(&pool)
+        .await
+        .expect("plant legacy username");
+
+    let (status, _, body) = post_json(
+        &app,
+        "/login",
+        serde_json::json!({ "username": victim_email, "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the member must still be able to sign in with their email: {body}"
+    );
+}
+
+#[tokio::test]
+async fn an_existing_username_containing_an_at_sign_still_signs_in() {
+    let (pool, state, app) = harness().await;
+    let (member_id, _, _) = active_member(&state, PASSWORD).await;
+    sqlx::query("UPDATE members SET username = 'old@style' WHERE id = ?")
+        .bind(member_id.to_string())
+        .execute(&pool)
+        .await
+        .expect("plant legacy username");
+
+    let (status, _, body) = post_json(
+        &app,
+        "/login",
+        serde_json::json!({ "username": "old@style", "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn the_repository_refuses_a_username_outside_the_allowed_characters() {
+    let (pool, state, _app) = harness().await;
+    for username in ["treasurer@club.org", "has space", "semi;colon", ""] {
+        let result = state
+            .service_context
+            .member_repo
+            .create(CreateMemberRequest {
+                email: format!("{}@example.com", Uuid::new_v4()),
+                username: username.to_string(),
+                full_name: "Test User".to_string(),
+                password: PASSWORD.to_string(),
+                membership_type_id: None,
+                ..Default::default()
+            })
+            .await;
+        assert!(result.is_err(), "{username:?} must be refused");
+    }
+    assert_eq!(member_count(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn setup_refuses_a_username_that_is_an_email_address() {
+    let pool = fresh_pool().await;
+    let state = build_app_state(pool.clone()).await;
+    let app = merged_router(state);
+
+    let (status, _, body) = post_json(
+        &app,
+        "/setup",
+        serde_json::json!({
+            "org_name": "Test Org",
+            "email": "admin@example.com",
+            "username": "admin@example.com",
+            "full_name": "Admin User",
+            "password": "WizardPass1",
+            "password_confirm": "WizardPass1",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(member_count(&pool).await, 0);
+}
+
+fn admin_cli_args(username: &str, password: &str) -> coterie::admin_cli::Cli {
+    coterie::admin_cli::Cli {
+        email: "founder@example.com".to_string(),
+        username: username.to_string(),
+        full_name: "Founder Person".to_string(),
+        password: coterie::admin_cli::PasswordSource {
+            password: Some(password.to_string()),
+            password_file: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn create_admin_refuses_a_username_that_is_an_email_address() {
+    let pool = fresh_pool().await;
+    let result = coterie::admin_cli::run_with_pool(
+        &admin_cli_args("founder@example.com", "BootstrapPass1"),
+        &pool,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(member_count(&pool).await, 0);
 }

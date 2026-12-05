@@ -272,7 +272,14 @@ fn make_username(first: &str, last: &str, rng: &mut impl Rng) -> String {
             last.to_lowercase()
         ),
     ];
-    styles.choose(rng).unwrap().clone()
+    // Generated names can carry an apostrophe or a space (O'Hara,
+    // De Luca); usernames can't.
+    styles
+        .choose(rng)
+        .unwrap()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect()
 }
 
 /// Member generation configuration

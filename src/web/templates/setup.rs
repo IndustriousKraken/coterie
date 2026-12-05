@@ -146,6 +146,18 @@ pub async fn setup_handler(
             .into_response();
     }
 
+    if let Err(reason) = crate::domain::validate_username(&request.username) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SetupResponse {
+                success: false,
+                redirect: None,
+                error: Some(reason.to_string()),
+            }),
+        )
+            .into_response();
+    }
+
     // Fast path: once any surface has observed an admin, the wizard is
     // closed for the rest of the process — no DB round-trip, and no way
     // for a later query error to re-open it. Not a replacement for the

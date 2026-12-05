@@ -92,6 +92,8 @@ pub async fn run_with_pool(cli: &Cli, pool: &SqlitePool) -> Result<CreateAdminOu
         return Ok(CreateAdminOutcome::AlreadyExists);
     }
 
+    crate::domain::validate_username(&cli.username).map_err(|reason| anyhow!("{reason}"))?;
+
     let password = cli.password.resolve()?;
     if password.is_empty() {
         return Err(anyhow!("password is empty after trimming"));

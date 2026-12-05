@@ -179,21 +179,22 @@ pub async fn login_handler(
     // username or password" response deliberately collapses.
     let identifier = auth_log::safe_identifier(&credentials.username);
 
-    // Find member by username or email
-    let member = member_repo
-        .find_by_username(&credentials.username)
-        .await
-        .ok()
-        .flatten();
-
-    let member = if member.is_none() {
-        member_repo
-            .find_by_email(&credentials.username)
-            .await
-            .ok()
-            .flatten()
+    // Find member by username or email. Something shaped like an email
+    // is an email first: a username can no longer contain `@`, but rows
+    // that predate that rule may, and one of those must not answer for
+    // the member whose address it spells.
+    let by_username = member_repo.find_by_username(&credentials.username);
+    let by_email = member_repo.find_by_email(&credentials.username);
+    let member = if credentials.username.contains('@') {
+        match by_email.await.ok().flatten() {
+            Some(member) => Some(member),
+            None => by_username.await.ok().flatten(),
+        }
     } else {
-        member
+        match by_username.await.ok().flatten() {
+            Some(member) => Some(member),
+            None => by_email.await.ok().flatten(),
+        }
     };
 
     if let Some(member) = member {
