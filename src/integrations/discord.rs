@@ -14,7 +14,10 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 use crate::{
-    domain::{Member, MemberStatus, NotificationChannel, NotificationTone},
+    domain::{
+        Announcement, Event, EventVisibility, Member, MemberStatus, NotificationChannel,
+        NotificationTone,
+    },
     error::Result,
     integrations::{
         discord_client::{DiscordClient, MessageTrust},
@@ -101,6 +104,59 @@ fn build_announcement_preview(content: &str) -> String {
         }
         out
     }
+}
+
+/// The events-channel post for a newly created event. The title and
+/// location are escaped: an event made by accepting a submission carries
+/// the title its member typed.
+fn format_event_post(event: &Event, base_url: &str) -> String {
+    let prefix = match event.visibility {
+        EventVisibility::AdminOnly => "**[Admin only]** ",
+        EventVisibility::MembersOnly => "**[Members only]** ",
+        EventVisibility::Public => "",
+    };
+    // `start_time` is the event's local wall-clock; label it with the
+    // event's real zone abbreviation, not "UTC" (a remote member reading
+    // a wrong zone would show up off by the org's offset).
+    let when = format!(
+        "{} {}",
+        event.start_time.format("%a %b %d, %Y at %H:%M"),
+        event.zone_abbr()
+    );
+    let location = event.location.as_deref().unwrap_or("(no location set)");
+    let link = format!(
+        "{}/portal/events/{}",
+        base_url.trim_end_matches('/'),
+        event.id
+    );
+    format!(
+        "{}📅 **New event: {}**\n{}\nWhere: {}\nDetails: {}",
+        prefix,
+        escape_discord_markdown(&event.title),
+        when,
+        escape_discord_markdown(location),
+        link,
+    )
+}
+
+/// The announcements-channel post for a published announcement.
+fn format_announcement_post(announcement: &Announcement, base_url: &str) -> String {
+    let visibility_tag = if announcement.is_public {
+        ""
+    } else {
+        "**[Members only]** "
+    };
+    // Trim the body for chat: full content can be long, the link drives
+    // them to the portal for the rest.
+    let preview = build_announcement_preview(&announcement.content);
+    let link = format!("{}/portal/announcements", base_url.trim_end_matches('/'));
+    format!(
+        "{}📣 **{}**\n{}\n\n{}",
+        visibility_tag,
+        escape_discord_markdown(&announcement.title),
+        preview,
+        link,
+    )
 }
 
 pub struct DiscordIntegration {
@@ -495,36 +551,13 @@ impl Integration for DiscordIntegration {
                 // (members shouldn't see those), public/members-only
                 // go to the events channel.
                 let channel = match event.visibility {
-                    crate::domain::EventVisibility::AdminOnly => &cfg.admin_alerts_channel_id,
+                    EventVisibility::AdminOnly => &cfg.admin_alerts_channel_id,
                     _ => &cfg.events_channel_id,
                 };
                 if channel.is_empty() {
                     return Ok(());
                 }
-                let prefix = match event.visibility {
-                    crate::domain::EventVisibility::AdminOnly => "**[Admin only]** ",
-                    crate::domain::EventVisibility::MembersOnly => "**[Members only]** ",
-                    _ => "",
-                };
-                // `start_time` is the event's local wall-clock; label it
-                // with the event's real zone abbreviation, not "UTC" (a
-                // remote member reading a wrong zone would show up off by
-                // the org's offset).
-                let when = format!(
-                    "{} {}",
-                    event.start_time.format("%a %b %d, %Y at %H:%M"),
-                    event.zone_abbr()
-                );
-                let location = event.location.as_deref().unwrap_or("(no location set)");
-                let link = format!(
-                    "{}/portal/events/{}",
-                    self.base_url.trim_end_matches('/'),
-                    event.id
-                );
-                let content = format!(
-                    "{}📅 **New event: {}**\n{}\nWhere: {}\nDetails: {}",
-                    prefix, event.title, when, location, link,
-                );
+                let content = format_event_post(event, &self.base_url);
                 self.post_to_channel(channel, &content).await;
                 Ok(())
             }
@@ -536,26 +569,7 @@ impl Integration for DiscordIntegration {
                 if cfg.announcements_channel_id.is_empty() {
                     return Ok(());
                 }
-                let visibility_tag = if announcement.is_public {
-                    ""
-                } else {
-                    "**[Members only]** "
-                };
-                // Trim the body for chat: full content can be long, the
-                // link drives them to the portal for the rest. Prefer
-                // the first paragraph (split on a blank line) if it's
-                // a reasonable length, otherwise truncate at ~280 chars
-                // on a char boundary — a raw byte slice would panic on
-                // non-ASCII content crossing the boundary.
-                let preview = build_announcement_preview(&announcement.content);
-                let link = format!(
-                    "{}/portal/announcements",
-                    self.base_url.trim_end_matches('/'),
-                );
-                let content = format!(
-                    "{}📣 **{}**\n{}\n\n{}",
-                    visibility_tag, announcement.title, preview, link,
-                );
+                let content = format_announcement_post(announcement, &self.base_url);
                 self.post_to_channel(&cfg.announcements_channel_id, &content)
                     .await;
                 Ok(())
@@ -675,6 +689,40 @@ mod preview_tests {
 }
 
 #[cfg(test)]
+mod post_format_tests {
+    use super::*;
+    use crate::domain::AnnouncementType;
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    #[test]
+    fn an_announcement_title_is_escaped_and_the_link_kept() {
+        let announcement = Announcement {
+            id: Uuid::new_v4(),
+            title: "Party <@&42> [rsvp](https://evil.example)".to_string(),
+            content: "Bring snacks.".to_string(),
+            announcement_type: AnnouncementType::News,
+            announcement_type_id: None,
+            is_public: false,
+            featured: false,
+            image_url: None,
+            published_at: Some(Utc::now()),
+            scheduled_publish_at: None,
+            scheduled_publish_timezone: "UTC".to_string(),
+            created_by: Uuid::new_v4(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        assert_eq!(
+            format_announcement_post(&announcement, "https://club.example/"),
+            "**[Members only]** 📣 **Party \\<@&42\\> \\[rsvp\\](https://evil.example)**\n\
+             Bring snacks.\n\nhttps://club.example/portal/announcements"
+        );
+    }
+}
+
+#[cfg(test)]
 mod admin_alert_format_tests {
     use super::*;
     use crate::integrations::discord_client::message_payload;
@@ -736,7 +784,19 @@ mod admin_alert_format_tests {
         let payload = message_payload("@everyone", MessageTrust::Untrusted);
         assert_eq!(payload["allowed_mentions"]["parse"], serde_json::json!([]));
         assert_eq!(payload["flags"], 4);
-        let trusted = message_payload("hello", MessageTrust::AdminAuthored);
-        assert!(trusted.get("allowed_mentions").is_none());
+    }
+
+    #[test]
+    fn no_message_of_either_kind_can_mention_anyone() {
+        for trust in [MessageTrust::AdminAuthored, MessageTrust::Untrusted] {
+            let payload = message_payload("@everyone <@&42>", trust);
+            assert_eq!(
+                payload["allowed_mentions"],
+                serde_json::json!({ "parse": [] }),
+                "{trust:?}"
+            );
+        }
+        let post = message_payload("hello", MessageTrust::AdminAuthored);
+        assert!(post.get("flags").is_none(), "event links still unfurl");
     }
 }

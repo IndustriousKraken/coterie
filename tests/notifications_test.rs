@@ -879,6 +879,86 @@ async fn a_title_cannot_ping_or_format_on_discord() {
     assert!(content.chars().count() <= 2000);
 }
 
+/// An event made by accepting a submission carries the member's title to
+/// the events channel, where it gets the same treatment.
+#[tokio::test]
+async fn a_scheduled_talk_title_cannot_ping_or_format_on_discord() {
+    const EVENTS_CHANNEL: &str = "333333333333333333";
+    let h = harness().await;
+    let ada = h.admin("Ada Admin").await;
+    let sam = h.member("Sam Speaker").await;
+    let discord = connect_discord(&h, &ada).await;
+    h.ctx()
+        .settings_service
+        .update_discord_config(
+            UpdateDiscordConfig {
+                enabled: true,
+                guild_id: "222222222222222222".to_string(),
+                member_role_id: String::new(),
+                expired_role_id: String::new(),
+                events_channel_id: EVENTS_CHANNEL.to_string(),
+                announcements_channel_id: String::new(),
+                admin_alerts_channel_id: ALERTS_CHANNEL.to_string(),
+                invite_url: String::new(),
+                bot_token: None,
+            },
+            ada.id,
+        )
+        .await
+        .expect("add the events channel");
+
+    let id = h
+        .submit(
+            &sam,
+            "Intro to fuzzing <@&987654321098765432> @everyone [slides](https://evil.example)",
+        )
+        .await;
+    h.ctx()
+        .submission_service
+        .accept(
+            ada.id,
+            id,
+            None,
+            Some(PromoteSchedule {
+                start: Utc.with_ymd_and_hms(2027, 4, 10, 19, 0, 0).unwrap(),
+                timezone: "America/New_York".to_string(),
+                duration_minutes: Some(60),
+            }),
+        )
+        .await
+        .expect("accept + schedule");
+    h.ctx().integration_manager.flush().await;
+
+    let posts: Vec<DiscordPost> = discord
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|post| post.channel_id == EVENTS_CHANNEL)
+        .cloned()
+        .collect();
+    assert_eq!(posts.len(), 1, "one post to the events channel");
+    let post = &posts[0];
+
+    assert_eq!(
+        post.body["allowed_mentions"],
+        serde_json::json!({ "parse": [] }),
+        "allowed_mentions must disable every mention type"
+    );
+
+    let content = post.body["content"].as_str().expect("content");
+    assert!(!content.contains("@everyone"));
+    assert!(content.contains("\\<@&987654321098765432\\>"));
+    assert!(content.contains("\\[slides\\](https://evil.example)"));
+    assert!(
+        content.contains("📅 **New event: Intro to fuzzing "),
+        "our own formatting is intact: {content}"
+    );
+    assert!(
+        content.contains(&format!("Details: {BASE_URL}/portal/events/")),
+        "and our own link still works"
+    );
+}
+
 #[tokio::test]
 async fn discord_follows_its_own_per_kind_switch() {
     let h = harness().await;

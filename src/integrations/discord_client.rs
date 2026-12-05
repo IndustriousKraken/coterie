@@ -30,33 +30,36 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Discord's `SUPPRESS_EMBEDS` message flag.
 const SUPPRESS_EMBEDS: u64 = 1 << 2;
 
-/// How much a message's text is trusted to do.
+/// How a message's links are shown. Neither kind can notify anyone —
+/// see [`message_payload`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageTrust {
-    /// Written by an admin (an event or announcement they published):
-    /// Discord parses it as usual, mentions included.
+    /// An event or announcement post: the link back to the portal may
+    /// unfurl into a preview.
     AdminAuthored,
-    /// May contain text a member typed. Nothing in it can notify
-    /// anyone — no `@everyone`/`@here`, no role or user mention — and
-    /// links are not unfurled into previews.
+    /// An admin alert, which may carry a URL a member typed: links are
+    /// not unfurled into previews.
     Untrusted,
 }
 
 /// The JSON body for `POST /channels/{id}/messages`.
 ///
-/// For [`MessageTrust::Untrusted`], `allowed_mentions.parse = []` is
-/// what actually stops a ping: Discord honours it server-side whatever
-/// the text says, so it holds even against a mention syntax the caller's
-/// escaping has never heard of.
+/// Every message carries `allowed_mentions.parse = []`. That is what
+/// actually stops a ping: Discord honours it server-side whatever the
+/// text says, so it holds even against a mention syntax the caller's
+/// escaping has never heard of. It applies to event and announcement
+/// posts too — an event created from a member's submission carries the
+/// member's title, and an admin has no way to ask for a ping that a
+/// member could not also ask for.
 pub fn message_payload(content: &str, trust: MessageTrust) -> serde_json::Value {
-    match trust {
-        MessageTrust::AdminAuthored => serde_json::json!({ "content": content }),
-        MessageTrust::Untrusted => serde_json::json!({
-            "content": content,
-            "allowed_mentions": { "parse": [] },
-            "flags": SUPPRESS_EMBEDS,
-        }),
+    let mut payload = serde_json::json!({
+        "content": content,
+        "allowed_mentions": { "parse": [] },
+    });
+    if trust == MessageTrust::Untrusted {
+        payload["flags"] = SUPPRESS_EMBEDS.into();
     }
+    payload
 }
 
 /// Subset of Discord's User object — just the bits we use for the
