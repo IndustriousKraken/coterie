@@ -15,13 +15,16 @@ use axum::{
     response::{Html, IntoResponse, Response},
     Extension,
 };
+use axum_extra::extract::CookieJar;
 use serde::Deserialize;
 use sqlx::SqlitePool;
+use uuid::Uuid;
 
 use super::{is_admin, MemberInfo};
 use crate::{
     api::middleware::auth::{CurrentUser, SessionInfo},
-    auth::{totp::EnrollmentOutcome, CsrfService, TotpService},
+    auth::{totp::EnrollmentOutcome, AuthService, CsrfService, TotpService},
+    config::Settings,
     service::{
         audit_service::AuditService, membership_type_service::MembershipTypeService,
         settings_service::SettingsService,
@@ -137,17 +140,31 @@ pub async fn security_page(
 
 // --------------------------------------------------------------------
 // Enroll: POST /portal/profile/security/totp/enroll/start
+// Requires the current password: a session on its own must not be able
+// to attach an authenticator to the account.
 // Returns the QR + a confirmation form. Nothing is written to the
 // member row yet — the secret waits in the TOTP service, bound to this
 // session, and is only saved once a valid code is entered.
 // --------------------------------------------------------------------
 
+#[derive(Debug, Deserialize)]
+pub struct EnrollStartRequest {
+    #[serde(default)]
+    pub current_password: String,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn enroll_start(
     State(totp_service): State<Arc<TotpService>>,
     State(csrf_service): State<Arc<CsrfService>>,
+    State(db_pool): State<SqlitePool>,
+    State(settings): State<Arc<Settings>>,
     Extension(current_user): Extension<CurrentUser>,
     Extension(session_info): Extension<SessionInfo>,
+    headers: axum::http::HeaderMap,
+    axum::Form(form): axum::Form<EnrollStartRequest>,
 ) -> Response {
+    let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
     // Refuse if already enrolled — nothing UX-coherent to do, and we'd
     // overwrite the existing secret. Re-enrollment goes via disable
     // → enroll deliberately.
@@ -157,6 +174,18 @@ pub async fn enroll_start(
         .unwrap_or(false);
     if already {
         return already_enabled_html();
+    }
+
+    if !current_password_matches(&db_pool, &current_user, &form.current_password).await {
+        crate::util::auth_log::denied(
+            "auth.totp_enrolled",
+            "bad_password",
+            Some(current_user.member.id),
+            Some(ip),
+            None,
+            Some("current_password"),
+        );
+        return error_html("Current password is incorrect. Reload the page to try again.");
     }
 
     let init = match totp_service.begin_enrollment_for_session(
@@ -214,10 +243,12 @@ pub async fn enroll_confirm(
     State(csrf_service): State<Arc<CsrfService>>,
     State(audit_service): State<Arc<AuditService>>,
     State(db_pool): State<SqlitePool>,
-    State(settings): State<Arc<crate::config::Settings>>,
+    State(settings): State<Arc<Settings>>,
+    State(auth_service): State<Arc<AuthService>>,
     Extension(current_user): Extension<CurrentUser>,
     Extension(session_info): Extension<SessionInfo>,
     headers: axum::http::HeaderMap,
+    jar: CookieJar,
     axum::Form(form): axum::Form<EnrollConfirmRequest>,
 ) -> Response {
     let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
@@ -310,15 +341,20 @@ pub async fn enroll_confirm(
         None,
     );
 
-    HtmlTemplate(RecoveryCodesTemplate {
-        codes,
-        heading: "Two-factor authentication enabled".to_string(),
-        subheading: "Save these recovery codes somewhere safe. Each works exactly once \
+    let jar = reissue_sessions(&auth_service, &settings, current_user.member.id, jar).await;
+
+    (
+        jar,
+        HtmlTemplate(RecoveryCodesTemplate {
+            codes,
+            heading: "Two-factor authentication enabled".to_string(),
+            subheading: "Save these recovery codes somewhere safe. Each works exactly once \
              if you ever lose access to your authenticator app. Coterie can't \
              show them again."
-            .to_string(),
-    })
-    .into_response()
+                .to_string(),
+        }),
+    )
+        .into_response()
 }
 
 // --------------------------------------------------------------------
@@ -334,13 +370,16 @@ pub struct DisableRequest {
     pub csrf_token: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn disable(
     State(totp_service): State<Arc<TotpService>>,
     State(audit_service): State<Arc<AuditService>>,
     State(db_pool): State<SqlitePool>,
-    State(settings): State<Arc<crate::config::Settings>>,
+    State(settings): State<Arc<Settings>>,
+    State(auth_service): State<Arc<AuthService>>,
     Extension(current_user): Extension<CurrentUser>,
     headers: axum::http::HeaderMap,
+    jar: CookieJar,
     axum::Form(form): axum::Form<DisableRequest>,
 ) -> Response {
     let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
@@ -405,10 +444,12 @@ pub async fn disable(
         None,
     );
 
+    let jar = reissue_sessions(&auth_service, &settings, current_user.member.id, jar).await;
+
     // Tell HTMX to reload the page so the buttons / status flip back.
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("HX-Refresh", "true".parse().unwrap());
-    (axum::http::StatusCode::OK, headers, "").into_response()
+    (axum::http::StatusCode::OK, jar, headers, "").into_response()
 }
 
 // --------------------------------------------------------------------
@@ -428,7 +469,7 @@ pub async fn regenerate_recovery_codes(
     State(totp_service): State<Arc<TotpService>>,
     State(audit_service): State<Arc<AuditService>>,
     State(db_pool): State<SqlitePool>,
-    State(settings): State<Arc<crate::config::Settings>>,
+    State(settings): State<Arc<Settings>>,
     Extension(current_user): Extension<CurrentUser>,
     headers: axum::http::HeaderMap,
     axum::Form(form): axum::Form<RegenerateRequest>,
@@ -508,6 +549,59 @@ pub async fn regenerate_recovery_codes(
             .to_string(),
     })
     .into_response()
+}
+
+async fn current_password_matches(
+    db_pool: &SqlitePool,
+    current_user: &CurrentUser,
+    submitted: &str,
+) -> bool {
+    let hash = crate::auth::get_password_hash(db_pool, &current_user.member.email)
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, hash)| hash);
+    match hash {
+        Some(hash) => AuthService::verify_password(submitted, &hash)
+            .await
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// End every session the member has and hand the caller a fresh one, so
+/// a change to the second factor also evicts whoever else holds a
+/// session. Same pattern, and same failure handling, as
+/// `profile::update_password`: the change already happened, so a
+/// failure here is logged rather than reported as the change failing.
+async fn reissue_sessions(
+    auth_service: &AuthService,
+    settings: &Settings,
+    member_id: Uuid,
+    jar: CookieJar,
+) -> CookieJar {
+    if let Err(e) = auth_service.invalidate_all_sessions(member_id).await {
+        tracing::error!(
+            "2FA change for member {} succeeded but session invalidation FAILED — \
+             stale sessions may still be valid: {}",
+            member_id,
+            e
+        );
+    }
+    match auth_service.create_session(member_id, 24).await {
+        Ok((_session, token)) => jar.add(
+            auth_service.create_session_cookie(&token, settings.server.cookies_are_secure()),
+        ),
+        Err(e) => {
+            tracing::error!(
+                "2FA change for member {} succeeded but re-issuing the caller's \
+                 session FAILED — caller will need to log in again: {}",
+                member_id,
+                e
+            );
+            jar
+        }
+    }
 }
 
 fn already_enabled_html() -> Response {

@@ -105,14 +105,25 @@
             </p>
 
             <div id="totp-section">
-                <button type="button"
-                        hx-post="/portal/profile/security/totp/enroll/start"
-                        hx-target="#totp-section"
-                        hx-swap="innerHTML"
-                        hx-headers='{"X-CSRF-Token": "{{ base.csrf_token }}"}'
-                        class="px-4 py-2 text-sm font-medium rounded-md text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500">
-                    Enable two-factor authentication
-                </button>
+                <form class="space-y-3"
+                      hx-post="/portal/profile/security/totp/enroll/start"
+                      hx-target="#totp-section"
+                      hx-swap="innerHTML">
+                    <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
+                    <label for="enroll-password" class="block text-sm font-medium text-gray-900">
+                        Enter your current password to begin
+                    </label>
+                    <input id="enroll-password"
+                           type="password"
+                           name="current_password"
+                           required
+                           autocomplete="current-password"
+                           class="block w-full max-w-xs px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
+                    <button type="submit"
+                            class="px-4 py-2 text-sm font-medium rounded-md text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500">
+                        Enable two-factor authentication
+                    </button>
+                </form>
             </div>
         {% endif %}
     </div>

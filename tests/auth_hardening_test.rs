@@ -264,3 +264,158 @@ async fn enrol_confirm_only_accepts_the_secret_this_session_was_issued() {
     assert!(!body.contains("recovery codes"), "{body}");
     assert!(!totp_service.is_enabled(member_id).await.unwrap());
 }
+
+// ---------------------------------------------------------------------
+// A7: enrolment needs the password; a 2FA change ends other sessions
+// ---------------------------------------------------------------------
+
+async fn get_with_session(
+    app: &Router,
+    uri: &str,
+    session: &str,
+) -> (StatusCode, HeaderMap, String) {
+    send(
+        app,
+        Request::builder()
+            .uri(uri)
+            .header(header::COOKIE, format!("session={session}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+/// The `session=` value a response set, if it set one.
+fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| {
+            let value = v.strip_prefix("session=")?.split(';').next()?;
+            (!value.is_empty()).then(|| value.to_string())
+        })
+}
+
+async fn session_is_live(app: &Router, session: &str) -> bool {
+    let (status, _, _) = get_with_session(app, "/portal/profile/security", session).await;
+    status == StatusCode::OK
+}
+
+/// The manual-entry secret shown in the enrolment fragment.
+fn shown_secret(fragment: &str) -> String {
+    let start = fragment.find("break-all\">").expect("secret block") + "break-all\">".len();
+    let end = fragment[start..].find('<').expect("secret end") + start;
+    fragment[start..end].trim().to_string()
+}
+
+#[tokio::test]
+async fn starting_enrolment_requires_the_current_password() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, _email, _) = active_member(&state, PASSWORD).await;
+    let (session, csrf) = session_and_csrf(&state, member_id).await;
+    let start = "/portal/profile/security/totp/enroll/start";
+
+    let (_, _, body) =
+        post_portal_form(&app, start, &session, form(&[("csrf_token", &csrf)])).await;
+    assert!(
+        !body.contains("Scan this QR"),
+        "no password, no secret: {body}"
+    );
+
+    let (_, _, body) = post_portal_form(
+        &app,
+        start,
+        &session,
+        form(&[
+            ("csrf_token", &csrf),
+            ("current_password", "Not-The-Password-1"),
+        ]),
+    )
+    .await;
+    assert!(
+        !body.contains("Scan this QR"),
+        "wrong password, no secret: {body}"
+    );
+
+    let (_, _, body) = post_portal_form(
+        &app,
+        start,
+        &session,
+        form(&[("csrf_token", &csrf), ("current_password", PASSWORD)]),
+    )
+    .await;
+    assert!(body.contains("Scan this QR"), "{body}");
+}
+
+#[tokio::test]
+async fn enabling_two_factor_ends_the_members_other_sessions() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, email, _) = active_member(&state, PASSWORD).await;
+    let (other_session, _) = session_and_csrf(&state, member_id).await;
+    let (session, csrf) = session_and_csrf(&state, member_id).await;
+
+    let (_, _, fragment) = post_portal_form(
+        &app,
+        "/portal/profile/security/totp/enroll/start",
+        &session,
+        form(&[("csrf_token", &csrf), ("current_password", PASSWORD)]),
+    )
+    .await;
+    let secret = shown_secret(&fragment);
+    let code = totp_for(&secret, &email).generate_current().unwrap();
+    let (status, headers, body) = post_portal_form(
+        &app,
+        "/portal/profile/security/totp/enroll/confirm",
+        &session,
+        form(&[
+            ("csrf_token", &csrf),
+            ("secret_base32", &secret),
+            ("code", &code),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("Two-factor authentication enabled"),
+        "{body}"
+    );
+
+    assert!(
+        !session_is_live(&app, &other_session).await,
+        "a session opened before 2FA was enabled must not survive it"
+    );
+    let reissued = session_cookie(&headers).expect("the caller is handed a new session");
+    assert!(session_is_live(&app, &reissued).await);
+}
+
+#[tokio::test]
+async fn disabling_two_factor_ends_the_members_other_sessions() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, email, _) = active_member(&state, PASSWORD).await;
+    let totp = enrol(&state, member_id, &email).await;
+    let (other_session, _) = session_and_csrf(&state, member_id).await;
+    let (session, csrf) = session_and_csrf(&state, member_id).await;
+
+    let (status, headers, _) = post_portal_form(
+        &app,
+        "/portal/profile/security/totp/disable",
+        &session,
+        form(&[
+            ("csrf_token", &csrf),
+            ("code", &totp.generate_current().unwrap()),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!state
+        .service_context
+        .totp_service
+        .is_enabled(member_id)
+        .await
+        .unwrap());
+
+    assert!(!session_is_live(&app, &other_session).await);
+    let reissued = session_cookie(&headers).expect("the caller is handed a new session");
+    assert!(session_is_live(&app, &reissued).await);
+}
