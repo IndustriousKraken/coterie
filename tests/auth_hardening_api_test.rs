@@ -138,3 +138,68 @@ mod member_budget {
         assert!(limiter.check_member(ip(), member, StepUpFactor::Password, "test"));
     }
 }
+
+// ---------------------------------------------------------------------
+// A9
+// ---------------------------------------------------------------------
+
+mod session_secret {
+    use coterie::config::{AuthConfig, SessionSecretStrength};
+
+    fn strength(secret: &str) -> SessionSecretStrength {
+        AuthConfig {
+            session_secret: secret.to_string(),
+            session_duration_hours: 24,
+            totp_issuer: "Coterie".to_string(),
+        }
+        .session_secret_strength()
+    }
+
+    /// The value assigned to the secret in a shipped example file.
+    fn shipped_value(file: &str, key: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let text = std::fs::read_to_string(&path).expect("read example file");
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .unwrap_or_else(|| panic!("{file} sets no {key}"))
+            .trim_matches(|c: char| c == '"' || c.is_whitespace())
+            .to_string()
+    }
+
+    #[test]
+    fn every_shipped_example_value_is_refused() {
+        for (file, key) in [
+            (".env.example", "COTERIE__AUTH__SESSION_SECRET="),
+            ("deploy/.env.staging", "COTERIE__AUTH__SESSION_SECRET="),
+            ("config.toml", "session_secret ="),
+        ] {
+            let value = shipped_value(file, key);
+            assert_eq!(
+                strength(&value),
+                SessionSecretStrength::Placeholder,
+                "{file} ships {value:?}; the server must refuse to start on it"
+            );
+        }
+        assert_eq!(
+            strength("  Replace-With-A-Long-Random-String\n"),
+            SessionSecretStrength::Placeholder
+        );
+    }
+
+    #[test]
+    fn a_short_secret_is_flagged_and_a_generated_one_is_not() {
+        assert_eq!(
+            strength("deadbeef"),
+            SessionSecretStrength::Short { bytes: 8 }
+        );
+        assert_eq!(
+            strength(&"a".repeat(31)),
+            SessionSecretStrength::Short { bytes: 31 }
+        );
+        // `openssl rand -hex 32`
+        assert_eq!(
+            strength("9f2c4e1ab07d5c3388e6f0a1b2c3d4e5f60718293a4b5c6d7e8f901a2b3c4d5e"),
+            SessionSecretStrength::Ok
+        );
+    }
+}

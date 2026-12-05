@@ -162,6 +162,54 @@ pub struct AuthConfig {
     pub totp_issuer: String,
 }
 
+/// What `openssl rand -hex 16` yields; anything shorter is guessable
+/// enough to be worth a warning.
+pub const MIN_SESSION_SECRET_BYTES: usize = 32;
+
+/// The `session_secret` values the repository itself ships: in
+/// `.env.example`, `deploy/.env.staging`, `config.toml` and the deploy
+/// guides. Each is public, and the secret keys the CSRF MAC and the
+/// encryption of every stored credential (TOTP seeds, SMTP password,
+/// Stripe keys), so a server running on one of them has no secret.
+const PLACEHOLDER_SESSION_SECRETS: &[&str] = &[
+    "replace-with-a-long-random-string",
+    "CHANGE_ME_GENERATE_A_RANDOM_STRING",
+    "change-me-in-production-please-use-something-secure",
+    "<paste the openssl rand output>",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSecretStrength {
+    Ok,
+    /// Not a known placeholder, but under [`MIN_SESSION_SECRET_BYTES`].
+    Short {
+        bytes: usize,
+    },
+    /// One of the example values. The server must not start.
+    Placeholder,
+}
+
+impl AuthConfig {
+    /// Classify the configured secret. Surrounding whitespace and case
+    /// are ignored when matching placeholders, so a copy that was
+    /// retyped or quoted differently is still caught.
+    pub fn session_secret_strength(&self) -> SessionSecretStrength {
+        let secret = self.session_secret.trim();
+        if PLACEHOLDER_SESSION_SECRETS
+            .iter()
+            .any(|placeholder| placeholder.eq_ignore_ascii_case(secret))
+        {
+            return SessionSecretStrength::Placeholder;
+        }
+        if secret.len() < MIN_SESSION_SECRET_BYTES {
+            return SessionSecretStrength::Short {
+                bytes: secret.len(),
+            };
+        }
+        SessionSecretStrength::Ok
+    }
+}
+
 // Bot-challenge config now lives in DB-backed `app_settings` (category
 // `bot_challenge`), read at request time by `DynamicBotChallengeVerifier`.
 // See migration 041 and `service::settings_service::get_bot_challenge_config`.

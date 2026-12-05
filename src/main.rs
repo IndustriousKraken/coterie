@@ -50,6 +50,23 @@ async fn main() -> anyhow::Result<()> {
          Ensure .env exists with all required fields (see .env.example).",
     );
 
+    match settings.auth.session_secret_strength() {
+        config::SessionSecretStrength::Ok => {}
+        config::SessionSecretStrength::Placeholder => anyhow::bail!(
+            "COTERIE__AUTH__SESSION_SECRET is still an example value copied from the \
+             documentation. It keys CSRF tokens and the encryption of stored secrets, so \
+             the server will not start with it. Generate one with `openssl rand -hex 32`."
+        ),
+        config::SessionSecretStrength::Short { bytes } => tracing::warn!(
+            "COTERIE__AUTH__SESSION_SECRET IS ONLY {} BYTES LONG. It keys CSRF tokens and \
+             the encryption of stored secrets; use at least {} random bytes \
+             (`openssl rand -hex 32`). Changing it later means re-entering the stored \
+             SMTP/Stripe/Discord secrets and re-enrolling 2FA — see docs/deploy/OPS.md.",
+            bytes,
+            config::MIN_SESSION_SECRET_BYTES
+        ),
+    }
+
     tracing::info!(
         "Starting Coterie server on {}:{}",
         settings.server.host,
