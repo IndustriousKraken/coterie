@@ -108,6 +108,7 @@ async fn charge_saved_card_happy_path() {
             "Annual dues",
             "idem-key-1",
             payment_id,
+            Some("annual"),
         )
         .await;
 
@@ -132,6 +133,10 @@ async fn charge_saved_card_happy_path() {
                 input.metadata.get("payment_id").unwrap(),
                 &payment_id.to_string()
             );
+            assert_eq!(
+                input.metadata.get("membership_type_slug").unwrap(),
+                "annual"
+            );
         }
         other => panic!("expected CreatePaymentIntent, got {:?}", other),
     }
@@ -155,6 +160,7 @@ async fn charge_saved_card_requires_action_returns_external_error() {
             "Annual dues",
             "idem-key-2",
             Uuid::new_v4(),
+            None,
         )
         .await
         .expect_err("must surface RequiresAction as error");
@@ -186,7 +192,15 @@ async fn charge_saved_card_member_without_customer_bails_before_stripe() {
 
     let (client, fake) = build_client_with_fake(pool);
     let err = client
-        .charge_saved_card(member.id, "pm_card_visa", 100, "x", "ikey", Uuid::new_v4())
+        .charge_saved_card(
+            member.id,
+            "pm_card_visa",
+            100,
+            "x",
+            "ikey",
+            Uuid::new_v4(),
+            None,
+        )
         .await
         .expect_err("must refuse");
 

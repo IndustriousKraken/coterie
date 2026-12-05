@@ -746,6 +746,7 @@ impl AutoRenew {
                 &description,
                 &idempotency_key,
                 payment_id,
+                membership_type.as_ref().map(|mt| mt.slug.as_str()),
             )
             .await
         {

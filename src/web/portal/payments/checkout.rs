@@ -200,6 +200,7 @@ pub async fn charge_saved_card_api(
             &description,
             &idempotency_key,
             payment_id,
+            Some(&membership_type.slug),
         )
         .await
     {

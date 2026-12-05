@@ -428,6 +428,114 @@ async fn pi_succeeded_retry_does_not_double_extend_dues() {
     );
 }
 
+/// A Pending saved-card dues payment for `amount_cents`, as
+/// `charge_saved_card_api` inserts it before calling Stripe.
+async fn insert_pending_dues_payment(
+    pool: &SqlitePool,
+    member_id: Uuid,
+    amount_cents: i64,
+) -> Uuid {
+    let payment_id = Uuid::new_v4();
+    insert_pending_payment(
+        pool,
+        Payment {
+            id: payment_id,
+            payer: Payer::Member(member_id),
+            amount_cents,
+            currency: "USD".to_string(),
+            status: PaymentStatus::Pending,
+            payment_method: PaymentMethod::Stripe,
+            external_id: None,
+            description: "Dues".to_string(),
+            kind: PaymentKind::Membership,
+            paid_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        },
+    )
+    .await;
+    payment_id
+}
+
+// The self-heal extends dues by the membership type the charge was for,
+// which is not necessarily the type the member is assigned.
+#[tokio::test]
+async fn pi_succeeded_extends_dues_by_the_type_that_was_paid_for() {
+    let h = build_harness().await;
+    let member_id = insert_member(&h.pool, Some("cus_paid_type"), BillingMode::Manual).await;
+
+    // The member is assigned a yearly type (fee 5000) and pays the seeded
+    // monthly 'member' type's fee (500).
+    let yearly_id = create_membership_type(&h.pool, "annual-plan", "yearly").await;
+    sqlx::query("UPDATE members SET membership_type_id = ? WHERE id = ?")
+        .bind(yearly_id.to_string())
+        .bind(member_id.to_string())
+        .execute(&h.pool)
+        .await
+        .expect("assign yearly type");
+
+    let payment_id = insert_pending_dues_payment(&h.pool, member_id, 5_00).await;
+    let pi = build_payment_intent(
+        "pi_paid_type",
+        5_00,
+        json!({
+            "payment_id": payment_id.to_string(),
+            "member_id": member_id.to_string(),
+            "membership_type_slug": "member",
+        }),
+    );
+
+    h.dispatcher
+        .dispatch_payment_intent_succeeded(pi, &h.billing)
+        .await
+        .expect("dispatch ok");
+
+    assert_eq!(payment_status(&h.pool, payment_id).await, "Completed");
+    let dues = member_dues_paid_until(&h.pool, member_id)
+        .await
+        .expect("dues extended");
+    assert!(
+        dues > Utc::now() + Duration::days(27) && dues < Utc::now() + Duration::days(32),
+        "a monthly fee buys one month, got {dues}",
+    );
+}
+
+// A charge whose amount is not the fee of the type it names extends
+// nothing and is left Pending for review.
+#[tokio::test]
+async fn pi_succeeded_refuses_to_extend_when_amount_is_not_the_types_fee() {
+    let h = build_harness().await;
+    let member_id = insert_member(&h.pool, Some("cus_wrong_fee"), BillingMode::Manual).await;
+    create_membership_type(&h.pool, "annual-plan", "yearly").await;
+
+    for (pi_id, slug) in [
+        ("pi_wrong_fee", "annual-plan"),
+        ("pi_no_type", "no-such-type"),
+    ] {
+        let payment_id = insert_pending_dues_payment(&h.pool, member_id, 5_00).await;
+        let pi = build_payment_intent(
+            pi_id,
+            5_00,
+            json!({
+                "payment_id": payment_id.to_string(),
+                "member_id": member_id.to_string(),
+                "membership_type_slug": slug,
+            }),
+        );
+
+        h.dispatcher
+            .dispatch_payment_intent_succeeded(pi, &h.billing)
+            .await
+            .expect("dispatch is a quiet no-op");
+
+        assert_eq!(payment_status(&h.pool, payment_id).await, "Pending");
+        assert!(
+            member_dues_paid_until(&h.pool, member_id).await.is_none(),
+            "dues must not advance for '{slug}'",
+        );
+    }
+}
+
 // ---------------------------------------------------------------------
 // 2. charge.refunded echo for an already-Refunded row is a no-op
 // ---------------------------------------------------------------------
@@ -1164,8 +1272,13 @@ async fn checkout_completed_but_unpaid_credits_nothing_until_it_settles() {
         .await
         .expect("unpaid completion is accepted");
     assert_eq!(payment_status(&h.pool, payment_id).await, "Pending");
-    assert!(payment_dues_extended_at(&h.pool, payment_id).await.is_none());
-    assert_eq!(member_dues_paid_until(&h.pool, member_id).await, dues_before);
+    assert!(payment_dues_extended_at(&h.pool, payment_id)
+        .await
+        .is_none());
+    assert_eq!(
+        member_dues_paid_until(&h.pool, member_id).await,
+        dues_before
+    );
 
     // The same session once the debit has settled.
     let paid = build_checkout_session(session_id, Some("pi_chk_unpaid"), metadata, 5000);
@@ -1174,7 +1287,9 @@ async fn checkout_completed_but_unpaid_credits_nothing_until_it_settles() {
         .await
         .expect("settled completion ok");
     assert_eq!(payment_status(&h.pool, payment_id).await, "Completed");
-    assert!(payment_dues_extended_at(&h.pool, payment_id).await.is_some());
+    assert!(payment_dues_extended_at(&h.pool, payment_id)
+        .await
+        .is_some());
 }
 
 #[tokio::test]

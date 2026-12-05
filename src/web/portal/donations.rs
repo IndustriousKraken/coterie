@@ -231,6 +231,7 @@ pub async fn donate_api(
                 &description,
                 &idempotency_key,
                 payment_id,
+                None,
             )
             .await
         {

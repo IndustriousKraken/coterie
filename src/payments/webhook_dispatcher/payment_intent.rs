@@ -129,9 +129,9 @@ impl WebhookDispatcher {
         // Post-work depends on payment kind. Donations have none — the
         // row flip is the entire job, so it stays terminal for them.
         // Membership payments need dues extended and (if auto-renew
-        // enrolled) the next renewal rescheduled. We look up the slug
-        // from the member's current membership_type since saved-card
-        // charges don't carry it on the Payment row.
+        // enrolled) the next renewal rescheduled, by the membership type
+        // the charge recorded in its metadata — and only when the amount
+        // is that type's fee.
         //
         // Critically, membership dues extend BEFORE the irreversible
         // Completed flip. extend_dues_for_payment_atomic is an
@@ -168,17 +168,44 @@ impl WebhookDispatcher {
                     return Ok(());
                 }
             };
-            let mt_id = member.membership_type_id;
-            let mt = self.membership_type_service.get(mt_id).await?;
-            let slug = match mt {
-                Some(t) => t.slug,
+            let slug = match intent.metadata.get("membership_type_slug") {
+                Some(purchased) => {
+                    let fee_cents = self
+                        .membership_type_service
+                        .get_by_slug(purchased)
+                        .await?
+                        .map(|t| i64::from(t.fee_cents));
+                    if fee_cents != Some(payment.amount_cents) {
+                        tracing::warn!(
+                            "PI {} paid {} for membership type '{}' (fee {:?}); can't extend \
+                             dues for payment {} (row left Pending for review)",
+                            intent.id,
+                            payment.amount_cents,
+                            purchased,
+                            fee_cents,
+                            payment_id,
+                        );
+                        return Ok(());
+                    }
+                    purchased.clone()
+                }
+                // PaymentIntents created before the purchased type was
+                // recorded: the member's assigned type is all there is.
                 None => {
-                    tracing::warn!(
-                        "Member {}'s membership_type {} not found; can't extend dues for payment {} \
-                         (row left Pending for review)",
-                        member_id, mt_id, payment_id,
-                    );
-                    return Ok(());
+                    let mt_id = member.membership_type_id;
+                    match self.membership_type_service.get(mt_id).await? {
+                        Some(t) => t.slug,
+                        None => {
+                            tracing::warn!(
+                                "Member {}'s membership_type {} not found; can't extend dues \
+                                 for payment {} (row left Pending for review)",
+                                member_id,
+                                mt_id,
+                                payment_id,
+                            );
+                            return Ok(());
+                        }
+                    }
                 }
             };
 
