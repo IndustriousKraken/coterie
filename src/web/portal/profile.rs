@@ -12,7 +12,10 @@ use sqlx::SqlitePool;
 
 use super::MemberInfo;
 use crate::{
-    api::middleware::auth::{CurrentUser, SessionInfo},
+    api::{
+        middleware::auth::{CurrentUser, SessionInfo},
+        state::{LoginLimiter, StepUpFactor},
+    },
     auth::{AuthService, CsrfService},
     config::Settings,
     repository::MemberRepository,
@@ -269,6 +272,7 @@ pub async fn update_password(
     State(auth_service): State<Arc<AuthService>>,
     State(settings): State<Arc<Settings>>,
     State(audit_service): State<Arc<AuditService>>,
+    State(login_limiter): State<LoginLimiter>,
     Extension(current_user): Extension<CurrentUser>,
     headers: axum::http::HeaderMap,
     jar: CookieJar,
@@ -307,6 +311,23 @@ pub async fn update_password(
         .into_response();
     }
 
+    // Checked before the hash is, so an over-limit attempt costs no
+    // Argon2 and learns nothing about the password.
+    if !login_limiter.0.check_member(
+        ip,
+        member_id,
+        StepUpFactor::Password,
+        "auth.password_changed",
+    ) {
+        return axum::response::Html(
+            r#"<div class="p-3 bg-red-50 text-red-800 rounded-md text-sm">
+                Too many attempts. Please try again later.
+            </div>"#
+                .to_string(),
+        )
+        .into_response();
+    }
+
     // Verify current password
     let password_hash = crate::auth::get_password_hash(&db_pool, &current_user.member.email)
         .await
@@ -323,6 +344,9 @@ pub async fn update_password(
     };
 
     if !password_valid {
+        login_limiter
+            .0
+            .record_member_failure(member_id, StepUpFactor::Password);
         crate::util::auth_log::denied(
             "auth.password_changed",
             "bad_password",

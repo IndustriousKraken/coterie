@@ -22,7 +22,10 @@ use uuid::Uuid;
 
 use super::{is_admin, MemberInfo};
 use crate::{
-    api::middleware::auth::{CurrentUser, SessionInfo},
+    api::{
+        middleware::auth::{CurrentUser, SessionInfo},
+        state::{CredentialLimiter, LoginLimiter, StepUpFactor},
+    },
     auth::{totp::EnrollmentOutcome, AuthService, CsrfService, TotpService},
     config::Settings,
     service::{
@@ -159,6 +162,7 @@ pub async fn enroll_start(
     State(csrf_service): State<Arc<CsrfService>>,
     State(db_pool): State<SqlitePool>,
     State(settings): State<Arc<Settings>>,
+    State(login_limiter): State<LoginLimiter>,
     Extension(current_user): Extension<CurrentUser>,
     Extension(session_info): Extension<SessionInfo>,
     headers: axum::http::HeaderMap,
@@ -176,7 +180,18 @@ pub async fn enroll_start(
         return already_enabled_html();
     }
 
+    if !login_limiter.0.check_member(
+        ip,
+        current_user.member.id,
+        StepUpFactor::Password,
+        "auth.totp_enrolled",
+    ) {
+        return too_many_attempts_html();
+    }
     if !current_password_matches(&db_pool, &current_user, &form.current_password).await {
+        login_limiter
+            .0
+            .record_member_failure(current_user.member.id, StepUpFactor::Password);
         crate::util::auth_log::denied(
             "auth.totp_enrolled",
             "bad_password",
@@ -377,37 +392,27 @@ pub async fn disable(
     State(db_pool): State<SqlitePool>,
     State(settings): State<Arc<Settings>>,
     State(auth_service): State<Arc<AuthService>>,
+    State(login_limiter): State<LoginLimiter>,
     Extension(current_user): Extension<CurrentUser>,
     headers: axum::http::HeaderMap,
     jar: CookieJar,
     axum::Form(form): axum::Form<DisableRequest>,
 ) -> Response {
     let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
-    let totp_ok = totp_service
-        .verify_for_member(
-            current_user.member.id,
-            &form.code,
-            &current_user.member.email,
-        )
-        .await
-        .unwrap_or(false);
-    let recovery_ok = if totp_ok {
-        false
-    } else {
-        crate::auth::recovery_codes::try_consume(&db_pool, current_user.member.id, &form.code)
-            .await
-            .unwrap_or(false)
-    };
-    if !totp_ok && !recovery_ok {
-        crate::util::auth_log::denied(
-            "auth.totp_disabled",
-            "totp_invalid",
-            Some(current_user.member.id),
-            Some(ip),
-            None,
-            None,
-        );
-        return error_html("Code didn't match. 2FA is still enabled.");
+    match second_factor_step_up(
+        &totp_service,
+        &db_pool,
+        &login_limiter.0,
+        ip,
+        &current_user,
+        &form.code,
+        "auth.totp_disabled",
+    )
+    .await
+    {
+        StepUp::Passed => {}
+        StepUp::Limited => return too_many_attempts_html(),
+        StepUp::Failed => return error_html("Code didn't match. 2FA is still enabled."),
     }
 
     if let Err(e) = totp_service.disable(current_user.member.id).await {
@@ -470,6 +475,7 @@ pub async fn regenerate_recovery_codes(
     State(audit_service): State<Arc<AuditService>>,
     State(db_pool): State<SqlitePool>,
     State(settings): State<Arc<Settings>>,
+    State(login_limiter): State<LoginLimiter>,
     Extension(current_user): Extension<CurrentUser>,
     headers: axum::http::HeaderMap,
     axum::Form(form): axum::Form<RegenerateRequest>,
@@ -485,31 +491,22 @@ pub async fn regenerate_recovery_codes(
         return error_html("Two-factor authentication isn't enabled.");
     }
 
-    let totp_ok = totp_service
-        .verify_for_member(
-            current_user.member.id,
-            &form.code,
-            &current_user.member.email,
-        )
-        .await
-        .unwrap_or(false);
-    let recovery_ok = if totp_ok {
-        false
-    } else {
-        crate::auth::recovery_codes::try_consume(&db_pool, current_user.member.id, &form.code)
-            .await
-            .unwrap_or(false)
-    };
-    if !totp_ok && !recovery_ok {
-        crate::util::auth_log::denied(
-            "auth.recovery_codes_regenerated",
-            "totp_invalid",
-            Some(current_user.member.id),
-            Some(ip),
-            None,
-            None,
-        );
-        return error_html("Code didn't match. Recovery codes were not regenerated.");
+    match second_factor_step_up(
+        &totp_service,
+        &db_pool,
+        &login_limiter.0,
+        ip,
+        &current_user,
+        &form.code,
+        "auth.recovery_codes_regenerated",
+    )
+    .await
+    {
+        StepUp::Passed => {}
+        StepUp::Limited => return too_many_attempts_html(),
+        StepUp::Failed => {
+            return error_html("Code didn't match. Recovery codes were not regenerated.")
+        }
     }
 
     let codes =
@@ -549,6 +546,49 @@ pub async fn regenerate_recovery_codes(
             .to_string(),
     })
     .into_response()
+}
+
+enum StepUp {
+    Passed,
+    Failed,
+    Limited,
+}
+
+/// The step-up `disable` and `regenerate` share: a current TOTP code or
+/// an unused recovery code, within the member's second-factor budget.
+/// A session alone is what these endpoints exist to distrust, so the
+/// budget is the member's, not the session's or the address's.
+async fn second_factor_step_up(
+    totp_service: &TotpService,
+    db_pool: &SqlitePool,
+    limiter: &CredentialLimiter,
+    ip: std::net::IpAddr,
+    current_user: &CurrentUser,
+    code: &str,
+    event: &str,
+) -> StepUp {
+    let member = &current_user.member;
+    if !limiter.check_member(ip, member.id, StepUpFactor::SecondFactor, event) {
+        return StepUp::Limited;
+    }
+    let totp_ok = totp_service
+        .verify_for_member(member.id, code, &member.email)
+        .await
+        .unwrap_or(false);
+    let passed = totp_ok
+        || crate::auth::recovery_codes::try_consume(db_pool, member.id, code)
+            .await
+            .unwrap_or(false);
+    if passed {
+        return StepUp::Passed;
+    }
+    limiter.record_member_failure(member.id, StepUpFactor::SecondFactor);
+    crate::util::auth_log::denied(event, "totp_invalid", Some(member.id), Some(ip), None, None);
+    StepUp::Failed
+}
+
+fn too_many_attempts_html() -> Response {
+    error_html("Too many attempts. Please try again later.")
 }
 
 async fn current_password_matches(

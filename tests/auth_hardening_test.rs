@@ -703,3 +703,151 @@ async fn log_mode_email_logs_the_envelope_but_not_the_body() {
     sender.send(&reset_email()).await.unwrap();
     assert!(log.text().contains("RESET-TOKEN-PLAINTEXT"));
 }
+
+// ---------------------------------------------------------------------
+// A5 + I12: step-up prompts have a per-account attempt limit
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn two_factor_disable_stops_accepting_codes_after_repeated_failures() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, email, _) = active_member(&state, PASSWORD).await;
+    let totp = enrol(&state, member_id, &email).await;
+    let (session, csrf) = session_and_csrf(&state, member_id).await;
+    let disable = "/portal/profile/security/totp/disable";
+
+    for _ in 0..5 {
+        post_portal_form(
+            &app,
+            disable,
+            &session,
+            form(&[("csrf_token", &csrf), ("code", "000000")]),
+        )
+        .await;
+    }
+    post_portal_form(
+        &app,
+        disable,
+        &session,
+        form(&[
+            ("csrf_token", &csrf),
+            ("code", &totp.generate_current().unwrap()),
+        ]),
+    )
+    .await;
+
+    assert!(
+        state
+            .service_context
+            .totp_service
+            .is_enabled(member_id)
+            .await
+            .unwrap(),
+        "after five wrong codes even the right one must be refused for the window"
+    );
+}
+
+#[tokio::test]
+async fn recovery_code_regeneration_stops_accepting_codes_after_repeated_failures() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, email, _) = active_member(&state, PASSWORD).await;
+    let totp = enrol(&state, member_id, &email).await;
+    let (session, csrf) = session_and_csrf(&state, member_id).await;
+    let regenerate = "/portal/profile/security/totp/recovery-codes/regenerate";
+
+    for _ in 0..5 {
+        post_portal_form(
+            &app,
+            regenerate,
+            &session,
+            form(&[("csrf_token", &csrf), ("code", "000000")]),
+        )
+        .await;
+    }
+    let (_, _, body) = post_portal_form(
+        &app,
+        regenerate,
+        &session,
+        form(&[
+            ("csrf_token", &csrf),
+            ("code", &totp.generate_current().unwrap()),
+        ]),
+    )
+    .await;
+
+    assert!(!body.contains("New recovery codes generated"), "{body}");
+}
+
+#[tokio::test]
+async fn password_change_stops_checking_the_current_password_after_repeated_failures() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, _email, _) = active_member(&state, PASSWORD).await;
+    let (session, csrf) = session_and_csrf(&state, member_id).await;
+    let new_password = "Brand-New-Passw0rd";
+    let attempt = |current: &str| {
+        form(&[
+            ("csrf_token", &csrf),
+            ("current_password", current),
+            ("new_password", new_password),
+            ("confirm_password", new_password),
+        ])
+    };
+
+    for _ in 0..5 {
+        post_portal_form(
+            &app,
+            "/portal/profile/password",
+            &session,
+            attempt("Not-The-Password-1"),
+        )
+        .await;
+    }
+    let (_, _, body) = post_portal_form(
+        &app,
+        "/portal/profile/password",
+        &session,
+        attempt(PASSWORD),
+    )
+    .await;
+
+    assert!(!body.contains("Password updated successfully"), "{body}");
+}
+
+#[tokio::test]
+async fn a_six_digit_code_is_never_compared_against_the_recovery_codes() {
+    use coterie::auth::recovery_codes;
+    let (pool, state, _app) = harness().await;
+    let (member_id, _email, _) = active_member(&state, PASSWORD).await;
+    let codes = recovery_codes::issue_for_member(&pool, member_id)
+        .await
+        .unwrap();
+
+    // The comparison needs the stored hashes. With the pool closed, an
+    // input that gets as far as comparing is an error; one refused on
+    // its shape is a plain "no".
+    let closed = fresh_pool().await;
+    closed.close().await;
+    for not_a_recovery_code in [
+        "123456",
+        "123 456",
+        "",
+        "ABCD-EFGH-JKM",
+        "ABCD-EFGH-JKMN-PQRS",
+    ] {
+        assert!(
+            matches!(
+                recovery_codes::try_consume(&closed, member_id, not_a_recovery_code).await,
+                Ok(false)
+            ),
+            "{not_a_recovery_code:?} must be refused before any lookup"
+        );
+    }
+    assert!(recovery_codes::try_consume(&closed, member_id, &codes[0])
+        .await
+        .is_err());
+
+    let typed = codes[0].to_lowercase().replace('-', " ");
+    assert!(recovery_codes::try_consume(&pool, member_id, &typed)
+        .await
+        .unwrap());
+}
