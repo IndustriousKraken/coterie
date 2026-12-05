@@ -13,9 +13,11 @@ use tokio::fs;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+use crate::api::middleware::auth::optional_member;
 use crate::auth::AuthService;
 use crate::config::Settings;
 use crate::error::{AppError, Result};
+use crate::repository::MemberRepository;
 
 /// Allowed image extensions
 const ALLOWED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp"];
@@ -419,12 +421,15 @@ async fn is_public_image(db_pool: &SqlitePool, filename: &str) -> bool {
 /// Submission attachments are not reachable here at all — they live in
 /// the private root, which this handler never joins onto — so there is no
 /// attachment allow-or-deny decision left to make and no `submissions`
-/// lookup. Anything the public-image allow-list cannot affirm requires an
-/// authenticated session.
+/// lookup. Anything the public-image allow-list cannot affirm requires
+/// the session of a member in good standing (Active or Honorary) — the
+/// same bar as the portal pages that show these images, so a Pending,
+/// Expired or Suspended account's session opens nothing here either.
 pub async fn serve_upload(
     State(settings): State<Arc<Settings>>,
     State(db_pool): State<SqlitePool>,
     State(auth_service): State<Arc<AuthService>>,
+    State(member_repo): State<Arc<dyn MemberRepository>>,
     jar: CookieJar,
     Path(filename): Path<String>,
 ) -> Response {
@@ -435,22 +440,13 @@ pub async fn serve_upload(
 
     // Allow-list: serve outright only what the database affirms is public.
     // Everything else — a members-only image, an image whose row is gone,
-    // a file nothing claims — requires a session.
-    if !is_public_image(&db_pool, &filename).await {
-        let is_authenticated = if let Some(session_cookie) = jar.get("session") {
-            auth_service
-                .validate_session(session_cookie.value())
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-        } else {
-            false
-        };
-
-        if !is_authenticated {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
+    // a file nothing claims — requires a member in good standing.
+    if !is_public_image(&db_pool, &filename).await
+        && optional_member(&auth_service, member_repo.as_ref(), &jar)
+            .await
+            .is_none()
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
 
     // The PUBLIC root, always — the private root is never joined here.

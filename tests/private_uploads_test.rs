@@ -375,6 +375,51 @@ async fn announcement_image_follows_its_public_flag() {
     assert_eq!(status_of(&app, &uri, Some(&session)).await, StatusCode::OK);
 }
 
+/// A session is not enough for a members-only image: the member behind
+/// it must be one the portal would let in.
+#[tokio::test]
+async fn members_only_image_needs_a_member_in_good_standing() {
+    let pool = fresh_pool().await;
+    let (state, _data) = scratch_state(pool.clone()).await;
+    let (member, session) = make_session(&state, false).await;
+    let members_only = announcement_with_image(&state, false).await;
+    let public = announcement_with_image(&state, true).await;
+    let app = coterie::web::create_web_routes(state.clone());
+    let uri = format!("/uploads/{}", members_only);
+
+    for (status, expected) in [
+        (MemberStatus::Pending, StatusCode::UNAUTHORIZED),
+        (MemberStatus::Expired, StatusCode::UNAUTHORIZED),
+        (MemberStatus::Suspended, StatusCode::UNAUTHORIZED),
+        (MemberStatus::Honorary, StatusCode::OK),
+        (MemberStatus::Active, StatusCode::OK),
+    ] {
+        state
+            .service_context
+            .member_repo
+            .update(
+                member,
+                UpdateMemberRequest {
+                    status: Some(status),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("set status");
+        assert_eq!(
+            status_of(&app, &uri, Some(&session)).await,
+            expected,
+            "{status:?}"
+        );
+    }
+
+    // A public image needs no session at all, whatever one is presented.
+    assert_eq!(
+        status_of(&app, &format!("/uploads/{}", public), Some("not-a-session")).await,
+        StatusCode::OK
+    );
+}
+
 #[tokio::test]
 async fn public_route_makes_no_attachment_decision() {
     let pool = fresh_pool().await;
