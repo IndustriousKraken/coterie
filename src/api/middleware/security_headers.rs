@@ -40,8 +40,14 @@ const MAX_REWRITE_BYTES: usize = 4 * 1024 * 1024;
 /// Alpine.js: served via the CSP build (no `Function()` constructor),
 /// so we don't need `'unsafe-eval'`.
 ///
-/// CDN scripts are pinned with SRI hashes in the HTML.
-/// Stripe.js is loaded from js.stripe.com on payment pages only.
+/// Every script is served from this origin except Stripe.js, loaded
+/// from js.stripe.com on payment pages only.
+///
+/// `form-action` keeps a form — including one injected into a page —
+/// from posting anywhere but here. Stripe Checkout is listed because
+/// the public registration forms are plain form posts that this server
+/// answers with a redirect to it, and browsers apply `form-action` to
+/// the redirect as well as to the form's own target.
 pub async fn security_headers(
     State(state): State<AppState>,
     request: Request,
@@ -69,14 +75,15 @@ pub async fn security_headers(
 
     let csp = format!(
         "default-src 'self'; \
-         script-src 'self' 'nonce-{nonce}' 'strict-dynamic' https://js.stripe.com https://unpkg.com; \
+         script-src 'self' 'nonce-{nonce}' 'strict-dynamic' https://js.stripe.com; \
          style-src 'self' 'unsafe-inline'; \
          img-src 'self' data:; \
          connect-src 'self' https://api.stripe.com; \
          frame-src https://js.stripe.com https://hooks.stripe.com https://challenges.cloudflare.com; \
          frame-ancestors 'none'; \
          object-src 'none'; \
-         base-uri 'self'",
+         base-uri 'self'; \
+         form-action 'self' https://checkout.stripe.com",
     );
     if let Ok(value) = HeaderValue::from_str(&csp) {
         headers.insert(header::CONTENT_SECURITY_POLICY, value);

@@ -42,10 +42,25 @@ async fn assert_csp_enforced(resp: Response, uri: &str) {
         .map(str::trim)
         .find(|directive| directive.starts_with("script-src"))
         .expect("script-src directive");
-    assert!(!script_src.contains("'unsafe-inline'"), "{uri}: {script_src}");
+    assert!(
+        !script_src.contains("'unsafe-inline'"),
+        "{uri}: {script_src}"
+    );
     assert!(!script_src.contains("'unsafe-eval'"), "{uri}: {script_src}");
     assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
     assert!(csp.contains("object-src 'none'"), "{uri}: {csp}");
+    let form_action = csp
+        .split(';')
+        .map(str::trim)
+        .find(|directive| directive.starts_with("form-action"))
+        .unwrap_or_else(|| panic!("{uri}: no form-action directive in {csp}"));
+    // Checkout is there for the public registration forms, whose post is
+    // answered with a redirect to it; nothing else may receive a form.
+    assert_eq!(
+        form_action, "form-action 'self' https://checkout.stripe.com",
+        "{uri}"
+    );
+    assert!(!csp.contains("unpkg.com"), "{uri}: {csp}");
     assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY", "{uri}");
     assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{uri}");
     assert!(headers.contains_key(header::REFERRER_POLICY), "{uri}");
@@ -62,11 +77,17 @@ async fn assert_csp_enforced(resp: Response, uri: &str) {
         "{uri}: the nonce placeholder was sent unsubstituted"
     );
     let expected = format!(r#"nonce="{nonce}""#);
-    let scripts: Vec<&str> = html.match_indices("<script").map(|(i, _)| &html[i..]).collect();
+    let scripts: Vec<&str> = html
+        .match_indices("<script")
+        .map(|(i, _)| &html[i..])
+        .collect();
     assert!(!scripts.is_empty(), "{uri}: page has scripts");
     for script in scripts {
         let tag = &script[..script.find('>').unwrap_or(script.len())];
-        assert!(tag.contains(&expected), "{uri}: script without the nonce: {tag}");
+        assert!(
+            tag.contains(&expected),
+            "{uri}: script without the nonce: {tag}"
+        );
     }
 }
 
@@ -144,7 +165,12 @@ async fn two_requests_never_share_a_nonce() {
     for _ in 0..2 {
         let resp = app
             .clone()
-            .oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         seen.push(
