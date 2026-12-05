@@ -186,6 +186,23 @@ subscribe to, API version) end-to-end.
 
 ## 5. Install the OpenRC service
 
+Create the first admin **before** the first start. Until an admin
+exists, `/setup` lets whoever reaches the site first create one; an
+admin made here means that page is never open. The password needs 10
+or more characters with an upper-case letter, a lower-case letter and a
+digit.
+
+```sh
+umask 077
+printf '%s' 'YOUR-PASSWORD' > /root/coterie-admin-pw
+/opt/coterie/create_admin --email you@example.org \
+    --username admin --full-name "Your Name" \
+    --password-file /root/coterie-admin-pw
+shred -u /root/coterie-admin-pw
+# create_admin ran as root and created the database:
+chown -R coterie:coterie /var/lib/coterie
+```
+
 ```sh
 # The wrapper script + init script
 install -m 0755 -o coterie -g coterie \
@@ -245,8 +262,8 @@ Point your domain at the host's public IP. From your laptop:
 dig +short coterie.example.com
 ```
 
-Wait for propagation, then visit `https://coterie.example.com` —
-setup page appears, create your first admin.
+Wait for propagation, then visit `https://coterie.example.com` and
+sign in with the admin you created in step 5.
 
 ---
 

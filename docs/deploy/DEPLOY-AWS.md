@@ -316,13 +316,28 @@ aws ec2 associate-address --instance-id "$INSTANCE_ID" \
 
 ## 9. Start Coterie
 
+Create the first admin **before** the first start. Until an admin
+exists, `/setup` lets whoever reaches the site first create one; an
+admin made here means that page is never open. The password needs 10
+or more characters with an upper-case letter, a lower-case letter and a
+digit.
+
+```bash
+sudo sh -c "umask 077; printf '%s' 'YOUR-PASSWORD' > /root/coterie-admin-pw"
+sudo /opt/coterie/create_admin --email you@example.org \
+    --username admin --full-name "Your Name" \
+    --password-file /root/coterie-admin-pw
+sudo shred -u /root/coterie-admin-pw
+# create_admin ran as root and created the database:
+sudo chown -R coterie:coterie /var/lib/coterie
+```
+
 ```bash
 sudo systemctl enable --now coterie
 sudo journalctl -u coterie -f
 ```
 
-Visit `https://coterie.example.com` — setup page appears, create your
-first admin.
+Visit `https://coterie.example.com` and sign in with that admin.
 
 ---
 

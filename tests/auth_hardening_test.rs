@@ -1071,3 +1071,49 @@ async fn requesting_a_new_reset_link_retires_the_earlier_one() {
     let (status, _, _) = post_form(&app, "/reset-password", reset(&tokens[1])).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+// ---------------------------------------------------------------------
+// A10 / I7: the first admin is created before first start, with a
+// password that meets the policy
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn create_admin_applies_the_password_policy() {
+    for weak in ["short1A", "alllowercase123", "ALLUPPERCASE123", "NoDigitsAtAll"] {
+        let pool = fresh_pool().await;
+        let result =
+            coterie::admin_cli::run_with_pool(&admin_cli_args("founder", weak), &pool).await;
+        assert!(result.is_err(), "{weak:?} must be refused");
+        assert_eq!(member_count(&pool).await, 0);
+    }
+
+    let pool = fresh_pool().await;
+    coterie::admin_cli::run_with_pool(&admin_cli_args("founder", "BootstrapPass1"), &pool)
+        .await
+        .expect("a password that meets the policy is accepted");
+    assert_eq!(member_count(&pool).await, 1);
+}
+
+#[test]
+fn manual_install_instructions_create_the_admin_before_the_first_start() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (file, start) in [
+        ("deploy/release-deploy.sh", "systemctl start coterie"),
+        ("deploy/install.sh", "systemctl enable --now coterie"),
+        ("docs/deploy/DEPLOY-DIGITALOCEAN.md", "\nsystemctl enable --now coterie"),
+        ("docs/deploy/DEPLOY-AWS.md", "systemctl enable --now coterie"),
+        ("docs/deploy/DEPLOY-ALPINE.md", "rc-service coterie start"),
+    ] {
+        let text = std::fs::read_to_string(root.join(file)).expect("read instructions");
+        let create = text
+            .find("create_admin --email")
+            .unwrap_or_else(|| panic!("{file} never runs create_admin"));
+        let first_start = text
+            .find(start)
+            .unwrap_or_else(|| panic!("{file} no longer starts the service with {start:?}"));
+        assert!(
+            create < first_start,
+            "{file} must create the admin before it starts the service"
+        );
+    }
+}
