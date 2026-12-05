@@ -749,7 +749,8 @@ async fn a_reset_for_an_unknown_address_is_logged_but_not_revealed() {
 
     assert_eq!(known_status, unknown_status);
     assert_eq!(
-        known_body, unknown_body,
+        common::without_nonces(&known_body),
+        common::without_nonces(&unknown_body),
         "the reset form must answer identically for a known and an unknown address"
     );
 

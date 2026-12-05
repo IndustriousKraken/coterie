@@ -38,6 +38,22 @@ use coterie::{
 use sqlx::{Executor, SqlitePool};
 use uuid::Uuid;
 
+/// `html` with every script nonce blanked. Each response carries a fresh
+/// nonce, so two renderings of the same page are compared through this.
+pub fn without_nonces(html: &str) -> String {
+    const ATTRIBUTE: &str = "nonce=\"";
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find(ATTRIBUTE) {
+        let value = start + ATTRIBUTE.len();
+        out.push_str(&rest[..value]);
+        rest = &rest[value..];
+        rest = &rest[rest.find('"').unwrap_or(rest.len())..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A temp directory that removes itself, so a test run leaves nothing
 /// behind even when an assertion blows up mid-way.
 pub struct TempDir(PathBuf);

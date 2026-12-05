@@ -300,7 +300,8 @@ async fn a_session_that_does_not_validate_renders_the_guest_page() {
     let (status, body) = get(&app, &uri, Some("session=not-a-real-token")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body, anonymous,
+        common::without_nonces(&body),
+        common::without_nonces(&anonymous),
         "a garbage cookie must render exactly the anonymous page",
     );
 
@@ -316,7 +317,8 @@ async fn a_session_that_does_not_validate_renders_the_guest_page() {
     let (status, body) = get(&app, &uri, Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body, anonymous,
+        common::without_nonces(&body),
+        common::without_nonces(&anonymous),
         "an expired session must render exactly the anonymous page",
     );
     assert!(
