@@ -144,6 +144,16 @@ fn totp_for(secret_base32: &str, email: &str) -> TOTP {
     .expect("totp")
 }
 
+/// A code for the next time step: inside the verifier's clock-skew
+/// allowance, and not the one enrolment just used.
+fn next_code(totp: &TOTP) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    totp.generate(now + 30)
+}
+
 /// Enrol `member_id` through the service and return the authenticator
 /// that now belongs to the account.
 async fn enrol(state: &AppState, member_id: Uuid, email: &str) -> TOTP {
@@ -202,7 +212,7 @@ async fn enrol_confirm_refuses_an_account_that_already_has_two_factor() {
     );
     assert!(
         totp_service
-            .verify_for_member(member_id, &owners.generate_current().unwrap(), &email)
+            .verify_for_member(member_id, &next_code(&owners), &email)
             .await
             .unwrap(),
         "the owner's authenticator must still work"
@@ -230,7 +240,7 @@ async fn confirm_enrollment_never_overwrites_an_existing_secret() {
 
     assert!(!replaced, "a second enrolment must report failure");
     assert!(totp_service
-        .verify_for_member(member_id, &owners.generate_current().unwrap(), &email)
+        .verify_for_member(member_id, &next_code(&owners), &email)
         .await
         .unwrap());
 }
@@ -398,10 +408,7 @@ async fn disabling_two_factor_ends_the_members_other_sessions() {
         &app,
         "/portal/profile/security/totp/disable",
         &session,
-        form(&[
-            ("csrf_token", &csrf),
-            ("code", &totp.generate_current().unwrap()),
-        ]),
+        form(&[("csrf_token", &csrf), ("code", &next_code(&totp))]),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -729,10 +736,7 @@ async fn two_factor_disable_stops_accepting_codes_after_repeated_failures() {
         &app,
         disable,
         &session,
-        form(&[
-            ("csrf_token", &csrf),
-            ("code", &totp.generate_current().unwrap()),
-        ]),
+        form(&[("csrf_token", &csrf), ("code", &next_code(&totp))]),
     )
     .await;
 
@@ -768,10 +772,7 @@ async fn recovery_code_regeneration_stops_accepting_codes_after_repeated_failure
         &app,
         regenerate,
         &session,
-        form(&[
-            ("csrf_token", &csrf),
-            ("code", &totp.generate_current().unwrap()),
-        ]),
+        form(&[("csrf_token", &csrf), ("code", &next_code(&totp))]),
     )
     .await;
 
@@ -850,4 +851,104 @@ async fn a_six_digit_code_is_never_compared_against_the_recovery_codes() {
     assert!(recovery_codes::try_consume(&pool, member_id, &typed)
         .await
         .unwrap());
+}
+
+// ---------------------------------------------------------------------
+// A6: the login second factor is budgeted per member and used once
+// ---------------------------------------------------------------------
+
+/// Pass the password step for an enrolled member and return the
+/// `pending_login` cookie value that carries them to the second step.
+async fn pending_login(app: &Router, identifier: &str, password: &str) -> String {
+    let (_, headers, body) = post_json(
+        app,
+        "/login",
+        serde_json::json!({ "username": identifier, "password": password }),
+    )
+    .await;
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| {
+            let value = v.strip_prefix("pending_login=")?.split(';').next()?;
+            (!value.is_empty()).then(|| value.to_string())
+        })
+        .unwrap_or_else(|| panic!("no pending_login cookie: {body}"))
+}
+
+async fn post_login_totp(app: &Router, pending: &str, code: &str) -> StatusCode {
+    send(
+        app,
+        Request::builder()
+            .method("POST")
+            .uri("/login/totp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, format!("pending_login={pending}"))
+            .body(Body::from(serde_json::json!({ "code": code }).to_string()))
+            .unwrap(),
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn a_totp_code_that_was_accepted_is_not_accepted_again() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, email, _) = active_member(&state, PASSWORD).await;
+    let totp = enrol(&state, member_id, &email).await;
+    let code = next_code(&totp);
+
+    let first = pending_login(&app, &email, PASSWORD).await;
+    assert_eq!(post_login_totp(&app, &first, &code).await, StatusCode::OK);
+
+    let second = pending_login(&app, &email, PASSWORD).await;
+    assert_eq!(
+        post_login_totp(&app, &second, &code).await,
+        StatusCode::UNAUTHORIZED,
+        "the same code must not complete a second login"
+    );
+}
+
+#[tokio::test]
+async fn the_code_that_confirmed_enrolment_cannot_be_replayed_at_login() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, email, _) = active_member(&state, PASSWORD).await;
+    let totp_service = &state.service_context.totp_service;
+    let init = totp_service.begin_enrollment(&email).expect("begin");
+    let enrolment_code = totp_for(&init.secret_base32, &email)
+        .generate_current()
+        .unwrap();
+    assert!(totp_service
+        .confirm_enrollment(member_id, &init.secret_base32, &enrolment_code, &email)
+        .await
+        .unwrap());
+
+    let pending = pending_login(&app, &email, PASSWORD).await;
+    assert_eq!(
+        post_login_totp(&app, &pending, &enrolment_code).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn signing_in_under_another_identifier_does_not_refill_the_second_factor_budget() {
+    let (_pool, state, app) = harness().await;
+    let (member_id, email, username) = active_member(&state, PASSWORD).await;
+    let totp = enrol(&state, member_id, &email).await;
+
+    let by_username = pending_login(&app, &username, PASSWORD).await;
+    for _ in 0..5 {
+        assert_eq!(
+            post_login_totp(&app, &by_username, "000000").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    let by_email = pending_login(&app, &email, PASSWORD).await;
+    assert_eq!(
+        post_login_totp(&app, &by_email, &next_code(&totp)).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "five wrong codes close the second factor for the member, however they sign in"
+    );
 }

@@ -937,7 +937,7 @@ async fn disabling_two_factor_writes_exactly_one_audit_row() {
         .expect("confirm"));
 
     let (session, csrf) = session_and_csrf(&state, member_id).await;
-    let disable_code = totp.generate_current().expect("code");
+    let disable_code = common::fresh_totp_code(&totp);
     let body = format!(
         "csrf_token={}&code={}",
         urlencode(&csrf),

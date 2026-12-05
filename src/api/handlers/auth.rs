@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::{
-    api::state::{self, LoginLimiter},
+    api::state::{self, LoginLimiter, StepUpFactor},
     auth::{self, AuthService, PendingLoginService, TotpService},
     config::Settings,
     error::{AppError, Result},
@@ -311,11 +311,20 @@ pub async fn login_totp(
     //
     // Keyed on the identifier the first factor was SUBMITTED with, which
     // the pending login carries — the budget is keyed as submitted so
-    // spending it can't reveal which accounts exist, and re-deriving a
-    // key from the member here would key the two factors differently.
+    // spending it can't reveal which accounts exist.
     // (The email is the fallback only for rows minted before that column.)
+    //
+    // On top of it, the member's own second-factor budget — see the
+    // same check in `web::templates::auth::login_totp_handler`.
     let budget_key = pending.identifier.as_deref().unwrap_or(&member.email);
-    if !login_limiter.0.check(ip, budget_key, "auth.totp") {
+    if !login_limiter.0.check(ip, budget_key, "auth.totp")
+        || !login_limiter.0.check_member(
+            ip,
+            member.id,
+            StepUpFactor::SecondFactor,
+            "auth.totp",
+        )
+    {
         return Err(AppError::TooManyRequests);
     }
 
@@ -337,6 +346,9 @@ pub async fn login_totp(
     };
     if !totp_ok && !used_recovery {
         login_limiter.0.record_failure(ip, budget_key);
+        login_limiter
+            .0
+            .record_member_failure(member.id, StepUpFactor::SecondFactor);
         auth_log::denied(
             "auth.totp",
             "totp_invalid",

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::{
-    api::state::LoginLimiter,
+    api::state::{LoginLimiter, StepUpFactor},
     auth::{AuthService, CsrfService, PendingLoginService, TotpService},
     config::Settings,
     repository::MemberRepository,
@@ -776,12 +776,25 @@ pub async fn login_totp_handler(
     // Keyed on the identifier the first factor was SUBMITTED with, which
     // the pending login carries. This surface accepts a username or an
     // email, and the budget is keyed as submitted so spending it can't
-    // reveal which accounts exist — re-deriving a key from the member
-    // here would give username logins a second, fresh budget for the
-    // code space. (The email is the fallback only for rows minted
-    // before that column existed.)
+    // reveal which accounts exist. (The email is the fallback only for
+    // rows minted before that column existed.)
+    //
+    // That budget is one per spelling, so on its own it gave someone
+    // holding the password five guesses under the username and five
+    // more under the email. The member's own second-factor budget sits
+    // on top: one allowance however the first factor was typed, on
+    // either surface, shared with the portal's step-up prompts. The
+    // caller is here with the right password, so keying on the member
+    // tells them nothing new.
     let budget_key = pending.identifier.as_deref().unwrap_or(&member.email);
-    if !login_limiter.0.check(ip, budget_key, "auth.totp") {
+    if !login_limiter.0.check(ip, budget_key, "auth.totp")
+        || !login_limiter.0.check_member(
+            ip,
+            member.id,
+            StepUpFactor::SecondFactor,
+            "auth.totp",
+        )
+    {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(LoginResponse {
@@ -814,6 +827,9 @@ pub async fn login_totp_handler(
 
     if !totp_ok && !used_recovery {
         login_limiter.0.record_failure(ip, budget_key);
+        login_limiter
+            .0
+            .record_member_failure(member.id, StepUpFactor::SecondFactor);
         auth_log::denied(
             "auth.totp",
             "totp_invalid",

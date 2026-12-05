@@ -153,7 +153,8 @@ impl RateLimiter {
 }
 
 /// Failure budget for the credential endpoints (`/auth/login`, `/login`,
-/// `/auth/login/totp`, `/login/totp`).
+/// `/auth/login/totp`, `/login/totp`) and for the password and
+/// second-factor prompts inside the portal.
 ///
 /// Two things separate this from [`RateLimiter`]:
 ///

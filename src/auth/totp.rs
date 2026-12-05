@@ -10,6 +10,8 @@
 //!     decide whether to require the second step.
 //!   - `totp_recovery_codes` — JSON array of argon2-hashed one-time
 //!     codes. Owned by `recovery_codes.rs`.
+//!   - `totp_last_step` — the time step of the last code accepted. A
+//!     code is accepted once: only a step newer than this verifies.
 //!
 //! Convention: callers hold the `TotpService` (constructed once at
 //! startup), pass the `Pool` and per-request data in. The only state
@@ -210,9 +212,9 @@ impl TotpService {
     ) -> Result<bool> {
         let secret = decode_base32(secret_base32)?;
         let totp = build_totp(secret.clone(), &self.issuer, account_name)?;
-        if !check_code(&totp, code) {
+        let Some(step) = matching_step(&totp, code, unix_now()) else {
             return Ok(false);
-        }
+        };
 
         // Encrypt the plaintext secret (base32 form) so we can
         // round-trip it later via the same path as decode in
@@ -223,10 +225,12 @@ impl TotpService {
             "UPDATE members \
              SET totp_secret_encrypted = ?, \
                  totp_enabled_at = CURRENT_TIMESTAMP, \
+                 totp_last_step = ?, \
                  updated_at = CURRENT_TIMESTAMP \
              WHERE id = ? AND totp_enabled_at IS NULL",
         )
         .bind(&encrypted)
+        .bind(step as i64)
         .bind(member_id.to_string())
         .execute(&self.pool)
         .await
@@ -240,6 +244,13 @@ impl TotpService {
     /// undecryptable, or the code doesn't match. Distinct error vs
     /// false-result: only Database / Internal errors bubble up; bad
     /// codes are not errors.
+    ///
+    /// Accepting a code uses it up. The code's time step is stored and
+    /// only a newer step verifies afterwards, so the same code — or an
+    /// older one still inside the skew window — is `Ok(false)` the
+    /// second time, including the code that confirmed enrolment. The
+    /// compare-and-store is one conditional UPDATE: of two concurrent
+    /// calls with the same code, one returns `true`.
     pub async fn verify_for_member(
         &self,
         member_id: Uuid,
@@ -274,7 +285,23 @@ impl TotpService {
         };
         let secret = decode_base32(&secret_base32)?;
         let totp = build_totp(secret, &self.issuer, account_name)?;
-        Ok(check_code(&totp, code))
+        let Some(step) = matching_step(&totp, code, unix_now()) else {
+            return Ok(false);
+        };
+
+        let accepted = sqlx::query(
+            "UPDATE members SET totp_last_step = ? \
+             WHERE id = ? AND totp_enabled_at IS NOT NULL \
+               AND (totp_last_step IS NULL OR totp_last_step < ?)",
+        )
+        .bind(step as i64)
+        .bind(member_id.to_string())
+        .bind(step as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(AppError::Database)?;
+
+        Ok(accepted.rows_affected() == 1)
     }
 
     /// Wipe TOTP state for a member: clears the secret, `totp_enabled_at`,
@@ -290,6 +317,7 @@ impl TotpService {
              SET totp_secret_encrypted = NULL, \
                  totp_enabled_at = NULL, \
                  totp_recovery_codes = NULL, \
+                 totp_last_step = NULL, \
                  updated_at = CURRENT_TIMESTAMP \
              WHERE id = ?",
         )
@@ -344,12 +372,36 @@ fn build_totp(secret: Vec<u8>, issuer: &str, account_name: &str) -> Result<TOTP>
     .map_err(|e| AppError::Internal(format!("TOTP construction failed: {}", e)))
 }
 
-fn check_code(totp: &TOTP, code: &str) -> bool {
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The time step `code` is valid for at `now`, looking `SKEW` steps
+/// either side, or `None` if it matches none of them. The newest
+/// matching step wins, so accepting it also retires every older one.
+fn matching_step(totp: &TOTP, code: &str, now: u64) -> Option<u64> {
+    use subtle::ConstantTimeEq;
+
     let trimmed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     if trimmed.len() != DIGITS || !trimmed.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    totp.check_current(&trimmed).unwrap_or(false)
+    let current = now / STEP;
+    let skew = u64::from(SKEW);
+    (current.saturating_sub(skew)..=current + skew)
+        .rev()
+        .find(|step| {
+            let expected = totp.generate(step * STEP);
+            bool::from(expected.as_bytes().ct_eq(trimmed.as_bytes()))
+        })
+}
+
+#[cfg(test)]
+fn check_code(totp: &TOTP, code: &str) -> bool {
+    matching_step(totp, code, unix_now()).is_some()
 }
 
 fn decode_base32(s: &str) -> Result<Vec<u8>> {
@@ -425,6 +477,23 @@ mod tests {
         assert!(!check_code(&totp, "abcdef"));
         assert!(!check_code(&totp, "12345")); // wrong length
         assert!(!check_code(&totp, "        ")); // empty after trim
+    }
+
+    #[test]
+    fn matching_step_names_the_step_within_one_of_now() {
+        let (totp, _) = fresh_totp_with_secret();
+        let now = 1_700_000_000;
+        let step = now / STEP;
+        for candidate in [step - 1, step, step + 1] {
+            assert_eq!(
+                matching_step(&totp, &totp.generate(candidate * STEP), now),
+                Some(candidate)
+            );
+        }
+        for outside in [step - 2, step + 2] {
+            let code = totp.generate(outside * STEP);
+            assert_ne!(matching_step(&totp, &code, now), Some(outside));
+        }
     }
 
     #[test]
