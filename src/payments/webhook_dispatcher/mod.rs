@@ -139,7 +139,16 @@ impl WebhookDispatcher {
                             .await?;
                     }
                 }
-                EventType::CheckoutSessionExpired => {
+                // A delayed payment method settling after the session
+                // completed: the same session, now paid.
+                EventType::CheckoutSessionAsyncPaymentSucceeded => {
+                    if let EventObject::CheckoutSession(session) = event.data.object {
+                        self.handle_successful_payment(session, billing_service)
+                            .await?;
+                    }
+                }
+                EventType::CheckoutSessionExpired
+                | EventType::CheckoutSessionAsyncPaymentFailed => {
                     if let EventObject::CheckoutSession(session) = event.data.object {
                         self.handle_expired_session(session).await?;
                     }

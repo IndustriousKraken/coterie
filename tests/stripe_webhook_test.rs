@@ -44,7 +44,7 @@ use uuid::Uuid;
 mod common;
 use common::{
     build_charge, build_checkout_session, build_invoice, build_payment_intent, build_subscription,
-    fresh_pool,
+    checkout_session_json, fresh_pool,
 };
 
 // ---------------------------------------------------------------------
@@ -993,6 +993,60 @@ async fn pi_succeeded_leaves_payment_pending_when_membership_type_missing() {
             .is_some(),
         "dues_extended_at must be stamped exactly once after recovery",
     );
+}
+
+#[tokio::test]
+async fn checkout_completed_but_unpaid_credits_nothing_until_it_settles() {
+    let h = build_harness().await;
+    let member_id = insert_member(&h.pool, Some("cus_chk_unpaid"), BillingMode::Manual).await;
+    let payment_id = Uuid::new_v4();
+    let session_id = "cs_chk_unpaid";
+
+    insert_pending_payment(
+        &h.pool,
+        Payment {
+            id: payment_id,
+            payer: Payer::Member(member_id),
+            amount_cents: 50_00,
+            currency: "USD".to_string(),
+            status: PaymentStatus::Pending,
+            payment_method: PaymentMethod::Stripe,
+            external_id: Some(StripeRef::CheckoutSession(session_id.to_string())),
+            description: "Dues".to_string(),
+            kind: PaymentKind::Membership,
+            paid_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        },
+    )
+    .await;
+    let dues_before = member_dues_paid_until(&h.pool, member_id).await;
+
+    let metadata = json!({
+        "payment_type": "membership",
+        "membership_type_slug": "member",
+    });
+    let mut unpaid =
+        checkout_session_json(session_id, Some("pi_chk_unpaid"), metadata.clone(), 5000);
+    unpaid["payment_status"] = json!("unpaid");
+    let unpaid: stripe::CheckoutSession = serde_json::from_value(unpaid).expect("session");
+
+    h.dispatcher
+        .dispatch_checkout_session_completed(unpaid, &h.billing)
+        .await
+        .expect("unpaid completion is accepted");
+    assert_eq!(payment_status(&h.pool, payment_id).await, "Pending");
+    assert!(payment_dues_extended_at(&h.pool, payment_id).await.is_none());
+    assert_eq!(member_dues_paid_until(&h.pool, member_id).await, dues_before);
+
+    // The same session once the debit has settled.
+    let paid = build_checkout_session(session_id, Some("pi_chk_unpaid"), metadata, 5000);
+    h.dispatcher
+        .dispatch_checkout_session_completed(paid, &h.billing)
+        .await
+        .expect("settled completion ok");
+    assert_eq!(payment_status(&h.pool, payment_id).await, "Completed");
+    assert!(payment_dues_extended_at(&h.pool, payment_id).await.is_some());
 }
 
 #[tokio::test]
