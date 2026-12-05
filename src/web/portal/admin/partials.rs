@@ -36,11 +36,15 @@ pub fn admin_alert(kind: &'static str, message: &str, autoreload: bool) -> Html<
         // benign — log it and ship a plain-text fallback so the user
         // sees *something* go through.
         tracing::error!("admin_alert template render failed: {}", e);
-        format!(
-            "<div class=\"p-3 bg-red-50 text-red-800 rounded-md text-sm\">{}</div>",
-            message
-        )
+        alert_fallback(message)
     }))
+}
+
+fn alert_fallback(message: &str) -> String {
+    format!(
+        "<div class=\"p-3 bg-red-50 text-red-800 rounded-md text-sm\">{}</div>",
+        crate::web::escape_html(message)
+    )
 }
 
 /// Rendering shared by both per-item "resend to public site" controls.
@@ -250,5 +254,17 @@ pub fn admin_payment_row_from(payment: &crate::domain::Payment) -> AdminPaymentR
         status,
         show_refund,
         refund_confirm,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_fallback_escapes_the_message() {
+        let html = alert_fallback("<script>alert(1)</script> & \"quoted\"");
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quoted&quot;"));
     }
 }
