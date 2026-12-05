@@ -10,7 +10,6 @@ use axum::{
 use axum_extra::extract::CookieJar;
 use sqlx::SqlitePool;
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -22,7 +21,7 @@ use crate::error::{AppError, Result};
 const ALLOWED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp"];
 
 /// Maximum file size (10 MB)
-const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
+pub const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
 
 /// Inspect the first bytes of an image and return its detected format
 /// as a canonical extension string ("jpg", "png", "gif", "webp"). Any
@@ -124,12 +123,7 @@ pub async fn save_uploaded_document(uploads_dir: &str, data: &[u8]) -> Result<St
     let new_filename = format!("{}.{}", Uuid::new_v4(), detected);
     let file_path = uploads_path.join(&new_filename);
 
-    let mut file = fs::File::create(&file_path)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to create file: {}", e)))?;
-    file.write_all(data)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to write file: {}", e)))?;
+    write_whole(&file_path, data).await?;
 
     Ok(format!("{}{}", PRIVATE_PREFIX, new_filename))
 }
@@ -195,17 +189,22 @@ pub async fn save_uploaded_file(uploads_dir: &str, filename: &str, data: &[u8]) 
     let new_filename = format!("{}.{}", Uuid::new_v4(), extension);
     let file_path = uploads_path.join(&new_filename);
 
-    // Write file
-    let mut file = fs::File::create(&file_path)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to create file: {}", e)))?;
-
-    file.write_all(data)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to write file: {}", e)))?;
+    write_whole(&file_path, data).await?;
 
     // Return relative path for storing in database
     Ok(format!("{}{}", PUBLIC_PREFIX, new_filename))
+}
+
+/// Write an upload and return only once all of it is on disk.
+///
+/// `tokio::fs::File::write_all` hands the bytes to a background task and
+/// returns: without a flush the caller could store the path — and answer
+/// the request — while the file was still partial, and a failed write
+/// (a full disk) was never reported at all.
+async fn write_whole(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    fs::write(path, data)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to write file: {}", e)))
 }
 
 /// Delete an uploaded file by its stored path (e.g. "uploads/abc123.jpg"

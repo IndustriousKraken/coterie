@@ -1,0 +1,12 @@
+{# The dashboard's notice of incomplete drafts, loaded for admins only.
+   Rendered only when there is at least one. Expects `counts`. #}
+<div class="mb-6 p-3 bg-amber-50 border border-amber-200 rounded-md text-sm text-amber-900">
+    <span class="font-medium">{{ counts.total() }} incomplete draft{% if counts.total() != 1 %}s{% endif %} — not visible to anyone:</span>
+    {% if counts.events > 0 -%}
+    <a href="/portal/admin/events#incomplete-drafts" class="underline">{{ counts.events }} event{% if counts.events != 1 %}s{% endif %}</a>
+    {%- endif %}
+    {%- if counts.events > 0 && counts.announcements > 0 %}, {% endif %}
+    {%- if counts.announcements > 0 -%}
+    <a href="/portal/admin/announcements#incomplete-drafts" class="underline">{{ counts.announcements }} announcement{% if counts.announcements != 1 %}s{% endif %}</a>
+    {%- endif %}. Finish or delete each one.
+</div>

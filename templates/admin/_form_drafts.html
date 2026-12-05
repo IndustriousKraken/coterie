@@ -1,0 +1,54 @@
+{# Incomplete drafts of this list's "new" form, shown above the list so
+   none is forgotten. Rendered on the full page only, not in the table
+   fragment a filter swaps in.
+   Expects `drafts` (DraftRow), `draft_noun` and `base`. #}
+{% if !drafts.is_empty() %}
+<div id="incomplete-drafts" class="mb-6">
+    <div class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-md text-sm text-amber-900">
+        <span class="font-medium">{{ drafts.len() }} incomplete draft{% if drafts.len() != 1 %}s{% endif %} — not visible to anyone.</span>
+        {% if drafts.len() == 1 %}It was{% else %}Each was{% endif %} started but never saved as an {{ draft_noun }}. Continue it to finish, or delete it.
+    </div>
+    <div id="draft-delete-result"></div>
+    <div class="bg-white rounded-lg shadow-sm overflow-x-auto">
+        <table class="min-w-full divide-y divide-gray-200">
+            <thead class="bg-gray-50">
+                <tr>
+                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Incomplete draft</th>
+                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Started by</th>
+                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Last saved</th>
+                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Problems</th>
+                    <th scope="col" class="relative px-6 py-3">
+                        <span class="sr-only">Actions</span>
+                    </th>
+                </tr>
+            </thead>
+            <tbody class="bg-white divide-y divide-gray-200">
+                {% for row in drafts %}
+                <tr class="hover:bg-gray-50">
+                    <td class="px-6 py-4">
+                        <div class="text-sm font-medium text-gray-900">{{ row.title }}</div>
+                        <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-amber-100 text-amber-800">Incomplete draft</span>
+                    </td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{{ row.started_by }}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{{ row.updated_at }}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        {% if row.problems == 0 %}None recorded{% else %}{{ row.problems }} to fix{% endif %}
+                    </td>
+                    <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                        <a href="{{ row.url }}" class="text-blue-600 hover:text-blue-900">Continue</a>
+                        <form class="inline ml-3"
+                              hx-post="{{ row.url }}/delete"
+                              hx-target="#draft-delete-result"
+                              hx-swap="innerHTML"
+                              hx-confirm="Delete this incomplete draft? This cannot be undone.">
+                            <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
+                            <button type="submit" class="text-red-600 hover:text-red-800">Delete</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}

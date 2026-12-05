@@ -3,6 +3,7 @@ pub mod audit;
 pub mod billing;
 pub mod csv;
 pub mod discord;
+pub mod drafts;
 pub mod email;
 pub mod events;
 pub mod finance;

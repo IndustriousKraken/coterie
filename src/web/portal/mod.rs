@@ -91,9 +91,10 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
     // If a member ever hits /portal/admin directly, axum returns 404
     // and the user can use the navigation.
     //
-    // The four event/announcement forms that carry an image opt out of
-    // axum's 2MB extractor default, up to what the CSRF layer has already
-    // agreed to buffer for the same request. Nothing else is widened.
+    // The event/announcement forms that carry an image (create, update,
+    // and the incomplete-draft form) opt out of axum's 2MB extractor
+    // default, up to what the CSRF layer has already agreed to buffer for
+    // the same request. Nothing else is widened.
     let image_upload_limit = DefaultBodyLimit::max(MULTIPART_BODY_LIMIT);
     let admin_routes = Router::new()
         .route("/members", get(admin::members::list::admin_members_page))
@@ -206,6 +207,18 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
             "/events/new",
             post(admin::events::admin_create_event).layer(image_upload_limit),
         )
+        // Incomplete drafts of the "new event" form. A draft is posted
+        // back as the same multipart form, image included.
+        .route(
+            "/events/drafts/:id",
+            get(admin::events::admin_event_draft_page)
+                .post(admin::events::admin_submit_event_draft)
+                .layer(image_upload_limit),
+        )
+        .route(
+            "/events/drafts/:id/delete",
+            post(admin::drafts::admin_delete_event_draft),
+        )
         .route("/events/:id", get(admin::events::admin_event_detail_page))
         .route(
             "/events/:id/update",
@@ -293,6 +306,19 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
             "/announcements/new",
             post(admin::announcements::admin_create_announcement).layer(image_upload_limit),
         )
+        .route(
+            "/announcements/drafts/:id",
+            get(admin::announcements::admin_announcement_draft_page)
+                .post(admin::announcements::admin_submit_announcement_draft)
+                .layer(image_upload_limit),
+        )
+        .route(
+            "/announcements/drafts/:id/delete",
+            post(admin::drafts::admin_delete_announcement_draft),
+        )
+        // The dashboard's "you have incomplete drafts" notice, for
+        // admins only — hence here and not beside the dashboard route.
+        .route("/drafts/notice", get(admin::drafts::admin_drafts_notice))
         .route(
             "/announcements/:id",
             get(admin::announcements::admin_announcement_detail_page),

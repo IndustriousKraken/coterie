@@ -8,6 +8,12 @@
         <h1 class="text-3xl font-bold text-gray-900">Welcome, {{ member.full_name }}!</h1>
         <p class="mt-2 text-sm text-gray-600">Member since {{ member.joined_at|fmt_long_date }}</p>
     </div>
+{%- if base.is_admin %}
+
+    {# Incomplete drafts of the admin "new" forms. The whitespace control
+       keeps a member's page byte-identical to what it was without it. #}
+    <div hx-get="/portal/admin/drafts/notice" hx-trigger="load" hx-swap="outerHTML"></div>
+{%- endif %}
 
     <!-- Member Status Card -->
     <div class="bg-white rounded-lg shadow-sm p-6 mb-6">

@@ -3,10 +3,12 @@ use std::sync::Arc;
 use askama::Template;
 use axum::{
     extract::{Multipart, Path, Query, State},
-    response::{IntoResponse, Redirect, Response},
+    http::HeaderMap,
+    response::IntoResponse,
     Extension,
 };
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::{
     api::{
@@ -15,23 +17,31 @@ use crate::{
     },
     auth::CsrfService,
     config::Settings,
-    domain::{Event, EventVisibility},
-    integrations::public_site::{self as public_site_kind, PublicSiteNotifier, PublicSiteOutcome},
+    domain::{Event, EventVisibility, FormDraftKind},
+    integrations::public_site::{self as public_site_kind, PublicSiteNotifier},
     repository::{EventRepository, PaymentRepository},
-    service::event_admin_service::{CreateEventInput, EventAdminService, UpdateEventInput},
+    service::event_admin_service::{EventAdminService, UpdateEventInput},
+    service::form_draft_service::FormDraftService,
     service::payment_admin_service::PaymentAdminService,
-    service::settings_service::SettingsService,
-    web::portal::admin::forms::{self, FormFailure, SavedQuery, SubmittedForm, VisibilityNotice},
+    web::portal::admin::drafts::{self, DraftRow},
+    web::portal::admin::forms::{
+        self, Saved, SavedBanners, SavedQuery, SavedType, SubmittedForm, TypeNames, TypeOption,
+        VisibilityNotice,
+    },
     web::portal::admin::partials,
     web::templates::{BaseContext, HtmlTemplate},
 };
 
-use super::{EventFormValues, RosterRow, TypeOption};
+use super::{EventFormValues, RosterRow};
 
 #[derive(Template)]
 #[template(path = "admin/events.html")]
 pub struct AdminEventsTemplate {
     pub base: BaseContext,
+    /// Incomplete drafts of the "new event" form, listed above the
+    /// table so none is forgotten.
+    pub drafts: Vec<DraftRow>,
+    pub event_types: Vec<TypeOption>,
     pub events: Vec<AdminEventInfo>,
     pub total_events: i64,
     pub current_page: i64,
@@ -65,7 +75,11 @@ pub struct AdminEventsTableTemplate {
 pub struct AdminEventInfo {
     pub id: String,
     pub title: String,
+    /// The legacy enum name, which picks the badge colour.
     pub event_type: String,
+    /// What the badge says: the configured type's name, or the legacy
+    /// name for an event saved before types were recorded.
+    pub event_type_name: String,
     pub visibility: String,
     pub start_time: String,
     pub start_time_raw: chrono::DateTime<chrono::Utc>,
@@ -104,6 +118,8 @@ pub struct AdminEventsQuery {
 
 pub async fn admin_events_page(
     State(event_repo): State<Arc<dyn EventRepository>>,
+    State(event_type_service): State<EventBasicTypeService>,
+    State(draft_service): State<Arc<FormDraftService>>,
     State(csrf_service): State<Arc<CsrfService>>,
     headers: axum::http::HeaderMap,
     Extension(current_user): Extension<CurrentUser>,
@@ -129,6 +145,7 @@ pub async fn admin_events_page(
     let sort_order = query.order.clone().unwrap_or_else(|| "asc".to_string());
 
     let all_events = event_repo.list(1000, 0).await.unwrap_or_default();
+    let type_names = TypeNames::load(&event_type_service.0).await;
 
     let now = chrono::Utc::now();
 
@@ -146,7 +163,9 @@ pub async fn admin_events_page(
                     return false;
                 }
             }
-            if !type_filter.is_empty() && format!("{:?}", e.event_type) != type_filter {
+            if !type_filter.is_empty()
+                && !forms::matches_type_filter(&type_filter, e.event_type_id, &e.event_type)
+            {
                 return false;
             }
             if !visibility_filter.is_empty() && format!("{:?}", e.visibility) != visibility_filter {
@@ -159,7 +178,9 @@ pub async fn admin_events_page(
     filtered_events.sort_by(|a, b| {
         let cmp = match sort_field.as_str() {
             "title" => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-            "type" => format!("{:?}", a.event_type).cmp(&format!("{:?}", b.event_type)),
+            "type" => type_names
+                .label(a.event_type_id, &a.event_type)
+                .cmp(&type_names.label(b.event_type_id, &b.event_type)),
             "visibility" => format!("{:?}", a.visibility).cmp(&format!("{:?}", b.visibility)),
             "start_time" | _ => a.start_time.cmp(&b.start_time),
         };
@@ -186,6 +207,7 @@ pub async fn admin_events_page(
 
         paginated_events.push(AdminEventInfo {
             id: e.id.to_string(),
+            event_type_name: type_names.label(e.event_type_id, &e.event_type),
             title: e.title,
             event_type: format!("{:?}", e.event_type),
             visibility: format!("{:?}", e.visibility),
@@ -223,6 +245,8 @@ pub async fn admin_events_page(
     } else {
         HtmlTemplate(AdminEventsTemplate {
             base,
+            drafts: drafts::rows(&draft_service, FormDraftKind::Event).await,
+            event_types: forms::type_options(&event_type_service.0, None).await,
             events: paginated_events,
             total_events,
             current_page: page,
@@ -249,8 +273,9 @@ pub struct AdminEventDetailTemplate {
     /// control entirely — with no endpoint there is nowhere to resend
     /// to, and a button that cannot work is worse than no button.
     pub public_site_configured: bool,
-    /// Shown right after a create: who can see the event just saved.
-    pub notice: Option<VisibilityNotice>,
+    /// Shown right after a save: who can see the event now, and whether
+    /// the public site missed the change.
+    pub banners: SavedBanners,
 }
 
 /// Who can see an event with this visibility, and whether that is
@@ -266,27 +291,11 @@ fn visibility_notice(visibility: &EventVisibility) -> (bool, &'static str) {
     }
 }
 
-async fn event_type_options(service: &EventBasicTypeService) -> Vec<TypeOption> {
-    service
-        .0
-        .list(false)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| TypeOption {
-            id: t.id.to_string(),
-            name: t.name,
-            slug: t.slug,
-            color: t.color,
-        })
-        .collect()
-}
-
 pub struct AdminEventDetail {
     pub id: String,
     pub title: String,
     pub description: String,
-    pub event_type: String,
+    pub event_type: SavedType,
     pub visibility: String,
     pub start_time: String,
     pub start_time_input: String,
@@ -294,6 +303,10 @@ pub struct AdminEventDetail {
     pub end_time_input: Option<String>,
     pub location: Option<String>,
     pub max_attendees: Option<i32>,
+    /// Lowest value the limit field accepts: 1, or the stored limit when
+    /// an old version saved one below that — otherwise the browser's own
+    /// validation would refuse every edit of such an event.
+    pub max_attendees_min: i32,
     pub rsvp_required: bool,
     pub image_url: Option<String>,
     pub attendee_count: i64,
@@ -341,20 +354,22 @@ pub async fn admin_event_detail_page(
 ) -> impl IntoResponse {
     let base = BaseContext::for_member(&csrf_service, &current_user, &session_info).await;
 
-    let id = match uuid::Uuid::parse_str(&event_id) {
-        Ok(id) => id,
-        Err(_) => return partials::admin_alert("error", "Invalid event ID", false).into_response(),
+    let found = match Uuid::parse_str(&event_id) {
+        Ok(id) => event_repo.find_by_id(id).await,
+        Err(_) => Ok(None),
     };
-
-    let event = match event_repo.find_by_id(id).await {
-        Ok(Some(e)) => e,
+    let event = match found {
+        Ok(Some(event)) => event,
         Ok(None) => {
-            return partials::admin_alert("error", "Event not found", false).into_response()
+            return forms::not_found(base, &forms::MISSING_EVENT);
         }
         Err(_) => {
             return partials::admin_alert("error", "Error loading event", false).into_response()
         }
     };
+
+    let event_types = forms::type_options(&event_type_service.0, event.event_type_id).await;
+    let event_type = SavedType::new(&event_types, event.event_type_id, &event.event_type);
 
     let attendee_count = event_repo.get_attendee_count(event.id).await.unwrap_or(0);
     let roster: Vec<RosterRow> = event_repo
@@ -373,11 +388,18 @@ pub async fn admin_event_detail_page(
     // so the admin page can't disagree with the public one about whether
     // a URL exists.
     let registration_url = event.registration_url(&settings.server.base_url);
-    let notice = query.just_saved().then(|| {
+    let notice = query.outcome().map(|saved| {
         let (hidden, visible_to) = visibility_notice(&event.visibility);
+        let lead = match (saved, query.future_occurrences()) {
+            (Saved::Created, _) => "Saved.".to_string(),
+            (_, Some(future)) => {
+                format!("Event updated. {} future occurrences also updated.", future)
+            }
+            _ => "Event updated successfully.".to_string(),
+        };
         VisibilityNotice {
             hidden,
-            text: format!("Saved. {}", visible_to),
+            text: format!("{} {}", lead, visible_to),
         }
     });
 
@@ -385,7 +407,7 @@ pub async fn admin_event_detail_page(
         id: event.id.to_string(),
         title: event.title,
         description: event.description,
-        event_type: format!("{:?}", event.event_type),
+        event_type,
         visibility: format!("{:?}", event.visibility),
         start_time: event.start_time.format("%b %d, %Y %H:%M").to_string(),
         start_time_input: event.start_time.format("%Y-%m-%dT%H:%M").to_string(),
@@ -397,6 +419,7 @@ pub async fn admin_event_detail_page(
             .map(|t| t.format("%Y-%m-%dT%H:%M").to_string()),
         location: event.location,
         max_attendees: event.max_attendees,
+        max_attendees_min: event.max_attendees.unwrap_or(1).min(1),
         rsvp_required: event.rsvp_required,
         image_url: event.image_url,
         attendee_count,
@@ -431,109 +454,11 @@ pub async fn admin_event_detail_page(
     HtmlTemplate(AdminEventDetailTemplate {
         base,
         event: detail,
-        event_types: event_type_options(&event_type_service).await,
+        event_types,
         public_site_configured: public_site.is_configured().await,
-        notice,
+        banners: SavedBanners::new(notice, query.public_site_updated()),
     })
     .into_response()
-}
-
-#[derive(Template)]
-#[template(path = "admin/event_new.html")]
-pub struct AdminNewEventTemplate {
-    pub base: BaseContext,
-    pub event_types: Vec<TypeOption>,
-    pub form: EventFormValues,
-    /// Set when this page is the answer to a submission that was not
-    /// saved.
-    pub failure: Option<FormFailure>,
-}
-
-pub async fn admin_new_event_page(
-    State(event_type_service): State<EventBasicTypeService>,
-    State(csrf_service): State<Arc<CsrfService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    Extension(session_info): Extension<SessionInfo>,
-) -> impl IntoResponse {
-    HtmlTemplate(AdminNewEventTemplate {
-        base: BaseContext::for_member(&csrf_service, &current_user, &session_info).await,
-        event_types: event_type_options(&event_type_service).await,
-        form: EventFormValues::for_new(),
-        failure: None,
-    })
-    .into_response()
-}
-
-// Eight extractors, all of them state or request context — the count is
-// axum's calling convention, not a signature that wants splitting.
-#[allow(clippy::too_many_arguments)]
-pub async fn admin_create_event(
-    State(settings): State<Arc<Settings>>,
-    State(settings_service): State<Arc<SettingsService>>,
-    State(event_admin_service): State<Arc<EventAdminService>>,
-    State(event_type_service): State<EventBasicTypeService>,
-    State(csrf_service): State<Arc<CsrfService>>,
-    Extension(current_user): Extension<CurrentUser>,
-    Extension(session_info): Extension<SessionInfo>,
-    mut multipart: Multipart,
-) -> Response {
-    let uploads_dir = settings.server.uploads_path();
-    let mut submitted = SubmittedForm::read(&mut multipart, &uploads_dir).await;
-    let form = EventFormValues::from_submitted(&submitted);
-
-    let mut errors = submitted.read_errors();
-    let fields = submitted.validated(&mut errors, || form.fields());
-    let series = submitted.validated(&mut errors, || form.series());
-
-    if let (Some(fields), Some(series), true) = (fields, series, errors.is_empty()) {
-        let input = CreateEventInput {
-            title: fields.title,
-            description: fields.description,
-            event_type: fields.event_type,
-            event_type_id: None,
-            visibility: fields.visibility,
-            start_time: fields.start_time,
-            end_time: fields.end_time,
-            // Freeze the event's zone from the current org setting. The
-            // naive form input is stored as-is (no conversion); the zone
-            // is what makes the public/iCal read path derive the correct
-            // instant.
-            timezone: settings_service.org_timezone().await.name().to_string(),
-            location: fields.location,
-            max_attendees: fields.max_attendees,
-            rsvp_required: fields.rsvp_required,
-            member_price_cents: fields.member_price_cents,
-            guest_price_cents: fields.guest_price_cents,
-            guest_registration_enabled: fields.guest_registration_enabled,
-            image_url: submitted.image_url().map(str::to_string),
-            recurrence: series.recurrence,
-            recurrence_until: series.until,
-            series_pricing: series.pricing,
-        };
-
-        match event_admin_service
-            .create(current_user.member.id, input)
-            .await
-        {
-            Ok(created) => {
-                return Redirect::to(&format!(
-                    "/portal/admin/events/{}{}",
-                    created.id,
-                    SavedQuery::SUFFIX
-                ))
-                .into_response()
-            }
-            Err(e) => errors.push(format!("Error creating event: {}", e)),
-        }
-    }
-    submitted.discard_image(&uploads_dir).await;
-
-    forms::unprocessable(AdminNewEventTemplate {
-        base: BaseContext::for_member(&csrf_service, &current_user, &session_info).await,
-        event_types: event_type_options(&event_type_service).await,
-        failure: Some(submitted.failure(errors)),
-        form,
-    })
 }
 
 /// Parse an admin form price field (member or guest) into cents.
@@ -562,11 +487,20 @@ pub(super) fn parse_price(raw: &str) -> std::result::Result<i64, &'static str> {
     Ok(cents)
 }
 
+/// Save the detail page's edit form. A failure answers with an alert for
+/// the form's result slot. A success sends the browser back to the
+/// detail page, so every part of it — header, banner, sidebar — shows
+/// the saved state rather than what was there before the edit.
+// Eight extractors, all of them state or request context — the count is
+// axum's calling convention, not a signature that wants splitting.
+#[allow(clippy::too_many_arguments)]
 pub async fn admin_update_event(
     State(settings): State<Arc<Settings>>,
     State(event_repo): State<Arc<dyn EventRepository>>,
     State(event_admin_service): State<Arc<EventAdminService>>,
+    State(event_type_service): State<EventBasicTypeService>,
     Extension(current_user): Extension<CurrentUser>,
+    headers: HeaderMap,
     Path(event_id): Path<String>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
@@ -590,8 +524,9 @@ pub async fn admin_update_event(
     let mut errors = submitted.read_errors();
     // Changing the price never re-bills an existing attendee — their
     // recorded payment is a separate, already-settled row.
+    let types = forms::type_options(&event_type_service.0, existing.event_type_id).await;
     let fields = submitted.validated(&mut errors, || {
-        EventFormValues::from_submitted(&submitted).fields()
+        EventFormValues::from_submitted(&submitted).fields(&types, Some(&existing))
     });
     let Some(fields) = fields.filter(|_| errors.is_empty()) else {
         submitted.discard_image(&uploads_dir).await;
@@ -614,7 +549,7 @@ pub async fn admin_update_event(
         title: fields.title,
         description: fields.description,
         event_type: fields.event_type,
-        event_type_id: existing.event_type_id,
+        event_type_id: fields.event_type_id,
         visibility: fields.visibility,
         start_time: fields.start_time,
         end_time: fields.end_time,
@@ -658,29 +593,17 @@ pub async fn admin_update_event(
         }
     }
 
-    let mut msg = if edit_this_and_future {
-        format!(
-            "Event updated. {} future occurrences also updated.",
-            future_count.saturating_sub(1)
-        )
-    } else {
-        "Event updated successfully.".to_string()
-    };
-    msg.push(' ');
-    msg.push_str(visibility_notice(&updated.visibility).1);
-    // When the edit withdrew the event from the public API, say plainly
-    // whether the public site kept up — a silent failure there is the
-    // defect this reports on.
-    if let Some(note) = public_site.admin_note() {
-        msg.push(' ');
-        msg.push_str(&note);
-    }
-    let level = if matches!(public_site, PublicSiteOutcome::Failed(_)) {
-        "warning"
-    } else {
-        "success"
-    };
-    partials::admin_alert(level, &msg, false).into_response()
+    // `update_series_from` counts this occurrence too.
+    let future = edit_this_and_future.then(|| future_count.saturating_sub(1));
+    forms::redirect(
+        &headers,
+        &forms::saved_url(
+            &format!("/portal/admin/events/{}", id),
+            Saved::Updated,
+            &public_site,
+            future,
+        ),
+    )
 }
 
 /// Does ANY occurrence of `series_id` still carry a `Completed` event
@@ -818,8 +741,7 @@ pub async fn admin_delete_event(
                 .await
             {
                 Ok(_) => {
-                    return axum::response::Redirect::to(&format!("/portal/admin/events/{}", id))
-                        .into_response();
+                    return forms::redirect(&headers, &format!("/portal/admin/events/{}", id));
                 }
                 Err(e) => {
                     return partials::admin_alert(
@@ -837,7 +759,7 @@ pub async fn admin_delete_event(
             .await
         {
             Ok(_) => {
-                return axum::response::Redirect::to("/portal/admin/events").into_response();
+                return forms::redirect(&headers, "/portal/admin/events");
             }
             Err(e) => {
                 return partials::admin_alert(
@@ -888,7 +810,12 @@ pub async fn admin_delete_event(
                 image_to_delete.as_deref(),
             )
             .await;
-            partials::redirect_or_warn("/portal/admin/events", &public_site, "Event deleted.")
+            partials::redirect_or_warn(
+                &headers,
+                "/portal/admin/events",
+                &public_site,
+                "Event deleted.",
+            )
         }
         Err(e) => partials::admin_alert("error", &format!("Error deleting event: {}", e), false)
             .into_response(),

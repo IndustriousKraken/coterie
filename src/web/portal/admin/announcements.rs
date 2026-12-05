@@ -3,11 +3,13 @@ use std::sync::Arc;
 use askama::Template;
 use axum::{
     extract::{Multipart, Path, Query, State},
+    http::HeaderMap,
     response::{IntoResponse, Redirect, Response},
     Extension,
 };
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{
     api::{
@@ -16,15 +18,18 @@ use crate::{
     },
     auth::CsrfService,
     config::Settings,
-    domain::{Announcement, AnnouncementType},
-    integrations::public_site::{self as public_site_kind, PublicSiteNotifier},
+    domain::{Announcement, AnnouncementType, FormDraft, FormDraftKind},
+    integrations::public_site::{self as public_site_kind, PublicSiteNotifier, PublicSiteOutcome},
     repository::AnnouncementRepository,
     service::announcement_admin_service::{
         AnnouncementAdminService, CreateAnnouncementInput, UpdateAnnouncementInput,
     },
+    service::form_draft_service::FormDraftService,
     service::settings_service::SettingsService,
+    web::portal::admin::drafts::{self, DraftRow, DraftView, Lookup, Unsaved},
     web::portal::admin::forms::{
-        self, FormErrors, FormFailure, SavedQuery, SubmittedForm, VisibilityNotice,
+        self, FormErrors, FormFailure, Saved, SavedBanners, SavedQuery, SavedType, SubmittedForm,
+        TypeNames, TypeOption, VisibilityNotice,
     },
     web::portal::admin::partials,
     web::templates::{BaseContext, HtmlTemplate},
@@ -33,7 +38,12 @@ use crate::{
 /// Every field of the create/update announcement form exactly as
 /// submitted. The "new" page renders from this — blank on a fresh page,
 /// the admin's own input when a submission was not saved.
-#[derive(Default)]
+///
+/// Also what an incomplete draft stores, as JSON. Every field defaults
+/// when absent, so a draft written by an older version of the form
+/// still loads.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AnnouncementFormValues {
     pub title: String,
     pub content: String,
@@ -48,7 +58,13 @@ pub struct AnnouncementFormValues {
 struct AnnouncementFields {
     title: String,
     content: String,
+    /// The legacy enum column, which the member-facing list and the
+    /// public API still read. Derived from the configured type.
     announcement_type: AnnouncementType,
+    /// The configured type the admin chose. `None` only for an
+    /// announcement saved before types were recorded, edited without
+    /// choosing one.
+    announcement_type_id: Option<Uuid>,
     is_public: bool,
     featured: bool,
     /// A **local wall-clock** in the org timezone, kept naive in a
@@ -70,10 +86,27 @@ impl AnnouncementFormValues {
         }
     }
 
-    /// `content_required` follows the form being submitted: the create
-    /// form marks the content field required, the edit form does not.
-    fn fields(&self, content_required: bool) -> Result<AnnouncementFields, Vec<String>> {
+    /// The JSON an incomplete draft stores.
+    fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// The values of a stored draft, or `None` when it cannot be read.
+    fn from_json(json: &str) -> Option<Self> {
+        serde_json::from_str(json).ok()
+    }
+
+    /// `types` are the configured types the form offered. `existing` is
+    /// the announcement being edited, `None` on create — which is also
+    /// what decides whether content is required: the create form marks
+    /// that field required, the edit form does not.
+    fn fields(
+        &self,
+        types: &[TypeOption],
+        existing: Option<&Announcement>,
+    ) -> Result<AnnouncementFields, Vec<String>> {
         let mut errors = FormErrors::default();
+        let content_required = existing.is_none();
 
         errors.required("Title", &self.title);
         if content_required {
@@ -82,25 +115,40 @@ impl AnnouncementFormValues {
         let scheduled_publish_at =
             errors.datetime("Schedule publish at", &self.scheduled_publish_at);
 
-        let announcement_type = match self.announcement_type.as_str() {
-            "News" => AnnouncementType::News,
-            "Achievement" => AnnouncementType::Achievement,
-            "Meeting" => AnnouncementType::Meeting,
-            "CTFResult" => AnnouncementType::CTFResult,
-            _ => AnnouncementType::General,
-        };
+        let announcement_type = errors.stored_type(
+            "Type",
+            &self.announcement_type,
+            types,
+            existing.map(|a| (a.announcement_type_id, &a.announcement_type)),
+            legacy_announcement_type,
+        );
 
-        if !errors.is_empty() {
+        let Some((announcement_type, announcement_type_id)) =
+            announcement_type.filter(|_| errors.is_empty())
+        else {
             return Err(errors.into_messages());
-        }
+        };
         Ok(AnnouncementFields {
             title: self.title.clone(),
             content: self.content.clone(),
             announcement_type,
+            announcement_type_id,
             is_public: self.is_public,
             featured: self.featured,
             scheduled_publish_at,
         })
+    }
+}
+
+/// The closest value of the legacy `announcements.announcement_type`
+/// column for a configured type's slug.
+fn legacy_announcement_type(slug: &str) -> AnnouncementType {
+    match slug {
+        "news" => AnnouncementType::News,
+        "achievement" => AnnouncementType::Achievement,
+        "meeting" => AnnouncementType::Meeting,
+        "ctf-result" | "ctfresult" => AnnouncementType::CTFResult,
+        _ => AnnouncementType::General,
     }
 }
 
@@ -147,35 +195,24 @@ fn visibility_notice(announcement: &Announcement, draft_lead: &str) -> Visibilit
     VisibilityNotice { hidden, text }
 }
 
-async fn announcement_type_options(service: &AnnouncementBasicTypeService) -> Vec<TypeOption> {
-    service
-        .0
-        .list(false)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| TypeOption {
-            id: t.id.to_string(),
-            name: t.name,
-            slug: t.slug,
-            color: t.color,
-        })
-        .collect()
-}
-
-/// Simple struct for type options in dropdowns
-#[derive(Clone)]
-pub struct TypeOption {
-    pub id: String,
-    pub name: String,
-    pub slug: String,
-    pub color: Option<String>,
+/// [`visibility_notice`] after an edit: what was done, then who can see
+/// the announcement now.
+fn saved_notice(done: &str, announcement: &Announcement) -> VisibilityNotice {
+    let state = visibility_notice(announcement, "This is a");
+    VisibilityNotice {
+        hidden: state.hidden,
+        text: format!("{} {}", done, state.text),
+    }
 }
 
 #[derive(Template)]
 #[template(path = "admin/announcements.html")]
 pub struct AdminAnnouncementsTemplate {
     pub base: BaseContext,
+    /// Incomplete drafts of the "new announcement" form, listed above
+    /// the table so none is forgotten.
+    pub drafts: Vec<DraftRow>,
+    pub announcement_types: Vec<TypeOption>,
     pub announcements: Vec<AdminAnnouncementInfo>,
     pub total_announcements: i64,
     pub current_page: i64,
@@ -206,7 +243,11 @@ pub struct AdminAnnouncementsTableTemplate {
 pub struct AdminAnnouncementInfo {
     pub id: String,
     pub title: String,
+    /// The legacy enum name, which picks the badge colour.
     pub announcement_type: String,
+    /// What the badge says: the configured type's name, or the legacy
+    /// name for an announcement saved before types were recorded.
+    pub announcement_type_name: String,
     pub is_public: bool,
     pub featured: bool,
     pub published_at: Option<String>,
@@ -231,6 +272,8 @@ pub struct AdminAnnouncementsQuery {
 
 pub async fn admin_announcements_page(
     State(announcement_repo): State<Arc<dyn AnnouncementRepository>>,
+    State(announcement_type_service): State<AnnouncementBasicTypeService>,
+    State(draft_service): State<Arc<FormDraftService>>,
     State(csrf_service): State<Arc<CsrfService>>,
     headers: axum::http::HeaderMap,
     Extension(current_user): Extension<CurrentUser>,
@@ -254,6 +297,7 @@ pub async fn admin_announcements_page(
     let sort_order = query.order.clone().unwrap_or_else(|| "desc".to_string());
 
     let all_announcements = announcement_repo.list(1000, 0).await.unwrap_or_default();
+    let type_names = TypeNames::load(&announcement_type_service.0).await;
 
     let mut filtered_announcements: Vec<_> = all_announcements
         .into_iter()
@@ -265,7 +309,13 @@ pub async fn admin_announcements_page(
                     return false;
                 }
             }
-            if !type_filter.is_empty() && format!("{:?}", a.announcement_type) != type_filter {
+            if !type_filter.is_empty()
+                && !forms::matches_type_filter(
+                    &type_filter,
+                    a.announcement_type_id,
+                    &a.announcement_type,
+                )
+            {
                 return false;
             }
             if !status_filter.is_empty() {
@@ -310,8 +360,8 @@ pub async fn admin_announcements_page(
         }
         "type" => {
             filtered_announcements.sort_by(|a, b| {
-                let a_type = format!("{:?}", a.announcement_type);
-                let b_type = format!("{:?}", b.announcement_type);
+                let a_type = type_names.label(a.announcement_type_id, &a.announcement_type);
+                let b_type = type_names.label(b.announcement_type_id, &b.announcement_type);
                 if sort_order == "asc" {
                     a_type.cmp(&b_type)
                 } else {
@@ -357,6 +407,8 @@ pub async fn admin_announcements_page(
             };
             AdminAnnouncementInfo {
                 id: a.id.to_string(),
+                announcement_type_name: type_names
+                    .label(a.announcement_type_id, &a.announcement_type),
                 title: a.title,
                 announcement_type: format!("{:?}", a.announcement_type),
                 is_public: a.is_public,
@@ -394,6 +446,8 @@ pub async fn admin_announcements_page(
     } else {
         HtmlTemplate(AdminAnnouncementsTemplate {
             base,
+            drafts: drafts::rows(&draft_service, FormDraftKind::Announcement).await,
+            announcement_types: forms::type_options(&announcement_type_service.0, None).await,
             announcements: paginated_announcements,
             total_announcements,
             current_page: page,
@@ -418,9 +472,10 @@ pub struct AdminAnnouncementDetailTemplate {
     /// Whether a companion public site is configured. Gates the resend
     /// control entirely — see `AdminEventDetailTemplate`.
     pub public_site_configured: bool,
-    /// Who can see the announcement: always shown for one nobody can
-    /// see yet, and right after a create for any.
-    pub notice: Option<VisibilityNotice>,
+    /// Who can see the announcement — always shown for one nobody can
+    /// see yet, and right after a save for any — and whether the public
+    /// site missed the change.
+    pub banners: SavedBanners,
 }
 
 pub struct AdminAnnouncementDetail {
@@ -431,7 +486,7 @@ pub struct AdminAnnouncementDetail {
     /// Server-rendered sanitized HTML preview of `content` (read-only). The
     /// textarea edits the raw Markdown; this shows how it will display.
     pub content_html: String,
-    pub announcement_type: String,
+    pub announcement_type: SavedType,
     pub is_public: bool,
     pub featured: bool,
     pub image_url: Option<String>,
@@ -459,17 +514,16 @@ pub async fn admin_announcement_detail_page(
     Path(announcement_id): Path<String>,
     Query(query): Query<SavedQuery>,
 ) -> impl IntoResponse {
-    let id = match uuid::Uuid::parse_str(&announcement_id) {
-        Ok(id) => id,
-        Err(_) => {
-            return partials::admin_alert("error", "Invalid announcement ID", false).into_response()
-        }
-    };
+    let base = BaseContext::for_member(&csrf_service, &current_user, &session_info).await;
 
-    let announcement = match announcement_repo.find_by_id(id).await {
-        Ok(Some(a)) => a,
+    let found = match Uuid::parse_str(&announcement_id) {
+        Ok(id) => announcement_repo.find_by_id(id).await,
+        Err(_) => Ok(None),
+    };
+    let announcement = match found {
+        Ok(Some(announcement)) => announcement,
         Ok(None) => {
-            return partials::admin_alert("error", "Announcement not found", false).into_response()
+            return forms::not_found(base, &forms::MISSING_ANNOUNCEMENT);
         }
         Err(_) => {
             return partials::admin_alert("error", "Error loading announcement", false)
@@ -477,17 +531,31 @@ pub async fn admin_announcement_detail_page(
         }
     };
 
-    let base = BaseContext::for_member(&csrf_service, &current_user, &session_info).await;
+    let announcement_types = forms::type_options(
+        &announcement_type_service.0,
+        announcement.announcement_type_id,
+    )
+    .await;
+    let announcement_type = SavedType::new(
+        &announcement_types,
+        announcement.announcement_type_id,
+        &announcement.announcement_type,
+    );
 
     let scheduled_publish_at_input = announcement
         .scheduled_publish_at
         .map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string())
         .unwrap_or_default();
     let scheduled_publish_at_display = scheduled_display(&announcement);
-    let notice = if query.just_saved() {
-        Some(visibility_notice(&announcement, "Saved as a"))
-    } else {
-        Some(visibility_notice(&announcement, "This is a")).filter(|notice| notice.hidden)
+    let notice = match query.outcome() {
+        Some(Saved::Created) => Some(visibility_notice(&announcement, "Saved as a")),
+        Some(Saved::Updated) => Some(saved_notice(
+            "Announcement updated successfully.",
+            &announcement,
+        )),
+        Some(Saved::Published) => Some(visibility_notice(&announcement, "This is a")),
+        Some(Saved::Unpublished) => Some(saved_notice("Announcement unpublished.", &announcement)),
+        None => Some(visibility_notice(&announcement, "This is a")).filter(|notice| notice.hidden),
     };
 
     let content_html = crate::util::markdown::render_markdown(&announcement.content);
@@ -496,7 +564,7 @@ pub async fn admin_announcement_detail_page(
         title: announcement.title,
         content: announcement.content,
         content_html,
-        announcement_type: format!("{:?}", announcement.announcement_type),
+        announcement_type,
         is_public: announcement.is_public,
         featured: announcement.featured,
         image_url: announcement.image_url,
@@ -519,12 +587,18 @@ pub async fn admin_announcement_detail_page(
     HtmlTemplate(AdminAnnouncementDetailTemplate {
         base,
         announcement: detail,
-        announcement_types: announcement_type_options(&announcement_type_service).await,
+        announcement_types,
         public_site_configured: public_site.is_configured().await,
-        notice,
+        banners: SavedBanners::new(notice, query.public_site_updated()),
     })
     .into_response()
 }
+
+fn detail_url(id: Uuid) -> String {
+    format!("/portal/admin/announcements/{}", id)
+}
+
+const DRAFT_KIND: FormDraftKind = FormDraftKind::Announcement;
 
 #[derive(Template)]
 #[template(path = "admin/announcement_new.html")]
@@ -532,9 +606,36 @@ pub struct AdminNewAnnouncementTemplate {
     pub base: BaseContext,
     pub announcement_types: Vec<TypeOption>,
     pub form: AnnouncementFormValues,
-    /// Set when this page is the answer to a submission that was not
-    /// saved.
+    /// Set when this page is the answer to a submission that could be
+    /// kept nowhere — neither as an announcement nor as a draft.
     pub failure: Option<FormFailure>,
+    /// Set when the form is showing an incomplete draft.
+    pub draft: Option<DraftView>,
+}
+
+impl AdminNewAnnouncementTemplate {
+    fn kept_image(&self) -> Option<&str> {
+        DraftView::image_of(&self.draft)
+    }
+}
+
+/// Everything a submission of the "new announcement" form needs,
+/// gathered by the two routes that accept one.
+struct Submission {
+    settings: Arc<Settings>,
+    settings_service: Arc<SettingsService>,
+    announcement_admin_service: Arc<AnnouncementAdminService>,
+    announcement_type_service: AnnouncementBasicTypeService,
+    draft_service: Arc<FormDraftService>,
+    csrf_service: Arc<CsrfService>,
+    current_user: CurrentUser,
+    session_info: SessionInfo,
+}
+
+impl Submission {
+    async fn base(&self) -> BaseContext {
+        BaseContext::for_member(&self.csrf_service, &self.current_user, &self.session_info).await
+    }
 }
 
 pub async fn admin_new_announcement_page(
@@ -545,14 +646,15 @@ pub async fn admin_new_announcement_page(
 ) -> impl IntoResponse {
     HtmlTemplate(AdminNewAnnouncementTemplate {
         base: BaseContext::for_member(&csrf_service, &current_user, &session_info).await,
-        announcement_types: announcement_type_options(&announcement_type_service).await,
+        announcement_types: forms::type_options(&announcement_type_service.0, None).await,
         form: AnnouncementFormValues::default(),
         failure: None,
+        draft: None,
     })
     .into_response()
 }
 
-// Eight extractors, all of them state or request context — the count is
+// Nine extractors, all of them state or request context — the count is
 // axum's calling convention, not a signature that wants splitting.
 #[allow(clippy::too_many_arguments)]
 pub async fn admin_create_announcement(
@@ -560,67 +662,197 @@ pub async fn admin_create_announcement(
     State(settings_service): State<Arc<SettingsService>>,
     State(announcement_admin_service): State<Arc<AnnouncementAdminService>>,
     State(announcement_type_service): State<AnnouncementBasicTypeService>,
+    State(draft_service): State<Arc<FormDraftService>>,
     State(csrf_service): State<Arc<CsrfService>>,
     Extension(current_user): Extension<CurrentUser>,
     Extension(session_info): Extension<SessionInfo>,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Response {
-    let uploads_dir = settings.server.uploads_path();
+    let submission = Submission {
+        settings,
+        settings_service,
+        announcement_admin_service,
+        announcement_type_service,
+        draft_service,
+        csrf_service,
+        current_user,
+        session_info,
+    };
+    submit(submission, None, multipart).await
+}
+
+pub async fn admin_announcement_draft_page(
+    State(announcement_type_service): State<AnnouncementBasicTypeService>,
+    State(draft_service): State<Arc<FormDraftService>>,
+    State(csrf_service): State<Arc<CsrfService>>,
+    Extension(current_user): Extension<CurrentUser>,
+    Extension(session_info): Extension<SessionInfo>,
+    Path(draft_id): Path<String>,
+) -> Response {
+    let base = BaseContext::for_member(&csrf_service, &current_user, &session_info).await;
+    let Lookup::Found(draft) = drafts::lookup(&draft_service, DRAFT_KIND, &draft_id).await else {
+        return drafts::not_found(base, DRAFT_KIND);
+    };
+    let Some(form) = AnnouncementFormValues::from_json(&draft.form_json) else {
+        return drafts::unreadable(base, &draft);
+    };
+    HtmlTemplate(AdminNewAnnouncementTemplate {
+        base,
+        announcement_types: forms::type_options(&announcement_type_service.0, None).await,
+        form,
+        failure: None,
+        draft: Some(DraftView::of(&draft)),
+    })
+    .into_response()
+}
+
+// Ten extractors, all of them state or request context — the count is
+// axum's calling convention, not a signature that wants splitting.
+#[allow(clippy::too_many_arguments)]
+pub async fn admin_submit_announcement_draft(
+    State(settings): State<Arc<Settings>>,
+    State(settings_service): State<Arc<SettingsService>>,
+    State(announcement_admin_service): State<Arc<AnnouncementAdminService>>,
+    State(announcement_type_service): State<AnnouncementBasicTypeService>,
+    State(draft_service): State<Arc<FormDraftService>>,
+    State(csrf_service): State<Arc<CsrfService>>,
+    Extension(current_user): Extension<CurrentUser>,
+    Extension(session_info): Extension<SessionInfo>,
+    Path(draft_id): Path<String>,
+    multipart: Multipart,
+) -> Response {
+    let submission = Submission {
+        settings,
+        settings_service,
+        announcement_admin_service,
+        announcement_type_service,
+        draft_service,
+        csrf_service,
+        current_user,
+        session_info,
+    };
+    // A draft another admin removed while this one was editing is not a
+    // reason to refuse the edit: it is handled as a fresh submission.
+    let draft = match drafts::lookup(&submission.draft_service, DRAFT_KIND, &draft_id).await {
+        Lookup::Malformed => return drafts::not_found(submission.base().await, DRAFT_KIND),
+        Lookup::Missing => None,
+        Lookup::Found(draft) => Some(*draft),
+    };
+    submit(submission, draft, multipart).await
+}
+
+/// One submission of the "new announcement" form, from either route: it
+/// becomes a real announcement or is kept as an incomplete draft — over
+/// `draft` when the form was showing one — and is never just dropped.
+async fn submit(ctx: Submission, draft: Option<FormDraft>, mut multipart: Multipart) -> Response {
+    let uploads_dir = ctx.settings.server.uploads_path();
+    let actor_id = ctx.current_user.member.id;
     let mut submitted = SubmittedForm::read(&mut multipart, &uploads_dir).await;
     let form = AnnouncementFormValues::from_submitted(&submitted);
+    let image_url = drafts::image_for(&submitted, draft.as_ref());
+    let types = forms::type_options(&ctx.announcement_type_service.0, None).await;
 
     let mut errors = submitted.read_errors();
-    let fields = submitted.validated(&mut errors, || form.fields(true));
+    if !submitted.wants_draft() {
+        let fields = submitted.validated(&mut errors, || form.fields(&types, None));
 
-    if let Some(fields) = fields.filter(|_| errors.is_empty()) {
-        let input = CreateAnnouncementInput {
-            title: fields.title,
-            content: fields.content,
-            announcement_type: fields.announcement_type,
-            announcement_type_id: None,
-            is_public: fields.is_public,
-            featured: fields.featured,
-            image_url: submitted.image_url().map(str::to_string),
-            publish_now: form.publish_now,
-            scheduled_publish_at: fields.scheduled_publish_at,
-            // Freeze the schedule's zone from the current org setting.
-            // The naive form input is stored as-is (no conversion); the
-            // zone is what lets the runner derive the correct publish
-            // instant. Mirrors event create.
-            scheduled_publish_timezone: settings_service.org_timezone().await.name().to_string(),
-        };
+        if let Some(fields) = fields.filter(|_| errors.is_empty()) {
+            let input = CreateAnnouncementInput {
+                title: fields.title,
+                content: fields.content,
+                announcement_type: fields.announcement_type,
+                announcement_type_id: fields.announcement_type_id,
+                is_public: fields.is_public,
+                featured: fields.featured,
+                image_url: image_url.clone(),
+                publish_now: form.publish_now,
+                scheduled_publish_at: fields.scheduled_publish_at,
+                // Freeze the schedule's zone from the current org
+                // setting. The naive form input is stored as-is (no
+                // conversion); the zone is what lets the runner derive
+                // the correct publish instant. Mirrors event create.
+                scheduled_publish_timezone: ctx
+                    .settings_service
+                    .org_timezone()
+                    .await
+                    .name()
+                    .to_string(),
+            };
 
-        match announcement_admin_service
-            .create(current_user.member.id, input)
-            .await
-        {
-            Ok(created) => {
-                return Redirect::to(&format!(
-                    "/portal/admin/announcements/{}{}",
-                    created.id,
-                    SavedQuery::SUFFIX
-                ))
-                .into_response()
+            match ctx.announcement_admin_service.create(actor_id, input).await {
+                Ok(created) => {
+                    if let Some(draft) = &draft {
+                        drafts::promoted(
+                            &ctx.draft_service,
+                            &uploads_dir,
+                            actor_id,
+                            draft,
+                            created.id,
+                        )
+                        .await;
+                    }
+                    return Redirect::to(&format!(
+                        "{}{}",
+                        detail_url(created.id),
+                        SavedQuery::SUFFIX
+                    ))
+                    .into_response();
+                }
+                Err(e) => errors.push(format!("Error creating announcement: {}", e)),
             }
-            Err(e) => errors.push(format!("Error creating announcement: {}", e)),
         }
     }
-    submitted.discard_image(&uploads_dir).await;
 
+    let unsaved = Unsaved {
+        kind: DRAFT_KIND,
+        draft: draft.as_ref(),
+        form_json: form.to_json(),
+        image_url,
+        errors,
+    };
+    let errors = match drafts::keep_or_report(
+        &ctx.draft_service,
+        &uploads_dir,
+        actor_id,
+        &mut submitted,
+        unsaved,
+    )
+    .await
+    {
+        Ok(to_draft) => return to_draft,
+        Err(errors) => errors,
+    };
+
+    // An empty body says nothing about the draft it was sent to, so the
+    // page shows that draft as stored, under this attempt's problems.
+    let stored = draft
+        .as_ref()
+        .filter(|_| submitted.is_empty())
+        .and_then(|draft| AnnouncementFormValues::from_json(&draft.form_json));
     forms::unprocessable(AdminNewAnnouncementTemplate {
-        base: BaseContext::for_member(&csrf_service, &current_user, &session_info).await,
-        announcement_types: announcement_type_options(&announcement_type_service).await,
+        base: ctx.base().await,
+        announcement_types: types,
         failure: Some(submitted.failure(errors)),
-        form,
+        form: stored.unwrap_or(form),
+        draft: draft.as_ref().map(DraftView::of),
     })
 }
 
+/// Save the detail page's edit form. A failure answers with an alert for
+/// the form's result slot. A success sends the browser back to the
+/// detail page, so every part of it — header pill, banner, sidebar —
+/// shows the saved state rather than what was there before the edit.
+// Eight extractors, all of them state or request context — the count is
+// axum's calling convention, not a signature that wants splitting.
+#[allow(clippy::too_many_arguments)]
 pub async fn admin_update_announcement(
     State(settings): State<Arc<Settings>>,
     State(settings_service): State<Arc<SettingsService>>,
     State(announcement_repo): State<Arc<dyn AnnouncementRepository>>,
     State(announcement_admin_service): State<Arc<AnnouncementAdminService>>,
+    State(announcement_type_service): State<AnnouncementBasicTypeService>,
     Extension(current_user): Extension<CurrentUser>,
+    headers: HeaderMap,
     Path(announcement_id): Path<String>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
@@ -645,8 +877,10 @@ pub async fn admin_update_announcement(
     let uploads_dir = settings.server.uploads_path();
     let mut submitted = SubmittedForm::read(&mut multipart, &uploads_dir).await;
     let mut errors = submitted.read_errors();
+    let types =
+        forms::type_options(&announcement_type_service.0, existing.announcement_type_id).await;
     let fields = submitted.validated(&mut errors, || {
-        AnnouncementFormValues::from_submitted(&submitted).fields(false)
+        AnnouncementFormValues::from_submitted(&submitted).fields(&types, Some(&existing))
     });
     let Some(fields) = fields.filter(|_| errors.is_empty()) else {
         submitted.discard_image(&uploads_dir).await;
@@ -667,7 +901,7 @@ pub async fn admin_update_announcement(
         title: fields.title,
         content: fields.content,
         announcement_type: fields.announcement_type,
-        announcement_type_id: existing.announcement_type_id,
+        announcement_type_id: fields.announcement_type_id,
         is_public: fields.is_public,
         featured: fields.featured,
         image_url,
@@ -682,25 +916,12 @@ pub async fn admin_update_announcement(
         .update(current_user.member.id, id, input)
         .await
     {
-        Ok((updated, public_site)) => {
+        Ok((_, public_site)) => {
             crate::web::uploads::delete_if_upload(&uploads_dir, image_to_delete.as_deref()).await;
-            let mut msg = format!(
-                "Announcement updated successfully. {}",
-                visibility_notice(&updated, "This is a").text
-            );
-            // When the edit withdrew the announcement from the public
-            // API, the admin is told plainly whether the public site
-            // kept up, and where to retry when it did not.
-            if let Some(note) = public_site.admin_note() {
-                msg.push(' ');
-                msg.push_str(&note);
-            }
-            let level = if public_site.is_failed() {
-                "warning"
-            } else {
-                "success"
-            };
-            partials::admin_alert(level, &msg, false).into_response()
+            forms::redirect(
+                &headers,
+                &forms::saved_url(&detail_url(id), Saved::Updated, &public_site, None),
+            )
         }
         Err(e) => {
             submitted.discard_image(&uploads_dir).await;
@@ -719,6 +940,7 @@ pub async fn admin_delete_announcement(
     State(announcement_repo): State<Arc<dyn AnnouncementRepository>>,
     State(announcement_admin_service): State<Arc<AnnouncementAdminService>>,
     Extension(current_user): Extension<CurrentUser>,
+    headers: HeaderMap,
     Path(announcement_id): Path<String>,
 ) -> impl IntoResponse {
     let id = match uuid::Uuid::parse_str(&announcement_id) {
@@ -746,6 +968,7 @@ pub async fn admin_delete_announcement(
             )
             .await;
             partials::redirect_or_warn(
+                &headers,
                 "/portal/admin/announcements",
                 &public_site,
                 "Announcement deleted.",
@@ -763,6 +986,7 @@ pub async fn admin_delete_announcement(
 pub async fn admin_publish_announcement(
     State(announcement_admin_service): State<Arc<AnnouncementAdminService>>,
     Extension(current_user): Extension<CurrentUser>,
+    headers: HeaderMap,
     Path(announcement_id): Path<String>,
 ) -> impl IntoResponse {
     let id = match uuid::Uuid::parse_str(&announcement_id) {
@@ -776,8 +1000,15 @@ pub async fn admin_publish_announcement(
         .publish(current_user.member.id, id)
         .await
     {
-        Ok(_) => axum::response::Redirect::to(&format!("/portal/admin/announcements/{}", id))
-            .into_response(),
+        Ok(_) => forms::redirect(
+            &headers,
+            &forms::saved_url(
+                &detail_url(id),
+                Saved::Published,
+                &PublicSiteOutcome::NotAttempted,
+                None,
+            ),
+        ),
         Err(e) => partials::admin_alert(
             "error",
             &format!("Error publishing announcement: {}", e),
@@ -790,6 +1021,7 @@ pub async fn admin_publish_announcement(
 pub async fn admin_unpublish_announcement(
     State(announcement_admin_service): State<Arc<AnnouncementAdminService>>,
     Extension(current_user): Extension<CurrentUser>,
+    headers: HeaderMap,
     Path(announcement_id): Path<String>,
 ) -> impl IntoResponse {
     let id = match uuid::Uuid::parse_str(&announcement_id) {
@@ -803,20 +1035,13 @@ pub async fn admin_unpublish_announcement(
         .unpublish(current_user.member.id, id)
         .await
     {
-        // Unpublishing is the archetypal withdrawal: the admin gets a
-        // plain answer about whether the public site is up to date, and
-        // stays on a page that carries the resend control when it is not.
-        Ok((_, public_site)) if public_site.is_failed() => partials::admin_alert(
-            "warning",
-            &format!(
-                "Announcement unpublished. {}",
-                public_site.admin_note().unwrap_or_default()
-            ),
-            false,
-        )
-        .into_response(),
-        Ok(_) => axum::response::Redirect::to(&format!("/portal/admin/announcements/{}", id))
-            .into_response(),
+        // Unpublishing is the archetypal withdrawal: the page the admin
+        // lands on says plainly whether the public site is up to date,
+        // and carries the resend control for when it is not.
+        Ok((_, public_site)) => forms::redirect(
+            &headers,
+            &forms::saved_url(&detail_url(id), Saved::Unpublished, &public_site, None),
+        ),
         Err(e) => partials::admin_alert(
             "error",
             &format!("Error unpublishing announcement: {}", e),

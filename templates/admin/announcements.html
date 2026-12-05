@@ -19,6 +19,9 @@
         </a>
     </div>
 
+    {% let draft_noun = "announcement" %}
+    {% include "admin/_form_drafts.html" %}
+
     <!-- Search and Filters -->
     <div class="bg-white rounded-lg shadow-sm p-4 mb-6">
         <form hx-get="/portal/admin/announcements"
@@ -42,11 +45,9 @@
                         name="type"
                         class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
                     <option value="">All Types</option>
-                    <option value="News" {% if type_filter == "News" %}selected{% endif %}>News</option>
-                    <option value="Achievement" {% if type_filter == "Achievement" %}selected{% endif %}>Achievement</option>
-                    <option value="Meeting" {% if type_filter == "Meeting" %}selected{% endif %}>Meeting</option>
-                    <option value="CTFResult" {% if type_filter == "CTFResult" %}selected{% endif %}>CTF Result</option>
-                    <option value="General" {% if type_filter == "General" %}selected{% endif %}>General</option>
+                    {% for t in announcement_types %}
+                    <option value="{{ t.id }}" {% if t.is_selected(type_filter) %}selected{% endif %}>{{ t.name }}</option>
+                    {% endfor %}
                 </select>
             </div>
             <div>

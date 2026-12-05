@@ -903,7 +903,10 @@ async fn a_non_http_endpoint_is_rejected_on_write() {
 fn resend_control_is_present_only_when_configured() {
     use askama::Template;
     use coterie::web::{
-        portal::admin::events::{AdminEventDetail, AdminEventDetailTemplate},
+        portal::admin::{
+            events::{AdminEventDetail, AdminEventDetailTemplate},
+            forms::{SavedBanners, SavedType},
+        },
         templates::BaseContext,
     };
 
@@ -914,7 +917,11 @@ fn resend_control_is_present_only_when_configured() {
                 id: Uuid::nil().to_string(),
                 title: "Lockpicking 101".to_string(),
                 description: String::new(),
-                event_type: "Workshop".to_string(),
+                event_type: SavedType {
+                    name: "Workshop".to_string(),
+                    selected: String::new(),
+                    legacy: "Workshop".to_string(),
+                },
                 visibility: "Public".to_string(),
                 start_time: "Jan 01, 2099 18:00".to_string(),
                 start_time_input: "2099-01-01T18:00".to_string(),
@@ -922,6 +929,7 @@ fn resend_control_is_present_only_when_configured() {
                 end_time_input: None,
                 location: None,
                 max_attendees: None,
+                max_attendees_min: 1,
                 rsvp_required: false,
                 image_url: None,
                 attendee_count: 0,
@@ -942,7 +950,7 @@ fn resend_control_is_present_only_when_configured() {
             },
             event_types: Vec::new(),
             public_site_configured: configured,
-            notice: None,
+            banners: SavedBanners::default(),
         }
         .render()
         .expect("render event detail")

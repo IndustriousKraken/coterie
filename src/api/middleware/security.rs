@@ -26,18 +26,21 @@
 //! token, and adding a new route requires *explicit* opt-out (via
 //! [`CSRF_EXEMPT_PATHS`] below) rather than explicit opt-in.
 
+use askama::Template;
 use axum::{
-    body::{to_bytes, Body},
+    body::{to_bytes, Body, Bytes},
     extract::{Request, State},
-    http::{header, Method},
+    http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{Html, IntoResponse, Response},
 };
 use axum_extra::extract::CookieJar;
+use futures_util::StreamExt;
 
 use crate::{
     api::{middleware::auth::SessionInfo, state::AppState},
     error::AppError,
+    web::uploads::MAX_FILE_SIZE,
 };
 
 /// Paths that are intentionally exempt from CSRF validation.
@@ -312,7 +315,8 @@ pub const MULTIPART_BODY_LIMIT: usize = 12 * 1024 * 1024;
 /// uploads. Templates emit `csrf_token` as the first field, so we
 /// stream the body through `multer`, stop after we find it, and then
 /// reconstruct the request from the buffered bytes for the handler
-/// to re-parse. Capped at [`MULTIPART_BODY_LIMIT`].
+/// to re-parse. Capped at [`MULTIPART_BODY_LIMIT`]; a larger body is
+/// answered by [`upload_too_large`].
 ///
 /// Reaching this code path requires a valid session cookie (checked
 /// in the caller), so the buffering DoS surface is admin-only.
@@ -326,9 +330,9 @@ async fn validate_multipart_body(
     let boundary = multer::parse_boundary(content_type).map_err(|_| AppError::Forbidden)?;
 
     let (mut parts, body) = request.into_parts();
-    let bytes = to_bytes(body, MULTIPART_BODY_LIMIT)
-        .await
-        .map_err(|_| AppError::BadRequest("Request body too large".to_string()))?;
+    let Some(bytes) = read_within_limit(body, &parts.headers, MULTIPART_BODY_LIMIT).await? else {
+        return upload_too_large(&parts.headers);
+    };
 
     // Bytes is reference-counted, so cloning to feed `multer` is cheap.
     let stream_bytes = bytes.clone();
@@ -360,6 +364,161 @@ async fn validate_multipart_body(
     parts.extensions.insert(SessionInfo { session_id });
     let request = Request::from_parts(parts, Body::from(bytes));
     Ok(next.run(request).await)
+}
+
+/// How much of an over-limit body is read and thrown away so the
+/// response can be delivered. See [`read_within_limit`].
+const OVERSIZE_DRAIN_LIMIT: usize = 8 * MULTIPART_BODY_LIMIT;
+
+/// The whole of `body`, or `None` when it is larger than `limit`.
+///
+/// An over-limit body is not simply abandoned. A browser is still
+/// sending it, and a server that answers and stops reading resets the
+/// connection under that upload: the browser then shows its own
+/// "connection was reset" page and never the answer. So the rest is
+/// read and discarded — unbuffered, and only up to
+/// [`OVERSIZE_DRAIN_LIMIT`], beyond which the reset is accepted.
+///
+/// A declared `Content-Length` over the limit skips the buffering
+/// altogether.
+async fn read_within_limit(
+    body: Body,
+    headers: &HeaderMap,
+    limit: usize,
+) -> Result<Option<Bytes>, AppError> {
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    let mut within_limit = declared.is_none_or(|length| length <= limit);
+
+    let mut stream = body.into_data_stream();
+    let mut buffered = Vec::with_capacity(declared.filter(|_| within_limit).unwrap_or(0));
+    let mut read = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|_| AppError::BadRequest("Request body could not be read".to_string()))?;
+        read = read.saturating_add(chunk.len());
+        if read > limit {
+            within_limit = false;
+            buffered = Vec::new();
+        }
+        if within_limit {
+            buffered.extend_from_slice(&chunk);
+        } else if read > OVERSIZE_DRAIN_LIMIT {
+            break;
+        }
+    }
+    Ok(within_limit.then(|| Bytes::from(buffered)))
+}
+
+#[derive(Template)]
+#[template(path = "upload_too_large.html")]
+struct UploadTooLargeTemplate {
+    max_image_mb: usize,
+}
+
+/// The answer to a multipart form over [`MULTIPART_BODY_LIMIT`]. A
+/// browser navigation gets a page it can read, with 413; any other
+/// caller gets the plain error it always did.
+///
+/// This layer is outside `security_headers`, so the page carries its
+/// own policy: it has no script, and is allowed none.
+fn upload_too_large(headers: &HeaderMap) -> Result<Response, AppError> {
+    let wants_html = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"));
+    if !wants_html {
+        return Err(AppError::BadRequest("Request body too large".to_string()));
+    }
+
+    let page = UploadTooLargeTemplate {
+        max_image_mb: MAX_FILE_SIZE / (1024 * 1024),
+    }
+    .render()
+    .map_err(|e| AppError::Internal(format!("Template error: {}", e)))?;
+    Ok((
+        StatusCode::PAYLOAD_TOO_LARGE,
+        [
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        Html(page),
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod oversize_tests {
+    use super::*;
+
+    fn chunked(chunks: usize, chunk_len: usize) -> Body {
+        let chunks = (0..chunks).map(move |_| Ok::<_, std::io::Error>(vec![b'x'; chunk_len]));
+        Body::from_stream(futures_util::stream::iter(chunks))
+    }
+
+    fn declared(length: usize) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, length.into());
+        headers
+    }
+
+    #[tokio::test]
+    async fn a_body_within_the_limit_is_returned_whole() {
+        for headers in [HeaderMap::new(), declared(40)] {
+            let bytes = read_within_limit(chunked(4, 10), &headers, 40)
+                .await
+                .unwrap()
+                .expect("within the limit");
+            assert_eq!(bytes.len(), 40);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_refused_whether_or_not_it_says_so() {
+        // Undeclared, declared honestly, and declared small but long.
+        for headers in [HeaderMap::new(), declared(50), declared(10)] {
+            let read = read_within_limit(chunked(5, 10), &headers, 40)
+                .await
+                .unwrap();
+            assert!(read.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_that_fails_mid_read_is_an_error_not_a_short_body() {
+        let broken = Body::from_stream(futures_util::stream::iter([
+            Ok(vec![b'x'; 10]),
+            Err(std::io::Error::other("connection lost")),
+        ]));
+        let read = read_within_limit(broken, &HeaderMap::new(), 40).await;
+        assert!(matches!(read, Err(AppError::BadRequest(_))));
+    }
+
+    #[test]
+    fn only_a_caller_that_accepts_html_gets_the_page() {
+        let mut browser = HeaderMap::new();
+        browser.insert(
+            header::ACCEPT,
+            "text/html,application/xhtml+xml,*/*;q=0.8".parse().unwrap(),
+        );
+        let page = upload_too_large(&browser).expect("a page");
+        assert_eq!(page.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let mut script = HeaderMap::new();
+        script.insert(header::ACCEPT, "application/json".parse().unwrap());
+        for headers in [script, HeaderMap::new()] {
+            assert!(matches!(
+                upload_too_large(&headers),
+                Err(AppError::BadRequest(message)) if message == "Request body too large"
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

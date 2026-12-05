@@ -48,17 +48,7 @@
                 </div>
             </td>
             <td class="px-6 py-4 whitespace-nowrap">
-                {% if announcement.announcement_type == "News" %}
-                    <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-blue-100 text-blue-800">News</span>
-                {% else if announcement.announcement_type == "Achievement" %}
-                    <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-yellow-100 text-yellow-800">Achievement</span>
-                {% else if announcement.announcement_type == "Meeting" %}
-                    <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-purple-100 text-purple-800">Meeting</span>
-                {% else if announcement.announcement_type == "CTFResult" %}
-                    <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-red-100 text-red-800">CTF Result</span>
-                {% else %}
-                    <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-gray-100 text-gray-800">General</span>
-                {% endif %}
+                <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full {% if announcement.announcement_type == "News" %}bg-blue-100 text-blue-800{% else if announcement.announcement_type == "Achievement" %}bg-yellow-100 text-yellow-800{% else if announcement.announcement_type == "Meeting" %}bg-purple-100 text-purple-800{% else if announcement.announcement_type == "CTFResult" %}bg-red-100 text-red-800{% else %}bg-gray-100 text-gray-800{% endif %}">{{ announcement.announcement_type_name }}</span>
             </td>
             <td class="px-6 py-4 whitespace-nowrap">
                 <div class="flex flex-wrap gap-1">

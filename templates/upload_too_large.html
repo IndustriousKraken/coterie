@@ -1,0 +1,28 @@
+{# Answer to a form upload over the size limit. Sent by the CSRF layer,
+   which sits outside the layout's own middleware (per-request script
+   nonce, session context), so the page stands alone: the stylesheet,
+   no scripts, nothing about the caller. -#}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Upload too large - Coterie</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="bg-gray-50">
+    <div class="px-4 py-16">
+        <div class="max-w-md mx-auto bg-white rounded-lg shadow-sm p-8">
+            <div class="flex items-center mb-4">
+                <svg class="h-8 w-8 text-red-500 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                          d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
+                </svg>
+                <h1 class="text-xl font-semibold text-gray-900">Upload too large</h1>
+            </div>
+            <p class="text-sm text-gray-600 mb-4">The form you sent was larger than this site accepts, so nothing was saved. The largest image that can be attached is {{ max_image_mb }} MB.</p>
+            <p class="text-sm text-gray-600">Use your browser's Back button to return to the form, choose a smaller image, and submit again.</p>
+        </div>
+    </div>
+</body>
+</html>

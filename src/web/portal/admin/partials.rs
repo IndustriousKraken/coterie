@@ -6,9 +6,12 @@
 //! handler code becomes data assembly only.
 
 use askama::Template;
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::{
+    http::HeaderMap,
+    response::{Html, IntoResponse, Response},
+};
 
-use crate::integrations::public_site::PublicSiteOutcome;
+use crate::{integrations::public_site::PublicSiteOutcome, web::portal::admin::forms};
 
 /// Result panel rendered after an admin HTMX action — the small
 /// green/red/yellow div that appears under a button. `kind` is one of
@@ -73,12 +76,17 @@ pub fn resend_result(outcome: PublicSiteOutcome) -> Html<String> {
 /// The item is deleted either way. What failed is telling the other
 /// system, and rolling the deletion back would make the two more
 /// inconsistent rather than less.
-pub fn redirect_or_warn(to: &str, outcome: &PublicSiteOutcome, deleted_message: &str) -> Response {
+pub fn redirect_or_warn(
+    headers: &HeaderMap,
+    to: &str,
+    outcome: &PublicSiteOutcome,
+    deleted_message: &str,
+) -> Response {
     match outcome.admin_note_deleted() {
         Some(note) if outcome.is_failed() => {
             admin_alert("warning", &format!("{} {}", deleted_message, note), false).into_response()
         }
-        _ => Redirect::to(to).into_response(),
+        _ => forms::redirect(headers, to),
     }
 }
 

@@ -671,6 +671,12 @@ impl FromRef<AppState> for Arc<NotificationService> {
     }
 }
 
+impl FromRef<AppState> for Arc<crate::service::form_draft_service::FormDraftService> {
+    fn from_ref(state: &AppState) -> Self {
+        state.service_context.form_draft_service.clone()
+    }
+}
+
 impl FromRef<AppState> for Arc<dyn EmailSender> {
     fn from_ref(state: &AppState) -> Self {
         state.service_context.email_sender.clone()
