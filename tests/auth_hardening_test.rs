@@ -581,3 +581,125 @@ async fn create_admin_refuses_a_username_that_is_an_email_address() {
     assert!(result.is_err());
     assert_eq!(member_count(&pool).await, 0);
 }
+
+// ---------------------------------------------------------------------
+// A4: single-use tokens stay out of the log
+// ---------------------------------------------------------------------
+
+/// Everything a subscriber was handed, span fields and event fields
+/// alike, rendered to text.
+#[derive(Clone, Default)]
+struct LogText(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl LogText {
+    fn text(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl tracing::field::Visit for LogText {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let mut text = self.0.lock().unwrap();
+        text.push_str(&format!("{}={:?}\n", field.name(), value));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogText {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        attrs.record(&mut self.clone());
+    }
+
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        event.record(&mut self.clone());
+    }
+}
+
+fn capture_log(level: tracing::Level) -> (LogText, tracing::subscriber::DefaultGuard) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Layer;
+    let log = LogText::default();
+    let subscriber = tracing_subscriber::registry().with(
+        log.clone()
+            .with_filter(tracing_subscriber::filter::LevelFilter::from_level(level)),
+    );
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+#[tokio::test]
+async fn the_request_log_records_the_path_without_the_query_string() {
+    let (log, _guard) = capture_log(tracing::Level::TRACE);
+    let (_pool, _state, app) = harness().await;
+
+    for uri in [
+        "/reset-password?token=RESET-TOKEN-PLAINTEXT",
+        "/verify?token=VERIFY-TOKEN-PLAINTEXT",
+    ] {
+        send(
+            &app,
+            Request::builder().uri(uri).body(Body::empty()).unwrap(),
+        )
+        .await;
+    }
+
+    let text = log.text();
+    assert!(text.contains("/reset-password"), "{text}");
+    assert!(!text.contains("RESET-TOKEN-PLAINTEXT"), "{text}");
+    assert!(!text.contains("VERIFY-TOKEN-PLAINTEXT"), "{text}");
+}
+
+#[tokio::test]
+async fn requests_are_still_logged_at_the_default_info_level() {
+    let (log, _guard) = capture_log(tracing::Level::INFO);
+    let (_pool, _state, app) = harness().await;
+
+    send(
+        &app,
+        Request::builder()
+            .uri("/login")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    let text = log.text();
+    assert!(text.contains("/login"), "{text}");
+    assert!(text.contains("finished processing request"), "{text}");
+}
+
+fn reset_email() -> coterie::email::EmailMessage {
+    coterie::email::EmailMessage {
+        to: "member@example.com".to_string(),
+        subject: "Reset your password".to_string(),
+        text_body: "https://club.example/reset-password?token=RESET-TOKEN-PLAINTEXT".to_string(),
+        html_body:
+            "<a href=\"https://club.example/reset-password?token=RESET-TOKEN-PLAINTEXT\">reset</a>"
+                .to_string(),
+    }
+}
+
+#[tokio::test]
+async fn log_mode_email_logs_the_envelope_but_not_the_body() {
+    use coterie::email::EmailSender;
+    let sender = coterie::email::LogSender::new("club@example.com".into(), "Club".into());
+
+    let (log, guard) = capture_log(tracing::Level::INFO);
+    sender.send(&reset_email()).await.unwrap();
+    let text = log.text();
+    assert!(text.contains("member@example.com"), "{text}");
+    assert!(text.contains("Reset your password"), "{text}");
+    assert!(!text.contains("RESET-TOKEN-PLAINTEXT"), "{text}");
+    drop(guard);
+
+    let (log, _guard) = capture_log(tracing::Level::DEBUG);
+    sender.send(&reset_email()).await.unwrap();
+    assert!(log.text().contains("RESET-TOKEN-PLAINTEXT"));
+}

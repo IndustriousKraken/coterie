@@ -315,7 +315,7 @@ async fn a_portal_route_produces_a_request_scoped_log_event() {
          applied twice. Got: {spans:#?}"
     );
     assert_eq!(spans[0].f("method"), "GET");
-    assert_eq!(spans[0].f("uri"), "/login");
+    assert_eq!(spans[0].f("path"), "/login");
 
     // ...and the response event carries the status.
     let finished: Vec<_> = capture
@@ -344,10 +344,15 @@ fn the_trace_layer_is_applied_once_and_after_the_merge() {
     let api_mod = include_str!("../src/api/mod.rs");
 
     assert_eq!(
-        main_rs.matches("TraceLayer::new_for_http()").count(),
+        main_rs.matches("request_log::layer()").count(),
         1,
-        "TraceLayer must appear exactly once in main.rs — twice means every \
-         request is logged twice"
+        "the trace layer must appear exactly once in main.rs — twice means \
+         every request is logged twice"
+    );
+    assert!(
+        !main_rs.contains("TraceLayer"),
+        "main.rs must take the trace layer from util::request_log, which \
+         keeps the query string out of the span"
     );
     assert!(
         !api_mod.contains("TraceLayer"),
@@ -360,7 +365,7 @@ fn the_trace_layer_is_applied_once_and_after_the_merge() {
         .find(".merge(web_app)")
         .expect("main.rs should still merge the web router");
     let trace = main_rs
-        .find(".layer(TraceLayer::new_for_http())")
+        .find(".layer(util::request_log::layer())")
         .expect("main.rs should still apply the trace layer");
     assert!(
         trace > merge,

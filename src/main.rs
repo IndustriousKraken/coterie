@@ -19,7 +19,6 @@ use sqlx::{
 };
 use std::str::FromStr;
 use std::sync::Arc;
-use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
@@ -40,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "coterie=debug,tower_http=debug,axum=debug".into()),
+                .unwrap_or_else(|_| util::request_log::DEFAULT_LOG_FILTER.into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
@@ -612,7 +611,7 @@ async fn main() -> anyhow::Result<()> {
         // Outermost is deliberate: it wraps CSRF and the setup gate, so
         // requests rejected by those are logged too rather than
         // disappearing before they reach a handler.
-        .layer(TraceLayer::new_for_http());
+        .layer(util::request_log::layer());
 
     let listener =
         tokio::net::TcpListener::bind(format!("{}:{}", settings.server.host, settings.server.port))

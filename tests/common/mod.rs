@@ -507,7 +507,7 @@ pub fn merged_router(app_state: AppState) -> axum::Router {
             app_state,
             coterie::api::middleware::security::csrf_protect_unless_exempt,
         ))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(coterie::util::request_log::layer())
 }
 
 // ---------------------------------------------------------------------

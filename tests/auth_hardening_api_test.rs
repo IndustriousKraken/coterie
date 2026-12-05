@@ -65,3 +65,17 @@ async fn usernames_containing_an_at_sign_are_counted_for_the_startup_warning() {
         .unwrap();
     assert_eq!(repo.count_usernames_containing_at().await.unwrap(), 1);
 }
+
+// ---------------------------------------------------------------------
+// A4
+// ---------------------------------------------------------------------
+
+#[test]
+fn the_default_log_filter_is_info_level() {
+    use tracing_subscriber::{filter::LevelFilter, EnvFilter, Layer, Registry};
+    let filter = EnvFilter::new(coterie::util::request_log::DEFAULT_LOG_FILTER);
+    assert_eq!(
+        <EnvFilter as Layer<Registry>>::max_level_hint(&filter),
+        Some(LevelFilter::INFO)
+    );
+}

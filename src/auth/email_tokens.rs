@@ -3,8 +3,13 @@
 //! lifecycle: create (hash stored, plaintext emailed), consume
 //! (atomic update of `consumed_at`), and prune expired rows.
 //!
-//! The plaintext token only exists in the emailed URL and briefly
-//! in memory during request handling — never written to disk.
+//! Only the hash is stored. The plaintext exists in the emailed URL
+//! and in memory while a request is handled. It also arrives back in a
+//! query string (`/reset-password?token=…`, `/verify?token=…`), which
+//! is why request tracing records the path alone
+//! (`util::request_log`); a reverse proxy's own access log is outside
+//! that. The one place the application writes it out is email mode
+//! `log`, which prints the message body, link included, at debug level.
 
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use sqlx::SqlitePool;
