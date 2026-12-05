@@ -28,13 +28,7 @@
         </div>
     </div>
 
-    {% if let Some(notice) = notice %}
-    {% if notice.hidden %}
-    <div class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-md text-sm text-amber-900">{{ notice.text }}</div>
-    {% else %}
-    <div class="mb-4 p-3 bg-green-50 border border-green-200 rounded-md text-sm text-green-900">{{ notice.text }}</div>
-    {% endif %}
-    {% endif %}
+    {% include "admin/_saved_banners.html" %}
 
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <!-- Main Info Column -->
@@ -104,8 +98,11 @@
                             <label class="block text-sm font-medium text-gray-700 mb-1">Event Type</label>
                             <select name="event_type"
                                     class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
+                                {% if event.event_type.selected.is_empty() %}
+                                <option value="" selected>{{ event.event_type.legacy }} (not a configured type)</option>
+                                {% endif %}
                                 {% for t in event_types %}
-                                <option value="{{ t.name }}" {% if event.event_type == t.name %}selected{% endif %}>{{ t.name }}</option>
+                                <option value="{{ t.id }}" {% if t.is_selected(event.event_type.selected) %}selected{% endif %}>{{ t.name }}</option>
                                 {% endfor %}
                             </select>
                         </div>
@@ -154,9 +151,12 @@
                             <input type="number"
                                    name="max_attendees"
                                    value="{% if let Some(max) = event.max_attendees %}{{ max }}{% endif %}"
-                                   min="1"
+                                   min="{{ event.max_attendees_min }}"
                                    placeholder="Leave empty for unlimited"
                                    class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
+                            {% if event.max_attendees_min < 1 %}
+                            <p class="text-xs text-amber-800 mt-1">This limit was saved by an older version and lets nobody register. Raise it to 1 or more, or leave it empty for unlimited.</p>
+                            {% endif %}
                         </div>
                         <div class="flex items-center pt-6">
                             <label class="flex items-center gap-2">
@@ -380,7 +380,7 @@
                 <dl class="space-y-3">
                     <div>
                         <dt class="text-xs text-gray-400">Type</dt>
-                        <dd class="text-sm text-gray-900">{{ event.event_type }}</dd>
+                        <dd class="text-sm text-gray-900">{{ event.event_type.name }}</dd>
                     </div>
                     <div>
                         <dt class="text-xs text-gray-400">Visibility</dt>
@@ -423,6 +423,8 @@
                 <h3 class="text-sm font-medium text-red-600 mb-3">Danger Zone</h3>
                 {% if event.is_series %}
                 <form hx-post="/portal/admin/events/{{ event.id }}/delete"
+                      hx-target="#delete-result"
+                      hx-swap="innerHTML"
                       hx-confirm="This action cannot be undone. Continue?"
                       class="space-y-3">
                     <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
@@ -459,6 +461,8 @@
                 </form>
                 {% else %}
                 <form hx-post="/portal/admin/events/{{ event.id }}/delete"
+                      hx-target="#delete-result"
+                      hx-swap="innerHTML"
                       hx-confirm="Are you sure you want to delete this event? This cannot be undone.">
                     <input type="hidden" name="csrf_token" value="{{ base.csrf_token }}">
                     <input type="hidden" name="scope" value="this">
@@ -468,6 +472,7 @@
                     </button>
                 </form>
                 {% endif %}
+                <div id="delete-result" class="mt-3"></div>
             </div>
 
             <!-- Event ID Card -->

@@ -1,0 +1,35 @@
+{% extends "layouts/base.html" %}
+
+{% block title %}Incomplete draft - Coterie Admin{% endblock %}
+
+{% block head %}
+<meta name="csrf-token" content="{{ base.csrf_token }}">
+{% endblock %}
+
+{% block content %}
+<div class="px-4 py-6">
+    <!-- Header -->
+    <div class="mb-6">
+        <div class="flex items-center gap-2 text-sm text-gray-500 mb-2">
+            <a href="{{ list_url }}" class="hover:text-gray-700">{% if noun == "event" %}Events{% else %}Announcements{% endif %}</a>
+            <span>/</span>
+            <span>Incomplete draft</span>
+        </div>
+        <div class="flex justify-between items-start">
+            <h1 class="text-2xl font-bold text-gray-900">Incomplete draft</h1>
+            <div class="flex gap-2">
+                <span class="px-3 py-1 text-sm font-semibold rounded-full bg-amber-100 text-amber-800">Incomplete draft — not visible</span>
+            </div>
+        </div>
+    </div>
+
+    <div class="max-w-2xl">
+        <div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-sm text-red-900">
+            <p class="font-medium">This incomplete draft cannot be opened.</p>
+            <p class="mt-2">What was stored for it is damaged, so the form cannot be shown. It was never saved as an {{ noun }} and is not visible to anyone. Delete it and start again. Started by {{ draft.started_by }}, last saved {{ draft.updated_at }}.</p>
+        </div>
+
+        {% include "admin/_draft_delete.html" %}
+    </div>
+</div>
+{% endblock %}

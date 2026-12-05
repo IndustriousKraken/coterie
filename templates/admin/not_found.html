@@ -1,0 +1,13 @@
+{% extends "layouts/base.html" %}
+
+{% block title %}{{ what }} not found - Coterie Admin{% endblock %}
+
+{% block content %}
+<div class="px-4 py-16">
+    <div class="max-w-md mx-auto bg-white rounded-lg shadow-sm p-8">
+        <h1 class="text-xl font-semibold text-gray-900 mb-4">{{ what }} not found</h1>
+        <p class="text-sm text-gray-600 mb-6">{{ detail }}</p>
+        <a href="{{ back_href }}" class="inline-block text-sm text-blue-600 hover:underline">{{ back_label }}</a>
+    </div>
+</div>
+{% endblock %}

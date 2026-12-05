@@ -1,0 +1,39 @@
+{# The banner above an admin "new" form: why the last submission was
+   kept nowhere, or — when the form is showing an incomplete draft —
+   that it is one, with the problems recorded against it. Never both:
+   a submission that changed nothing must not sit above "Saved".
+   Expects `failure`, `draft` and `draft_noun` ("event" / "announcement"). #}
+{% if let Some(failure) = failure %}
+<div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-sm text-red-900">
+    <p class="font-medium">The {{ draft_noun }} was not saved. Fix the following and submit again:</p>
+    <ul class="mt-2 ml-6 list-disc space-y-1">
+        {% for error in failure.errors %}
+        <li>{{ error }}</li>
+        {% endfor %}
+    </ul>
+    {% if let Some(note) = failure.image_note %}
+    <p class="mt-2">{{ note }}</p>
+    {% endif %}
+    {% if let Some(draft) = draft %}
+    <p class="mt-2">The incomplete draft was not changed and is still not visible to anyone. Started by {{ draft.started_by }}, last saved {{ draft.updated_at }}.</p>
+    {% endif %}
+</div>
+{% else if let Some(draft) = draft %}
+{% if draft.errors.is_empty() %}
+<div class="mb-4 p-3 bg-blue-50 border border-blue-200 rounded-md text-sm text-blue-900">
+    <p class="font-medium">Saved as an incomplete draft — not visible to anyone.</p>
+    <p class="mt-2">No {{ draft_noun }} has been created yet. Finish the form and create the {{ draft_noun }} when it is ready. Started by {{ draft.started_by }}, last saved {{ draft.updated_at }}.</p>
+</div>
+{% else %}
+<div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-sm text-red-900">
+    <p class="font-medium">This is an incomplete draft. It was NOT saved as an {{ draft_noun }} and is not visible to anyone.</p>
+    <p class="mt-2">Fix the following and submit again:</p>
+    <ul class="mt-2 ml-6 list-disc space-y-1">
+        {% for error in draft.errors %}
+        <li>{{ error }}</li>
+        {% endfor %}
+    </ul>
+    <p class="mt-2">Started by {{ draft.started_by }}, last saved {{ draft.updated_at }}.</p>
+</div>
+{% endif %}
+{% endif %}

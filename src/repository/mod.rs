@@ -6,6 +6,7 @@ pub mod event_series_repository;
 pub mod expense_account_repository;
 pub mod expense_category_repository;
 pub mod expense_repository;
+pub mod form_draft_repository;
 pub mod member_field_repository;
 pub mod member_repository;
 pub mod membership_type_repository;
@@ -26,6 +27,7 @@ pub use expense_category_repository::{ExpenseCategoryRepository, SqliteExpenseCa
 pub use expense_repository::{
     DateRange, ExpenseFilter, ExpenseRepository, SqliteExpenseRepository,
 };
+pub use form_draft_repository::{FormDraftRepository, SqliteFormDraftRepository};
 pub use member_field_repository::{MemberFieldRepository, SqliteMemberFieldRepository};
 pub use member_repository::{
     MemberExportRow, MemberQuery, MemberRepository, MemberSortField, SortOrder,

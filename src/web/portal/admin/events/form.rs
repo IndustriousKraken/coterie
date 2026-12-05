@@ -2,10 +2,12 @@
 //! typed validation that turns them into service input.
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{
-    domain::{EventType, EventVisibility, Recurrence, SeriesPassPricing, WeekdayCode},
-    web::portal::admin::forms::{FormErrors, SubmittedForm},
+    domain::{Event, EventType, EventVisibility, Recurrence, SeriesPassPricing, WeekdayCode},
+    web::portal::admin::forms::{FormErrors, SubmittedForm, TypeOption},
 };
 
 use super::single::parse_price;
@@ -14,7 +16,12 @@ use super::single::parse_price;
 /// The "new" page renders from this — defaults on a fresh page, the
 /// admin's own input when a submission was not saved — so validation
 /// failing on one field never discards the others.
-#[derive(Default)]
+///
+/// Also what an incomplete draft stores, as JSON. Every field defaults
+/// when absent, so a draft written by an older version of the form
+/// still loads.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EventFormValues {
     pub title: String,
     pub description: String,
@@ -45,7 +52,12 @@ pub struct EventFormValues {
 pub(super) struct EventFields {
     pub title: String,
     pub description: String,
+    /// The legacy enum column, which the member-facing lists and the
+    /// public API still read. Derived from the configured type.
     pub event_type: EventType,
+    /// The configured type the admin chose. `None` only for an event
+    /// saved before types were recorded, edited without choosing one.
+    pub event_type_id: Option<Uuid>,
     pub visibility: EventVisibility,
     pub start_time: DateTime<Utc>,
     pub end_time: Option<DateTime<Utc>>,
@@ -119,7 +131,25 @@ impl EventFormValues {
         }
     }
 
-    pub(super) fn fields(&self) -> Result<EventFields, Vec<String>> {
+    /// The JSON an incomplete draft stores.
+    pub(super) fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// The values of a stored draft, or `None` when it cannot be read.
+    pub(super) fn from_json(json: &str) -> Option<Self> {
+        serde_json::from_str(json).ok()
+    }
+
+    /// `types` are the configured types the form offered. `existing` is
+    /// the event being edited, `None` on create: an edit may leave in
+    /// place a stored value that could not be newly entered, so that a
+    /// rule added later never blocks every other change to an old event.
+    pub(super) fn fields(
+        &self,
+        types: &[TypeOption],
+        existing: Option<&Event>,
+    ) -> Result<EventFields, Vec<String>> {
         let mut errors = FormErrors::default();
 
         errors.required("Title", &self.title);
@@ -129,7 +159,8 @@ impl EventFormValues {
         };
         let end_time = errors.datetime("End time", &self.end_time);
         let max_attendees = errors.number::<i32>("Max attendees", &self.max_attendees);
-        if max_attendees.is_some_and(|max| max < 1) {
+        let stored_max = existing.and_then(|event| event.max_attendees);
+        if max_attendees.is_some_and(|max| max < 1) && max_attendees != stored_max {
             errors.push("Max attendees must be 1 or more");
         }
         // Guest registration at a zero price is a valid, supported
@@ -138,38 +169,45 @@ impl EventFormValues {
         let member_price_cents = errors.labelled("Member price", parse_price(&self.member_price));
         let guest_price_cents = errors.labelled("Guest price", parse_price(&self.guest_price));
 
-        let event_type = match self.event_type.as_str() {
-            "Workshop" => EventType::Workshop,
-            "CTF" => EventType::CTF,
-            "Social" => EventType::Social,
-            "Training" => EventType::Training,
-            _ => EventType::Meeting,
-        };
+        let event_type = errors.stored_type(
+            "Event type",
+            &self.event_type,
+            types,
+            existing.map(|event| (event.event_type_id, &event.event_type)),
+            legacy_event_type,
+        );
         let visibility = match self.visibility.as_str() {
             "Public" => EventVisibility::Public,
             "AdminOnly" => EventVisibility::AdminOnly,
             _ => EventVisibility::MembersOnly,
         };
 
-        match (start_time, member_price_cents, guest_price_cents) {
-            (Some(start_time), Some(member_price_cents), Some(guest_price_cents))
-                if errors.is_empty() =>
-            {
-                Ok(EventFields {
-                    title: self.title.clone(),
-                    description: self.description.clone(),
-                    event_type,
-                    visibility,
-                    start_time,
-                    end_time,
-                    location: Some(self.location.clone()).filter(|l| !l.is_empty()),
-                    max_attendees,
-                    rsvp_required: self.rsvp_required,
-                    member_price_cents,
-                    guest_price_cents,
-                    guest_registration_enabled: self.guest_registration_enabled,
-                })
-            }
+        match (
+            start_time,
+            member_price_cents,
+            guest_price_cents,
+            event_type,
+        ) {
+            (
+                Some(start_time),
+                Some(member_price_cents),
+                Some(guest_price_cents),
+                Some((event_type, event_type_id)),
+            ) if errors.is_empty() => Ok(EventFields {
+                title: self.title.clone(),
+                description: self.description.clone(),
+                event_type,
+                event_type_id,
+                visibility,
+                start_time,
+                end_time,
+                location: Some(self.location.clone()).filter(|l| !l.is_empty()),
+                max_attendees,
+                rsvp_required: self.rsvp_required,
+                member_price_cents,
+                guest_price_cents,
+                guest_registration_enabled: self.guest_registration_enabled,
+            }),
             _ => Err(errors.into_messages()),
         }
     }
@@ -237,6 +275,19 @@ impl EventFormValues {
     }
 }
 
+/// The closest value of the legacy `events.event_type` column for a
+/// configured type's slug.
+fn legacy_event_type(slug: &str) -> EventType {
+    match slug {
+        "workshop" => EventType::Workshop,
+        "ctf" => EventType::CTF,
+        "social" => EventType::Social,
+        "training" => EventType::Training,
+        "hackathon" => EventType::Hackathon,
+        _ => EventType::Meeting,
+    }
+}
+
 /// A blank interval or ordinal means the form's own default of 1.
 fn or_one(raw: &str) -> &str {
     if raw.trim().is_empty() {
@@ -292,9 +343,30 @@ fn build_recurrence(
 
 #[cfg(test)]
 mod tests {
-    use super::EventFormValues;
-    use crate::domain::{EventVisibility, Recurrence};
+    use uuid::Uuid;
 
+    use super::EventFormValues;
+    use crate::{
+        domain::{EventType, EventVisibility, Recurrence},
+        web::portal::admin::forms::TypeOption,
+    };
+
+    fn types() -> Vec<TypeOption> {
+        [
+            ("Member Meeting", "member-meeting"),
+            ("Workshop", "workshop"),
+        ]
+        .into_iter()
+        .map(|(name, slug)| TypeOption {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            slug: slug.to_string(),
+        })
+        .collect()
+    }
+
+    /// Valid but for the type, which only a caller holding the
+    /// configured types can fill in.
     fn valid() -> EventFormValues {
         EventFormValues {
             title: "Spring Social".to_string(),
@@ -303,10 +375,18 @@ mod tests {
         }
     }
 
+    fn of_type(option: &TypeOption) -> EventFormValues {
+        EventFormValues {
+            event_type: option.id.to_string(),
+            ..valid()
+        }
+    }
+
     #[test]
     fn a_minimal_form_is_a_free_members_only_one_off() {
-        let form = valid();
-        let fields = form.fields().expect("valid");
+        let types = types();
+        let form = of_type(&types[0]);
+        let fields = form.fields(&types, None).expect("valid");
         assert_eq!(fields.title, "Spring Social");
         assert_eq!(fields.visibility, EventVisibility::MembersOnly);
         assert_eq!(fields.member_price_cents, 0);
@@ -326,7 +406,7 @@ mod tests {
             ..EventFormValues::for_new()
         };
         assert_eq!(
-            form.fields().err().expect("invalid"),
+            form.fields(&types(), None).err().expect("invalid"),
             [
                 "Title is required",
                 "Start time is required",
@@ -334,8 +414,65 @@ mod tests {
                 "Max attendees must be 1 or more",
                 "Member price: Price can't be negative",
                 "Guest price: Invalid price",
+                "Event type is required",
             ],
         );
+    }
+
+    #[test]
+    fn the_chosen_type_is_kept_by_id_with_its_nearest_legacy_value() {
+        let types = types();
+        let workshop = of_type(&types[1]).fields(&types, None).expect("valid");
+        assert_eq!(workshop.event_type_id, Some(types[1].id));
+        assert!(matches!(workshop.event_type, EventType::Workshop));
+
+        // A type the legacy column has no word for is still the type.
+        let meeting = of_type(&types[0]).fields(&types, None).expect("valid");
+        assert_eq!(meeting.event_type_id, Some(types[0].id));
+        assert!(matches!(meeting.event_type, EventType::Meeting));
+    }
+
+    #[test]
+    fn a_type_that_is_not_configured_is_an_error_not_a_default() {
+        let types = types();
+        for submitted in ["Workshop", "workshop", &Uuid::new_v4().to_string()] {
+            let form = EventFormValues {
+                event_type: submitted.to_string(),
+                ..valid()
+            };
+            assert_eq!(
+                form.fields(&types, None).err().expect("invalid"),
+                ["Event type is not one of the configured types"],
+                "{submitted}",
+            );
+        }
+    }
+
+    #[test]
+    fn a_draft_round_trips_and_tolerates_missing_fields() {
+        let form = EventFormValues {
+            title: "<b>Spring</b> \"Social\"".to_string(),
+            repeat_weekdays: vec!["tue".to_string(), "thu".to_string()],
+            rsvp_required: true,
+            ..valid()
+        };
+        let restored = EventFormValues::from_json(&form.to_json()).expect("readable");
+        assert_eq!(restored.title, form.title);
+        assert_eq!(restored.start_time, form.start_time);
+        assert_eq!(restored.repeat_weekdays, form.repeat_weekdays);
+        assert!(restored.rsvp_required);
+
+        let sparse = EventFormValues::from_json(r#"{"title":"Only this","added_later":1}"#)
+            .expect("readable");
+        assert_eq!(sparse.title, "Only this");
+        assert!(sparse.start_time.is_empty() && !sparse.rsvp_required);
+
+        for unreadable in ["", "not json", r#"{"title":7}"#] {
+            assert!(
+                EventFormValues::from_json(unreadable).is_none(),
+                "{unreadable:?}"
+            );
+        }
     }
 
     #[test]

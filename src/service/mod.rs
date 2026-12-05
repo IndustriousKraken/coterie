@@ -8,6 +8,7 @@ pub mod event_registration_service;
 pub mod expense_account_service;
 pub mod expense_category_service;
 pub mod expense_service;
+pub mod form_draft_service;
 pub mod member_field_service;
 pub mod member_service;
 pub mod membership_type_service;
@@ -35,6 +36,7 @@ use event_registration_service::EventRegistrationService;
 use expense_account_service::ExpenseAccountService;
 use expense_category_service::ExpenseCategoryService;
 use expense_service::ExpenseService;
+use form_draft_service::FormDraftService;
 use member_field_service::MemberFieldService;
 use member_service::MemberService;
 use membership_type_service::MembershipTypeService;
@@ -100,6 +102,7 @@ pub struct ServiceContext {
     pub expense_account_service: Arc<ExpenseAccountService>,
     pub submission_repo: Arc<dyn SubmissionRepository>,
     pub submission_service: Arc<SubmissionService>,
+    pub form_draft_service: Arc<FormDraftService>,
     pub db_pool: SqlitePool,
 }
 
@@ -290,6 +293,11 @@ impl ServiceContext {
             audit_service.clone(),
         ));
 
+        let form_draft_service = Arc::new(FormDraftService::new(
+            Arc::new(SqliteFormDraftRepository::new(db_pool.clone())),
+            audit_service.clone(),
+        ));
+
         Self {
             member_repo,
             event_repo,
@@ -334,6 +342,7 @@ impl ServiceContext {
             expense_account_service,
             submission_repo,
             submission_service,
+            form_draft_service,
             db_pool,
         }
     }

@@ -1,0 +1,13 @@
+{# The banners at the top of an admin detail page: who can see the item
+   (after a save, or always while nobody can), and a warning when the
+   last change did not reach the public site. Expects `banners`. #}
+{% if let Some(notice) = banners.notice %}
+{% if notice.hidden %}
+<div class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-md text-sm text-amber-900">{{ notice.text }}</div>
+{% else %}
+<div class="mb-4 p-3 bg-green-50 border border-green-200 rounded-md text-sm text-green-900">{{ notice.text }}</div>
+{% endif %}
+{% endif %}
+{% if banners.public_site_failed %}
+<div class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-md text-sm text-amber-900">The public site was NOT updated with this change. Use "Resend to public site" on this page to try again.</div>
+{% endif %}
