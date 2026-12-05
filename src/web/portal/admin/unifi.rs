@@ -38,6 +38,7 @@ pub struct UnifiSettingsTemplate {
     pub controller_url: String,
     pub username: String,
     pub site_id: String,
+    pub accept_invalid_certs: bool,
     /// True if a password is on file (we never display the plaintext).
     pub password_set: bool,
     /// True if the encrypted password can't decrypt (session_secret rotated).
@@ -112,6 +113,7 @@ async fn render_page(
         controller_url: cfg.controller_url,
         username: cfg.username,
         site_id: cfg.site_id,
+        accept_invalid_certs: cfg.accept_invalid_certs,
         password_set: !cfg.password.is_empty(),
         password_undecryptable,
         last_test_status,
@@ -132,6 +134,9 @@ pub struct UpdateUnifiForm {
     pub controller_url: String,
     pub username: String,
     pub site_id: String,
+    /// HTML checkbox: present when checked, absent otherwise.
+    #[serde(default)]
+    pub accept_invalid_certs: Option<String>,
     /// Same convention as the Discord bot token: "" = leave alone,
     /// "__CLEAR__" = remove, anything else = update.
     pub password: String,
@@ -162,19 +167,19 @@ pub async fn update_unifi_settings(
         .await;
     }
 
-    // Controller URL: if non-empty, must be an http(s) URL.
     let controller_url = form.controller_url.trim().to_string();
-    if !(controller_url.is_empty()
-        || controller_url.starts_with("http://")
-        || controller_url.starts_with("https://"))
-    {
+    if !(controller_url.is_empty() || unifi::is_https_url(&controller_url)) {
         return render_page(
             &settings_service,
             &csrf_service,
             &current_user,
             &session_info,
             None,
-            Some("Controller URL should start with http:// or https://".to_string()),
+            Some(
+                "Controller URL must start with https:// — the password is not sent over an \
+                 unencrypted connection."
+                    .to_string(),
+            ),
         )
         .await;
     }
@@ -190,6 +195,7 @@ pub async fn update_unifi_settings(
         controller_url,
         username: form.username.trim().to_string(),
         site_id: form.site_id.trim().to_string(),
+        accept_invalid_certs: form.accept_invalid_certs.is_some(),
         password,
     };
 
@@ -305,7 +311,12 @@ pub async fn test_unifi_connection(
         }
     };
 
-    let (ok, detail) = unifi::test_connection(&controller_url, &username, &password).await;
+    let accept_invalid_certs = stored
+        .as_ref()
+        .map(|c| c.accept_invalid_certs)
+        .unwrap_or(false);
+    let (ok, detail) =
+        unifi::test_connection(&controller_url, &username, &password, accept_invalid_certs).await;
 
     if let Err(e) = settings_service
         .record_unifi_test(ok, if ok { "" } else { &detail }, current_user.member.id)

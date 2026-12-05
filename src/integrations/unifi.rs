@@ -124,11 +124,21 @@ impl Integration for UnifiIntegration {
     }
 }
 
+/// Whether `url` may be sent the controller password.
+pub fn is_https_url(url: &str) -> bool {
+    url.trim().starts_with("https://")
+}
+
 /// Authenticate to a UniFi controller with the given credentials and report
 /// (ok, human-readable detail). Used by the admin "Test connection" button;
 /// it never persists anything. Tries the UniFi OS login path first, then
-/// the legacy UniFi Network path. Accepts self-signed certs — UniFi
-/// controllers ship with them and admins test against their own hardware.
+/// the legacy UniFi Network path.
+///
+/// The password only leaves over `https://`, to a controller whose
+/// certificate verifies, and never to wherever a response redirects.
+/// `accept_invalid_certs` drops the certificate check for a controller
+/// with a self-signed certificate; it is the saved admin setting, never a
+/// per-request choice.
 ///
 // ponytail: connectivity + credential probe only — no session reuse, CSRF
 // token handling, or 2FA. Upgrade to a real UnifiClient when the
@@ -137,10 +147,19 @@ pub async fn test_connection(
     controller_url: &str,
     username: &str,
     password: &str,
+    accept_invalid_certs: bool,
 ) -> (bool, String) {
     let base = controller_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return (false, "No controller URL configured.".to_string());
+    }
+    if !is_https_url(base) {
+        return (
+            false,
+            "The controller URL must start with https:// — the password is not sent over an \
+             unencrypted connection."
+                .to_string(),
+        );
     }
     if username.is_empty() || password.is_empty() {
         return (
@@ -150,7 +169,8 @@ pub async fn test_connection(
     }
 
     let client = match reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(accept_invalid_certs)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
     {

@@ -127,6 +127,10 @@ impl PublicSiteNotifier {
     pub fn new(settings: Arc<SettingsService>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(NOTIFY_TIMEOUT)
+            // A redirect would re-send the signed body to wherever the
+            // response names. The configured endpoint is the only
+            // destination; a 3xx is reported as the failure it is.
+            .redirect(reqwest::redirect::Policy::none())
             // NOT `unwrap_or_default()`: the default client carries no
             // timeout, so a builder failure would silently drop the one
             // bound that keeps an unresponsive endpoint from hanging an

@@ -200,6 +200,7 @@ pub mod unifi_keys {
     pub const USERNAME: &str = "unifi.username";
     pub const PASSWORD: &str = "unifi.password";
     pub const SITE_ID: &str = "unifi.site_id";
+    pub const ACCEPT_INVALID_CERTS: &str = "unifi.accept_invalid_certs";
     pub const LAST_TEST_AT: &str = "unifi.last_test_at";
     pub const LAST_TEST_OK: &str = "unifi.last_test_ok";
     pub const LAST_TEST_ERROR: &str = "unifi.last_test_error";
@@ -215,6 +216,10 @@ pub struct DbUnifiConfig {
     pub username: String,
     pub password: String,
     pub site_id: String,
+    /// Skip TLS certificate verification when talking to the controller.
+    /// Off unless an admin turned it on for a controller that presents a
+    /// self-signed certificate.
+    pub accept_invalid_certs: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +228,7 @@ pub struct UpdateUnifiConfig {
     pub controller_url: String,
     pub username: String,
     pub site_id: String,
+    pub accept_invalid_certs: bool,
     /// None = leave existing password unchanged. Some(empty) = clear it.
     /// Some(nonempty) = encrypt and replace. (Mirrors the SMTP password /
     /// Discord bot token / Stripe secret convention.)
@@ -1005,6 +1011,10 @@ impl SettingsService {
             .await
             .unwrap_or_default();
         let password = self.crypto.decrypt(&encrypted_password)?;
+        let accept_invalid_certs = self
+            .get_bool(unifi_keys::ACCEPT_INVALID_CERTS)
+            .await
+            .unwrap_or(false);
 
         Ok(DbUnifiConfig {
             enabled,
@@ -1012,6 +1022,7 @@ impl SettingsService {
             username,
             password,
             site_id,
+            accept_invalid_certs,
         })
     }
 
@@ -1104,6 +1115,16 @@ impl SettingsService {
             .await?;
         self.set_value_raw(unifi_keys::SITE_ID, &config.site_id, updated_by)
             .await?;
+        self.set_value_raw(
+            unifi_keys::ACCEPT_INVALID_CERTS,
+            if config.accept_invalid_certs {
+                "true"
+            } else {
+                "false"
+            },
+            updated_by,
+        )
+        .await?;
 
         if let Some(new_password) = config.password {
             let encrypted = self.crypto.encrypt(&new_password)?;
@@ -1164,6 +1185,7 @@ impl SettingsService {
                 controller_url: env.controller_url.clone(),
                 username: env.username.clone(),
                 site_id: env.site_id.clone(),
+                accept_invalid_certs: false,
                 password,
             },
             updated_by,

@@ -35,6 +35,7 @@ fn unifi(controller_url: &str, username: &str, password: Option<&str>) -> Update
         controller_url: controller_url.into(),
         username: username.into(),
         site_id: "default".into(),
+        accept_invalid_certs: false,
         password: password.map(Into::into),
     }
 }

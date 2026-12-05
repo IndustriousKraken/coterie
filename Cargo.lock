@@ -811,6 +811,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls 0.26.6",
  "tokio-util",
  "totp-rs",
  "tower 0.4.13",

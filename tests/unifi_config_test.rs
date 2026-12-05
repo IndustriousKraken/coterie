@@ -32,6 +32,7 @@ fn base_update(password: Option<String>) -> UpdateUnifiConfig {
         controller_url: "https://controller.example".into(),
         username: "svc".into(),
         site_id: "default".into(),
+        accept_invalid_certs: false,
         password,
     }
 }
@@ -103,7 +104,8 @@ async fn test_connection_reports_failure_without_persisting() {
 
     // Simulate the handler's test path: authenticate against an
     // unreachable controller with SUBMITTED creds, then record the result.
-    let (ok, detail) = unifi::test_connection("http://127.0.0.1:1", "typed-user", "typed-pw").await;
+    let (ok, detail) =
+        unifi::test_connection("https://127.0.0.1:1", "typed-user", "typed-pw", false).await;
     assert!(!ok, "unreachable controller must report failure");
     assert!(!detail.is_empty(), "failure must carry a detail message");
     svc.record_unifi_test(ok, &detail, actor).await.unwrap();
@@ -141,6 +143,7 @@ async fn save_updates_store_and_gating_reads_new_values() {
             controller_url: "https://new.example".into(),
             username: "newuser".into(),
             site_id: "hq".into(),
+            accept_invalid_certs: false,
             password: Some("newpw".into()),
         },
         actor,
