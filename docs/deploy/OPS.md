@@ -309,6 +309,35 @@ never enabled on an instance provisioned before the wizard installed it,
 and no backup ran for months — while `VERSION` reported a current release
 and the scripts sat beside it looking installed.
 
+### The install tree belongs to root
+
+Root runs what is in `/opt/coterie` — `update.sh`, `restore.sh`, the
+binaries, the unit files it copies into `/etc/systemd/system` — so the
+`coterie` account must not be able to write any of it:
+
+| Path | Owner | Mode |
+|------|-------|------|
+| `/opt/coterie` and everything in it | `root:root` | not group/world-writable; binaries and `deploy/*.sh` 0755 |
+| `/opt/coterie/.env` | `root:coterie` | 0640 |
+| `/var/lib/coterie` (database, uploads, backups) | `coterie:coterie` | 0750 |
+
+Installs made before this rule had the whole tree owned by `coterie`.
+`coterie-provision update` moves it to root on the next update, before
+it writes anything into the tree, and says so only where it leaves
+something alone: a data, uploads or backup directory *inside* the tree
+(the older `/opt/coterie/data` layout) stays with `coterie` and is
+named in the output. If the ownership could not be set, the update
+still succeeds and the report above names it:
+
+```
+Host state this release expects but did not find:
+  - /opt/coterie/deploy and 12 more under /opt/coterie not owned by root:root, or group/world-writable. Root runs what is in this tree; the coterie account must not be able to change it.
+      sudo /opt/coterie/deploy/set-ownership.sh
+```
+
+`deploy/set-ownership.sh` applies the same rule by hand, and is what to
+run after copying anything into `/opt/coterie` yourself.
+
 Rollback isn't automated. If a release introduces problems:
 
 1. Restore the previous binary
@@ -373,8 +402,14 @@ anything).
 
 `deploy.yml` rsyncs over SSH in a `run:` step rather than handing the
 deploy key to a third-party action — the same key opens a host where
-the next commands run `sudo cp` into `/etc/systemd/system` and
-`systemctl restart`.
+the next commands run `sudo rsync` into `/opt/coterie`, `sudo install`
+into `/etc/systemd/system` and `systemctl restart`.
+
+The transfer lands in `~deploy/coterie-incoming/`; root copies it into
+`/opt/coterie` as `root:root` and runs `deploy/set-ownership.sh`. The
+deploy user owns nothing under `/opt/coterie` and needs the sudoers
+rules in `SETUP.md` §4 — a host set up before this change must have
+them replaced before its next deploy.
 
 **`SSH_KNOWN_HOSTS` must exist before the deploy can succeed.** The
 workflow pins the remote host key instead of accepting whatever host
@@ -394,15 +429,14 @@ will refuse to connect until the secret matches.
 
 ### Verifying a deploy after changing the deploy workflow
 
-The rewrite above preserves behaviour — same files, same host, same
-protocol, same remote commands — but nothing in CI reaches real
-infrastructure, so confirm it once by hand after a change to
-`deploy.yml` lands:
+Nothing in CI reaches real infrastructure, so confirm it once by hand
+after a change to `deploy.yml` lands:
 
 1. Actions → **Deploy to Staging** → **Run workflow** (`workflow_dispatch`).
-2. On the host, confirm the files arrived:
+2. On the host, confirm the files arrived and are root's (`.env` is
+   `root:coterie`, `data/` is `coterie`'s):
    ```bash
-   ls -l /opt/coterie
+   ls -la /opt/coterie
    ```
 3. Confirm the service came back up on the new binary:
    ```bash

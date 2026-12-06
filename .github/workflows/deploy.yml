@@ -52,8 +52,8 @@ jobs:
       # Same files, same host, same protocol, same remote commands as the
       # `easingthemes/ssh-deploy` step this replaces — done here rather than by
       # a third party, because the credential is an SSH key for a host on which
-      # the next lines run `sudo cp` into /etc/systemd/system and `systemctl
-      # restart`. That is root-equivalent access, and the convenience bought by
+      # the next lines run `sudo rsync` into /opt/coterie, `sudo install` into
+      # /etc/systemd/system and `systemctl restart`. That is root-equivalent access, and the convenience bought by
       # handing it to somebody else's code is not writing an rsync invocation.
       #
       # The key never touches disk: it goes from the env into an agent over
@@ -86,21 +86,30 @@ jobs:
           SSH="ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS"
           REMOTE="$REMOTE_USER@$REMOTE_HOST"
 
-          # Fix ownership so rsync can write files
-          $SSH "$REMOTE" "sudo chown -R $REMOTE_USER:$REMOTE_USER /opt/coterie || true"
-
-          # -rltgoDzvO: the flags ssh-deploy passed by default, so the transfer
-          # is byte-for-byte the one that ran before.
-          rsync -rltgoDzvO -e "$SSH" dist/ "$REMOTE:/opt/coterie/"
+          # The transfer lands in a directory the deploy user owns, in its
+          # home — never in /opt/coterie. That tree is root:root and stays
+          # that way: root runs the scripts and installs the unit file in it,
+          # so neither the deploy user nor the account the server runs as may
+          # own it, even for the length of a deploy.
+          rsync -rlptzv --delete -e "$SSH" dist/ "$REMOTE:coterie-incoming/"
 
           $SSH "$REMOTE" '
             set -e
-            # Install service file if changed
-            sudo cp /opt/coterie/deploy/coterie.service /etc/systemd/system/
-            sudo systemctl daemon-reload
+            # Root copies the build into place as root:root. No -l: a
+            # symlink in the incoming directory is skipped, not recreated.
+            # No --delete: .env and data/ live in the destination.
+            sudo rsync -rpt --chown=root:root --chmod=u=rwX,go=rX \
+              "$HOME/coterie-incoming/" /opt/coterie/
 
-            # Ensure correct ownership
-            sudo chown -R coterie:coterie /opt/coterie
+            # Whatever earlier deploys left owned by coterie or the deploy
+            # user becomes root:root; .env becomes root:coterie 0640. The
+            # data directory is the one thing left to the coterie account.
+            sudo /opt/coterie/deploy/set-ownership.sh
+
+            # Install service file if changed
+            sudo install -m 0644 -o root -g root \
+              /opt/coterie/deploy/coterie.service /etc/systemd/system/coterie.service
+            sudo systemctl daemon-reload
 
             # Restart the service
             sudo systemctl restart coterie

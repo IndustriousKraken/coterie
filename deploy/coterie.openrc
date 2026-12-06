@@ -11,6 +11,11 @@
 # at /opt/coterie/run.sh sources /opt/coterie/.env before exec'ing the
 # binary. Don't invoke /opt/coterie/coterie directly here — env vars
 # from .env wouldn't be loaded.
+#
+# /opt/coterie is root:root and .env is root:coterie 0640 (run.sh reads
+# it as the coterie account, through the group). Only /var/lib/coterie
+# and the log directory belong to coterie. After placing or replacing
+# files in /opt/coterie, run /opt/coterie/deploy/set-ownership.sh.
 
 name=$RC_SVCNAME
 description="Coterie member management system"
@@ -63,4 +68,19 @@ start_pre() {
         eerror "/opt/coterie/coterie is missing or not executable."
         return 1
     fi
+
+    # OpenRC gives the service no filesystem sandbox (the systemd unit
+    # has ProtectSystem=strict), so file ownership is the only thing
+    # keeping the server out of its own binary and the scripts root runs
+    # at update time. Warn rather than refuse: an install that predates
+    # this check must still start.
+    for path in /opt/coterie /opt/coterie/coterie /opt/coterie/run.sh \
+        /opt/coterie/deploy; do
+        [ -e "$path" ] || continue
+        if [ "$(stat -c %U "$path")" != root ]; then
+            ewarn "$path is not owned by root — the coterie account can rewrite"
+            ewarn "what root later runs. Fix: /opt/coterie/deploy/set-ownership.sh"
+            break
+        fi
+    done
 }

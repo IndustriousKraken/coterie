@@ -323,9 +323,8 @@ and installs the systemd unit. It does not start the service —
 ## 7. Configure `.env`
 
 ```bash
-cp /opt/coterie/.env.example /opt/coterie/.env
-chown coterie:coterie /opt/coterie/.env
-chmod 0640 /opt/coterie/.env
+# root owns it; the coterie group may read it
+install -m 0640 -o root -g coterie /opt/coterie/.env.example /opt/coterie/.env
 
 # Generate session secret
 SESSION_SECRET=$(openssl rand -hex 32)

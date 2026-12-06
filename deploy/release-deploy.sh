@@ -188,8 +188,10 @@ chmod 0755 "$INSTALL_DIR/deploy/"*.sh 2>/dev/null || true
 cp "$STAGE_DIR/VERSION" "$INSTALL_DIR/VERSION"
 
 # Run install.sh (creates coterie user, /var/lib/coterie, systemd unit).
-# install.sh chowns $INSTALL_DIR itself but doesn't recurse, so we chown
-# the contents afterwards.
+# It also runs set-ownership.sh over what was just placed: the tree is
+# root's, and the coterie account owns the data directory only. Root
+# runs the scripts in this tree at every update and restore, so the
+# account the server runs as must not be able to write them.
 if [ ! -f "$INSTALL_DIR/deploy/install.sh" ]; then
     echo "ERROR: $INSTALL_DIR/deploy/install.sh not found"
     echo "Cannot complete first-install bootstrap."
@@ -197,10 +199,10 @@ if [ ! -f "$INSTALL_DIR/deploy/install.sh" ]; then
 fi
 echo "Running install.sh to set up user, dirs, and systemd unit..."
 bash "$INSTALL_DIR/deploy/install.sh"
-
-if id coterie >/dev/null 2>&1; then
-    chown -R coterie:coterie "$INSTALL_DIR"
-fi
+# When this script is pointed at a release older than set-ownership.sh,
+# that release's install.sh gives the top of the tree to coterie. What
+# was placed above is already root's; keep the directory root's too.
+chown root:root "$INSTALL_DIR"
 
 cat <<EOF
 
@@ -211,9 +213,8 @@ First-install bootstrap complete. Next steps:
      required settings (database URL, session secret, Stripe
      keys, etc.). See docs/deploy/SETUP.md for the field reference.
 
-       cp /opt/coterie/.env.example /opt/coterie/.env
-       chown coterie:coterie /opt/coterie/.env
-       chmod 0640 /opt/coterie/.env
+       install -m 0640 -o root -g coterie \\
+           /opt/coterie/.env.example /opt/coterie/.env
 
   2. Configure Caddy (see deploy/Caddyfile.example) and DNS.
 

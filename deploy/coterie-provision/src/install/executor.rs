@@ -1,8 +1,10 @@
 //! The privileged box mutation: apt -> fetch release-deploy -> write
 //! `/opt/coterie/.env` -> bootstrap admin -> chown -> Caddy -> systemd
-//! -> smoke test, in that order. Depends on `SystemCommand` /
-//! `FileSystem` / `Output` and takes a `&ResolvedInputs` — it never
-//! prompts.
+//! -> smoke test, in that order. The install tree is root's
+//! (release-deploy.sh sees to it, through install.sh); the `coterie`
+//! account is given the data directory and nothing else. Depends on
+//! `SystemCommand` / `FileSystem` / `Output` and takes a
+//! `&ResolvedInputs` — it never prompts.
 
 use anyhow::{anyhow, Context, Result};
 use secrecy::ExposeSecret;
@@ -15,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::caddyfile;
 use crate::env_template::{self, DatabaseUrl, EnvConfig};
 use crate::fs_ops::FileSystem;
+use crate::install_tree::SERVICE_ACCOUNT;
 use crate::output::Output;
 use crate::system::SystemCommand;
 
@@ -235,9 +238,11 @@ impl<'a, S: SystemCommand, F: FileSystem> Executor<'a, S, F> {
         }
         self.fs.write(Path::new(ENV_PATH), rendered.as_bytes())?;
         self.fs.chmod(Path::new(ENV_PATH), 0o640)?;
+        // Root owns it; the service reads it through its group and
+        // cannot rewrite it.
         self.fs
-            .chown(Path::new(ENV_PATH), "coterie", "coterie")
-            .with_context(|| format!("chown coterie:coterie {ENV_PATH}"))?;
+            .chown(Path::new(ENV_PATH), "root", SERVICE_ACCOUNT)
+            .with_context(|| format!("chown root:{SERVICE_ACCOUNT} {ENV_PATH}"))?;
         Ok(())
     }
 
@@ -270,10 +275,11 @@ impl<'a, S: SystemCommand, F: FileSystem> Executor<'a, S, F> {
         }
         self.fs
             .write(Path::new(ENV_LIVE_PATH), rendered.as_bytes())?;
-        self.fs.chmod(Path::new(ENV_LIVE_PATH), 0o640)?;
+        // Only `switch-to-live`, run as root, ever reads this file.
+        self.fs.chmod(Path::new(ENV_LIVE_PATH), 0o600)?;
         self.fs
-            .chown(Path::new(ENV_LIVE_PATH), "coterie", "coterie")
-            .with_context(|| format!("chown coterie:coterie {ENV_LIVE_PATH}"))?;
+            .chown(Path::new(ENV_LIVE_PATH), "root", "root")
+            .with_context(|| format!("chown root:root {ENV_LIVE_PATH}"))?;
         Ok(())
     }
 

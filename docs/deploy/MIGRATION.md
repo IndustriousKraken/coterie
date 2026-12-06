@@ -123,7 +123,7 @@ bash /opt/coterie/deploy/restore.sh /tmp/coterie-2026-07-31.tar.gz
 # migration breaks the encrypted SMTP password and forces re-entry.
 # But UPDATE base_url if the URL is changing as part of the move.
 mv /tmp/coterie.env /opt/coterie/.env
-chown coterie:coterie /opt/coterie/.env
+chown root:coterie /opt/coterie/.env
 chmod 0640 /opt/coterie/.env
 
 # Edit if any host-specific paths differ

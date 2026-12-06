@@ -22,11 +22,22 @@ use std::path::Path;
 /// masked this with `.ok()`, but a34 now correctly propagates chown
 /// errors. These end-to-end tests still want RealFs for rusqlite and
 /// real rename ops; the chown is the only call that needs stubbing.
-struct NoopChownFs(coterie_provision::fs_ops::RealFs);
+/// What it was asked to chown is recorded, as `path user:group`.
+struct NoopChownFs(
+    coterie_provision::fs_ops::RealFs,
+    std::cell::RefCell<Vec<String>>,
+);
 
 impl NoopChownFs {
     fn new() -> Self {
-        Self(coterie_provision::fs_ops::RealFs::new())
+        Self(
+            coterie_provision::fs_ops::RealFs::new(),
+            std::cell::RefCell::new(Vec::new()),
+        )
+    }
+
+    fn chowned(&self) -> Vec<String> {
+        self.1.borrow().clone()
     }
 }
 
@@ -46,7 +57,10 @@ impl coterie_provision::fs_ops::FileSystem for NoopChownFs {
     fn chmod(&self, path: &std::path::Path, mode: u32) -> anyhow::Result<()> {
         self.0.chmod(path, mode)
     }
-    fn chown(&self, _path: &std::path::Path, _user: &str, _group: &str) -> anyhow::Result<()> {
+    fn chown(&self, path: &std::path::Path, user: &str, group: &str) -> anyhow::Result<()> {
+        self.1
+            .borrow_mut()
+            .push(format!("{} {user}:{group}", path.display()));
         Ok(())
     }
     fn exists(&self, path: &std::path::Path) -> bool {
@@ -57,6 +71,9 @@ impl coterie_provision::fs_ops::FileSystem for NoopChownFs {
     }
     fn is_dir(&self, path: &std::path::Path) -> bool {
         self.0.is_dir(path)
+    }
+    fn is_symlink(&self, path: &std::path::Path) -> bool {
+        self.0.is_symlink(path)
     }
     fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
         self.0.rename(from, to)
@@ -529,6 +546,17 @@ fn happy_path_archive_branch_end_to_end() {
         })
         .collect();
     assert_eq!(archived.len(), 1, "archive file should exist");
+
+    // --- Assertions: ownership ---
+    // Root wrote both. The service must be able to write its database
+    // and read — but not rewrite — its configuration.
+    assert_eq!(
+        fs.chowned(),
+        vec![
+            format!("{} coterie:coterie", paths.coterie_db.display()),
+            format!("{} root:coterie", paths.env_new.display()),
+        ]
+    );
 
     // --- Output contains webhook reminder ---
     assert!(out.contains("Switched to Stripe LIVE mode"));

@@ -297,6 +297,69 @@ fn test_mode_with_live_preload_writes_env_live() {
     assert!(live_str.contains("COTERIE__STRIPE__WEBHOOK_SECRET=whsec_CCC"));
 }
 
+/// Root runs what is in the install tree, so the wizard hands the
+/// `coterie` account nothing in it: `.env` is root's and readable by the
+/// service's group, the staged live credentials are root's alone.
+#[test]
+fn the_wizard_gives_the_service_account_nothing_in_the_install_tree() {
+    use coterie_provision::test_support::FsOp;
+
+    let mut args = test_mode_args();
+    args.preload_live_creds = Some(true);
+    args.stripe_live_publishable_key = Some("pk_live_AAA".to_string());
+    args.stripe_live_secret_key = Some(SecretString::new("sk_live_BBB".to_string()));
+    args.stripe_live_webhook_secret = Some(SecretString::new("whsec_CCC".to_string()));
+
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    stage_fake_install_state(&fs);
+    install::run(args, &sys, &fs, &MockPrompter::new(), &CaptureOutput::new())
+        .expect("test-mode install succeeds");
+
+    let ops = fs.ops.borrow();
+    let owner_of = |path: &str| -> Vec<String> {
+        ops.iter()
+            .filter_map(|op| match op {
+                FsOp::Chown(p, user, group) if p == Path::new(path) => {
+                    Some(format!("{user}:{group}"))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mode_of = |path: &str| -> Vec<u32> {
+        ops.iter()
+            .filter_map(|op| match op {
+                FsOp::Chmod(p, mode) if p == Path::new(path) => Some(*mode),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(owner_of("/opt/coterie/.env"), ["root:coterie"]);
+    assert_eq!(mode_of("/opt/coterie/.env"), [0o640]);
+    assert_eq!(owner_of("/opt/coterie/.env.live"), ["root:root"]);
+    assert_eq!(mode_of("/opt/coterie/.env.live"), [0o600]);
+
+    for op in ops.iter() {
+        if let FsOp::Chown(path, user, _) = op {
+            assert!(
+                user != "coterie" || !path.starts_with("/opt/coterie"),
+                "{} was given to the service account",
+                path.display()
+            );
+        }
+    }
+    // The data directory is what the service account does own.
+    assert!(sys.called_with("chown", &["-R", "coterie:coterie", "/var/lib/coterie"]));
+    for call in sys.calls.borrow().iter() {
+        assert!(
+            !(call.cmd == "chown" && call.args.iter().any(|a| a.starts_with("/opt/coterie"))),
+            "chown {}",
+            call.args.join(" ")
+        );
+    }
+}
+
 #[test]
 fn live_mode_does_not_write_env_live_and_keeps_default_db() {
     let mut args = base_args();

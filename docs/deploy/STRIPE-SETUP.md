@@ -323,8 +323,8 @@ will then:
   later.
 - Optionally ask **"Do you also have live credentials to pre-load
   for later switchover?"** Answer `yes` if you have them ready;
-  the wizard stashes them in `/opt/coterie/.env.live` (chmod 0640,
-  owned by `coterie`) for the switchover to consume without
+  the wizard stashes them in `/opt/coterie/.env.live` (chmod 0600,
+  owned by `root`) for the switchover to consume without
   re-prompting. Answer `no` to defer collecting them until
   switchover time.
 - Print a verification checklist after the install completes.

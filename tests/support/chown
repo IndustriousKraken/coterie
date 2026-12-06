@@ -1,0 +1,26 @@
+#!/bin/sh
+# Stand-in for chown: records what it was asked to do instead of doing
+# it, one `<flags> <owner> <path>` line per path, in
+# $COTERIE_TEST_CHOWN_LOG. A test sandbox is not root and has no
+# `coterie` account, so "this path was given to root and that one was
+# left alone" is not otherwise observable.
+#
+# Set COTERIE_TEST_CHOWN_REFUSE to an owner spec (e.g. root:coterie) to
+# have that one fail, the way chown does when the group does not exist.
+flags="-"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -*) flags="$flags${1#-}"; shift ;;
+        *) break ;;
+    esac
+done
+owner="$1"
+shift
+if [ "$owner" = "${COTERIE_TEST_CHOWN_REFUSE:-}" ]; then
+    echo "chown: invalid group: '$owner'" >&2
+    exit 1
+fi
+for path in "$@"; do
+    echo "$flags $owner $path" >> "$COTERIE_TEST_CHOWN_LOG"
+done
+exit 0

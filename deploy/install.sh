@@ -4,6 +4,8 @@
 # What it does:
 #   - Creates the `coterie` system user (no shell, no home)
 #   - Creates /opt/coterie and /var/lib/coterie/{data,backups}
+#   - Makes /opt/coterie root's (deploy/set-ownership.sh); the service
+#     account owns the data directory and nothing else
 #   - Installs the systemd unit and reloads systemd
 #   - Does NOT start the service yet (you still need to drop in .env)
 #
@@ -30,7 +32,8 @@ USER_NAME=coterie
 GROUP_NAME=coterie
 APP_DIR=/opt/coterie
 DATA_DIR=/var/lib/coterie
-SERVICE_FILE_SRC="$(dirname "$(readlink -f "$0")")/coterie.service"
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+SERVICE_FILE_SRC="$SCRIPT_DIR/coterie.service"
 SERVICE_FILE_DST=/etc/systemd/system/coterie.service
 
 # --- 1. System user ---------------------------------------------------
@@ -51,8 +54,12 @@ fi
 #   /opt/coterie/                — binary, static/, deploy/, .env (read-only at runtime)
 #   /var/lib/coterie/            — auto-detected data dir; DB + uploads live here
 #   /var/lib/coterie/backups/    — managed by deploy/backup.sh
+#
+# /opt/coterie is root's: root runs the scripts and installs the unit
+# files in it, so the account the server runs as must not be able to
+# write there. That account owns the data directory only.
 echo "Ensuring directories exist"
-install -d -m 0755 -o "$USER_NAME" -g "$GROUP_NAME" "$APP_DIR"
+install -d -m 0755 -o root -g root "$APP_DIR"
 install -d -m 0750 -o "$USER_NAME" -g "$GROUP_NAME" "$DATA_DIR"
 install -d -m 0750 -o "$USER_NAME" -g "$GROUP_NAME" "$DATA_DIR/backups"
 
@@ -70,18 +77,23 @@ else
     echo "systemd unit unchanged — skipping"
 fi
 
-# --- 4. Final guidance ------------------------------------------------
+# --- 4. Ownership of the install tree ---------------------------------
+# After the user exists (.env is root:coterie) and over whatever is
+# already in the tree — release-deploy.sh places the release before it
+# calls this script.
+COTERIE_INSTALL_DIR="$APP_DIR" COTERIE_SERVICE_GROUP="$GROUP_NAME" \
+    bash "$SCRIPT_DIR/set-ownership.sh"
+
+# --- 5. Final guidance ------------------------------------------------
 cat <<EOF
 
 Coterie scaffolding is in place. Remaining steps:
 
   1. Drop the binaries in $APP_DIR/coterie and $APP_DIR/create_admin
-     (chmod 0755, owned by $USER_NAME)
+     (chmod 0755, owned by root — never by $USER_NAME)
 
-  2. Copy and edit .env:
-       sudo cp .env.example $APP_DIR/.env
-       sudo chown $USER_NAME:$GROUP_NAME $APP_DIR/.env
-       sudo chmod 0640 $APP_DIR/.env
+  2. Copy and edit .env (root owns it; group $GROUP_NAME may read it):
+       sudo install -m 0640 -o root -g $GROUP_NAME .env.example $APP_DIR/.env
        sudo ${EDITOR:-nano} $APP_DIR/.env
 
      Generate the session secret with:
@@ -104,7 +116,8 @@ Coterie scaffolding is in place. Remaining steps:
        sudo shred -u /root/coterie-admin-pw
        sudo chown -R $USER_NAME:$GROUP_NAME $DATA_DIR
 
-  5. Enable + start:
+  5. Make sure everything placed above is root's, then enable + start:
+       sudo bash deploy/set-ownership.sh
        sudo systemctl enable --now coterie
        sudo journalctl -u coterie -f
 

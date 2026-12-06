@@ -49,6 +49,7 @@ fn stage_world(fs: &FakeFs) {
     fs.put(Path::new("/opt/coterie/VERSION"), b"v1.0.0\noldsha\n");
     fs.put(Path::new("/opt/coterie/coterie"), b"old-coterie");
     fs.put(Path::new("/opt/coterie/seed"), b"old-seed");
+    fs.put(Path::new("/opt/coterie/create_admin"), b"old-create-admin");
     fs.create_dir_all(Path::new("/opt/coterie/static")).unwrap();
     fs.put(Path::new("/opt/coterie/static/app.css"), b"old-css");
     fs.create_dir_all(Path::new("/opt/coterie/migrations"))
@@ -72,6 +73,10 @@ fn stage_world(fs: &FakeFs) {
     fs.put(
         Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/seed"),
         b"new-seed",
+    );
+    fs.put(
+        Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/create_admin"),
+        b"new-create-admin",
     );
     fs.put(
         Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/.env.example"),
@@ -108,6 +113,10 @@ fn stage_world(fs: &FakeFs) {
     fs.put(
         Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/deploy/restore.sh"),
         b"new-restore",
+    );
+    fs.put(
+        Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/deploy/set-ownership.sh"),
+        b"new-set-ownership",
     );
     fs.put(
         Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/deploy/coterie-backup.timer"),
@@ -266,7 +275,10 @@ fn success_path_never_writes_env_or_database() {
         "live database file must be untouched"
     );
 
-    // And no fs op ever targeted .env or the DB file.
+    // And no fs op ever targeted .env or the DB file. (The update does
+    // set .env's owner and mode — see
+    // `update_takes_the_install_tree_from_the_service_account` — but
+    // never opens it for writing.)
     use coterie_provision::test_support::FsOp;
     let touched_protected = fs.ops.borrow().iter().any(|op| {
         let p = match op {
@@ -702,6 +714,172 @@ fn update_never_activates_a_unit_or_writes_outside_the_install_dir() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// Ownership of the install tree
+// ---------------------------------------------------------------------
+
+/// Every recorded command, as one line each.
+fn command_lines(sys: &FakeSystem) -> Vec<String> {
+    sys.calls
+        .borrow()
+        .iter()
+        .map(|c| format!("{} {}", c.cmd, c.args.join(" ")))
+        .collect()
+}
+
+/// An install made by an earlier release has a tree the `coterie`
+/// account owns. Root runs the scripts in that tree, so the update takes
+/// it back: everything root:root, `.env` root:coterie 0640.
+#[test]
+fn update_takes_the_install_tree_from_the_service_account() {
+    let (sys, fs, _out) = updated_world();
+    let lines = command_lines(&sys);
+
+    assert!(
+        lines.iter().any(|l| l == "chown root:root /opt/coterie"),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("find -H /opt/coterie ")
+            && l.ends_with("-exec chown -h root:root {} +")),
+        "everything in the tree becomes root's: {lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("find /opt/coterie/.env ")
+                && l.contains("-type f")
+                && l.contains("chown root:coterie {} +")
+                && l.contains("chmod 0640 {} +")),
+        ".env becomes root:coterie 0640, and only if it is a regular file: {lines:#?}"
+    );
+
+    // Nothing is given to the service account, by either seam.
+    use coterie_provision::test_support::FsOp;
+    assert!(
+        !fs.ops
+            .borrow()
+            .iter()
+            .any(|op| matches!(op, FsOp::Chown(..))),
+        "the update chowns through the walk above and nothing else"
+    );
+    for line in &lines {
+        if line.contains("coterie:coterie") || line.contains("chown coterie") {
+            panic!("the update gave something to the service account: {line}");
+        }
+    }
+
+    // The ownership is in place before the service comes back up, so the
+    // health check covers it.
+    let walk = lines
+        .iter()
+        .position(|l| l.contains("chown -h root:root"))
+        .unwrap();
+    let start = lines
+        .iter()
+        .position(|l| l == "systemctl start coterie")
+        .unwrap();
+    assert!(walk < start);
+}
+
+#[test]
+fn update_leaves_a_data_directory_inside_the_tree_to_the_service() {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    let snap = FakeSnapshotter::new();
+    let fetch = FakeReleaseFetcher::new(releases_fixture());
+    let out = CaptureOutput::new();
+    stage_world(&fs);
+    checksum_matches(&sys);
+    // The older staging layout: the database lives in /opt/coterie/data.
+    fs.create_dir_all(Path::new("/opt/coterie/data")).unwrap();
+    fs.put(Path::new("/opt/coterie/data/coterie.db"), b"DBDATA");
+
+    update::run_with_paths(base_args(), &sys, &fs, &snap, &fetch, &out, &paths(), NOW)
+        .expect("update should succeed");
+
+    for line in command_lines(&sys) {
+        if line.starts_with("find -H /opt/coterie ") {
+            assert!(
+                line.contains("-o -path /opt/coterie/data ) -prune"),
+                "every walk stops at the data directory: {line}"
+            );
+        }
+        assert!(
+            !line.contains("chown") || !line.ends_with("/opt/coterie/data"),
+            "{line}"
+        );
+    }
+    assert!(
+        out.contains("Left to the coterie account") && out.contains("/opt/coterie/data"),
+        "the operator is told what the service account keeps; got:\n{}",
+        out.joined()
+    );
+}
+
+#[test]
+fn update_replaces_create_admin_with_the_releases() {
+    let (_sys, fs, _out) = updated_world();
+
+    assert_eq!(
+        fs.get(Path::new("/opt/coterie/create_admin")).as_deref(),
+        Some(&b"new-create-admin"[..]),
+        "root runs create_admin; it comes from the release, not from the old tree"
+    );
+    assert!(fs.get(Path::new("/opt/coterie/create_admin.new")).is_none());
+}
+
+#[test]
+fn a_tree_the_service_account_still_owns_is_named_and_the_update_still_succeeds() {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    let snap = FakeSnapshotter::new();
+    let fetch = FakeReleaseFetcher::new(releases_fixture());
+    let out = CaptureOutput::new();
+    stage_world(&fs);
+    checksum_matches(&sys);
+    // The ownership could not be changed (say the filesystem refused),
+    // so the query after the update still finds the old owner.
+    sys.respond_to_cmd(
+        "find",
+        CommandOutput {
+            status: 0,
+            stdout: "/opt/coterie/deploy\n/opt/coterie/deploy/update.sh\n".to_string(),
+            stderr: String::new(),
+        },
+    );
+    sys.respond_to_cmd(
+        "stat",
+        CommandOutput {
+            status: 0,
+            stdout: "coterie:coterie 640 regular file\n".to_string(),
+            stderr: String::new(),
+        },
+    );
+
+    let code = update::run_with_paths(base_args(), &sys, &fs, &snap, &fetch, &out, &paths(), NOW)
+        .expect("a discrepancy must not fail the update");
+
+    assert_eq!(code, 0, "an advisory finding still exits 0");
+    assert!(out.contains(CONFORMANCE_HEADER), "{}", out.joined());
+    assert!(
+        out.contains("/opt/coterie/deploy and 1 more under /opt/coterie not owned by root:root"),
+        "the finding names what is wrong; got:\n{}",
+        out.joined()
+    );
+    assert!(
+        out.contains("sudo /opt/coterie/deploy/set-ownership.sh"),
+        "and the command that fixes it; got:\n{}",
+        out.joined()
+    );
+    assert!(
+        out.contains("/opt/coterie/.env is coterie:coterie 640")
+            && out.contains("sudo chown root:coterie /opt/coterie/.env"),
+        "the .env finding too; got:\n{}",
+        out.joined()
+    );
 }
 
 // ---------------------------------------------------------------------

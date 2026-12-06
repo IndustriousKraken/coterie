@@ -18,14 +18,18 @@
 //!    `coterie` as `coterie.prev`), replace `static`/`migrations`
 //!    wholesale, refresh `.env.example` and the bundled `deploy/` ops
 //!    scripts (each replaced file retained as `<name>.prev`), and write
-//!    the new `VERSION`. Never writes `.env` or the live database, and
-//!    never installs, enables, or reloads a systemd unit.
+//!    the new `VERSION`. Then make the install tree root's
+//!    ([`crate::install_tree`]): everything in it `root:root`, `.env`
+//!    `root:coterie 0640`. Never writes the contents of `.env` or the
+//!    live database, and never installs, enables, or reloads a systemd
+//!    unit.
 //! 6. Start the service and run the `/health` smoke test. On failure,
 //!    restore `coterie.prev`, restart, and exit non-zero with guidance
 //!    that the pre-update snapshot may need restoring if a migration
 //!    already ran.
 //! 7. Report — never resolve — host state the release expects but does
-//!    not find, chiefly a shipped unit the host has never enabled. The
+//!    not find: a shipped unit the host has never enabled, or an install
+//!    tree the service account can still write to. The
 //!    report is advisory: it exits zero, and a conformant host sees
 //!    nothing at all.
 //!
@@ -40,6 +44,7 @@ use std::time::Duration;
 
 use crate::fs_ops::FileSystem;
 use crate::install::{self, SMOKE_TEST_BUDGET, SMOKE_TEST_INTERVAL};
+use crate::install_tree;
 use crate::output::Output;
 use crate::system::SystemCommand;
 use crate::version_selector;
@@ -311,7 +316,17 @@ where
     )?;
 
     // --- 8. Swap binaries, retaining the previous one ----------------
+    // The tree becomes root's BEFORE anything is written into it: an
+    // install made by an earlier release left it writable by the
+    // service account, and root does not write into a directory someone
+    // else can rearrange.
+    install_tree::take_ownership(sys, fs, &paths.install_dir, output);
+
     swap_binaries(fs, &stage_dir, &paths.install_dir, &target_tag, output)?;
+
+    // Before the restart, so the health check below runs against the
+    // modes the instance will keep.
+    install_tree::set_modes(sys, fs, &paths.install_dir, output);
 
     // --- 9. Restart, smoke test, rollback on failure -----------------
     let interval = args.smoke_test_interval.unwrap_or(SMOKE_TEST_INTERVAL);
@@ -476,7 +491,9 @@ fn run_checked<S: SystemCommand>(sys: &S, cmd: &str, args: &[&str], desc: &str) 
 /// Place the new binaries (retaining the prior `coterie` as
 /// `coterie.prev`), replace `static`/`migrations` wholesale, refresh
 /// `.env.example` and `deploy/`, and record the new `VERSION`. Never
-/// writes `.env` or the live database file.
+/// writes `.env` or the live database file. Everything placed here is
+/// created by root and stays root's; nothing is handed to the service
+/// account.
 fn swap_binaries<F: FileSystem, O: Output>(
     fs: &F,
     stage_dir: &Path,
@@ -510,6 +527,19 @@ fn swap_binaries<F: FileSystem, O: Output>(
             "Retained previous binary as {}",
             coterie_prev.display()
         ));
+    }
+
+    // create_admin is what an operator runs as root to recover admin
+    // access, long after the install that placed it. Keep it the
+    // release's own, in step with the schema the release migrates to.
+    let create_admin_src = stage_dir.join("create_admin");
+    if fs.is_file(&create_admin_src) {
+        let create_admin_new = install_dir.join("create_admin.new");
+        fs.copy_file(&create_admin_src, &create_admin_new)
+            .context("staging the new create_admin binary")?;
+        fs.chmod(&create_admin_new, 0o755)?;
+        fs.rename(&create_admin_new, &install_dir.join("create_admin"))
+            .context("promoting the new create_admin binary")?;
     }
 
     // Promote the staged binaries (same-dir renames are atomic).
@@ -559,23 +589,6 @@ fn swap_binaries<F: FileSystem, O: Output>(
             .context("writing the new VERSION")?;
     }
 
-    // Re-assert ownership on the files we placed. Deliberately excludes
-    // .env and the database file — those are never touched.
-    for item in [
-        "coterie",
-        "seed",
-        "static",
-        "migrations",
-        "deploy",
-        ".env.example",
-        "VERSION",
-    ] {
-        let p = install_dir.join(item);
-        if fs.exists(&p) {
-            fs.chown(&p, "coterie", "coterie")
-                .with_context(|| format!("chown coterie:coterie {}", p.display()))?;
-        }
-    }
     Ok(())
 }
 
@@ -689,7 +702,24 @@ struct Finding {
 /// [`CHECKS`]; the reporting below does not change.
 type Check = fn(&dyn SystemCommand, &dyn FileSystem, &Path) -> Vec<Finding>;
 
-const CHECKS: &[Check] = &[shipped_units_are_enabled];
+const CHECKS: &[Check] = &[shipped_units_are_enabled, install_tree_is_roots];
+
+/// Can the account the server runs as write to anything root runs?
+///
+/// The update has just set this ownership itself, so on most hosts this
+/// finds nothing. It is here for what the update could not fix — a
+/// `coterie` group that does not exist, a filesystem that refused — and
+/// for the install whose data directory is the install directory.
+fn install_tree_is_roots(
+    sys: &dyn SystemCommand,
+    fs: &dyn FileSystem,
+    install_dir: &Path,
+) -> Vec<Finding> {
+    install_tree::nonconforming(sys, fs, install_dir)
+        .into_iter()
+        .map(|(message, command)| Finding { message, command })
+        .collect()
+}
 
 /// Is every systemd unit this release ships actually enabled on the host?
 ///
