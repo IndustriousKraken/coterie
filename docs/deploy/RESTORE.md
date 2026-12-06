@@ -76,9 +76,12 @@ sudo bash /opt/coterie/deploy/restore.sh \
 
 That is the whole procedure. In order, the script:
 
-1. **verifies the bundle** — readable, and carries all three components.
-   A truncated or corrupt bundle fails **here**, with the service still
-   running and your data untouched.
+1. **verifies the bundle** — readable, carries all three components, and
+   holds nothing but plain files and directories. A truncated or corrupt
+   bundle fails **here**, with the service still running and your data
+   untouched; so does one with a symlink, hard-link, device or FIFO
+   member, or a member named to land outside the restore directory. The
+   script extracts as root, and `backup.sh` writes none of those.
 2. stops `coterie`
 3. **moves** the current database and both upload roots into
    `/var/lib/coterie/pre-restore-<timestamp>/` — it never deletes them

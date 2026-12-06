@@ -818,6 +818,290 @@ fn a_bundle_with_a_traversal_member_is_refused() {
     );
 }
 
+/// `tar -tvzf`, for asserting on member types rather than names.
+fn bundle_listing(bundle: &Path) -> String {
+    let out = Command::new("tar")
+        .arg("-tvzf")
+        .arg(bundle)
+        .output()
+        .expect("tar -tvzf");
+    assert!(
+        out.status.success(),
+        "tar -tvzf failed: {}",
+        stdout_of(&out)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn tar_in(dir: &Path, args: &[&str]) {
+    let out = Command::new("tar")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("tar");
+    assert!(out.status.success(), "tar {args:?}: {}", stdout_of(&out));
+}
+
+/// A data dir holding `original`, a stage holding an otherwise-valid
+/// bundle's contents, and the assertion every refused bundle shares:
+/// nothing was stopped and nothing was replaced.
+struct Refusal {
+    tmp: TempDir,
+    sqlite3: PathBuf,
+    data: PathBuf,
+    stage: PathBuf,
+}
+
+impl Refusal {
+    fn new(tag: &str, sqlite3: PathBuf) -> Self {
+        let tmp = TempDir::new(tag);
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        seed_data_dir(&sqlite3, &data, "original");
+        let stage = tmp.path().join("stage");
+        fs::create_dir_all(stage.join("uploads")).unwrap();
+        fs::create_dir_all(stage.join("private-uploads")).unwrap();
+        fs::copy(data.join("coterie.db"), stage.join("coterie.db")).unwrap();
+        fs::write(stage.join("uploads/flyer.png"), "from the bundle").unwrap();
+        Self {
+            tmp,
+            sqlite3,
+            data,
+            stage,
+        }
+    }
+
+    /// Restore `bundle` and require that it was refused while the
+    /// instance was still up and its data untouched. Returns what the
+    /// script said.
+    fn assert_refused(&self, bundle: &Path) -> String {
+        let systemctl = systemctl_shim(self.tmp.path());
+        let out = run_restore(&self.sqlite3, &systemctl, &self.data, bundle);
+        let said = stdout_of(&out);
+        assert!(
+            !out.status.success(),
+            "the bundle must be refused:\n{}\n{said}",
+            bundle_listing(bundle)
+        );
+        assert_eq!(
+            systemctl_calls(&systemctl.1),
+            "",
+            "the refusal must come before the service is stopped"
+        );
+        assert_eq!(
+            sql(
+                &self.sqlite3,
+                &self.data.join("coterie.db"),
+                "SELECT v FROM marker"
+            ),
+            "original",
+            "the existing database must be untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(self.data.join("uploads/flyer.png")).unwrap(),
+            "original",
+            "the existing uploads must be untouched"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&self.data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".restore-") || n.starts_with("pre-restore-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "nothing was staged or displaced: {leftovers:?}"
+        );
+        said
+    }
+}
+
+/// The names in this bundle are all innocent — nothing starts with `/`
+/// and nothing contains `..` — which is why the name check above does
+/// not catch it. `uploads/chute` is a symlink to a directory outside the
+/// data dir, and the member after it, `uploads/chute/pwned`, is a file
+/// written through that link. Restore extracts as root.
+#[test]
+fn a_bundle_that_writes_through_a_symlink_member_is_refused() {
+    let sqlite3 = sqlite3_or_skip!();
+    let case = Refusal::new("symlink-member", sqlite3);
+    let outside = case.tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+
+    let tarball = case.tmp.path().join("crafted.tar");
+    let tarball_s = tarball.to_str().unwrap();
+    std::os::unix::fs::symlink(&outside, case.stage.join("uploads/chute")).unwrap();
+    tar_in(
+        &case.stage,
+        &["-cf", tarball_s, "coterie.db", "uploads", "private-uploads"],
+    );
+    // Now the same name as a real directory, to append the file "under"
+    // the link.
+    fs::remove_file(case.stage.join("uploads/chute")).unwrap();
+    fs::create_dir_all(case.stage.join("uploads/chute")).unwrap();
+    fs::write(case.stage.join("uploads/chute/pwned"), "pwned").unwrap();
+    tar_in(&case.stage, &["-rf", tarball_s, "uploads/chute/pwned"]);
+    let gz = Command::new("gzip").arg(&tarball).output().expect("gzip");
+    assert!(gz.status.success());
+    let bundle = case.tmp.path().join("crafted.tar.gz");
+
+    let listing = bundle_listing(&bundle);
+    assert!(
+        listing.lines().any(|l| l.starts_with('l'))
+            && listing.contains("uploads/chute/pwned")
+            && !listing.contains(".."),
+        "the crafted bundle has the shape under test:\n{listing}"
+    );
+
+    let said = case.assert_refused(&bundle);
+    assert!(
+        said.contains("not a regular file or a directory") && said.contains("uploads/chute"),
+        "the refusal names the member: {said}"
+    );
+    assert!(
+        !outside.join("pwned").exists(),
+        "nothing may be written through the symlink member"
+    );
+}
+
+/// A hard-link member is created as a second name for an existing
+/// inode, and the restore then chowns it to the service account — which
+/// changes the owner of that inode under every name it has.
+#[test]
+fn a_bundle_with_a_hard_link_member_is_refused() {
+    let sqlite3 = sqlite3_or_skip!();
+    let case = Refusal::new("hardlink-member", sqlite3);
+    fs::hard_link(
+        case.stage.join("uploads/flyer.png"),
+        case.stage.join("uploads/second-name.png"),
+    )
+    .unwrap();
+    let bundle = case.tmp.path().join("crafted.tar.gz");
+    tar_in(
+        &case.stage,
+        &[
+            "-czf",
+            bundle.to_str().unwrap(),
+            "coterie.db",
+            "uploads",
+            "private-uploads",
+        ],
+    );
+    let listing = bundle_listing(&bundle);
+    assert!(
+        listing.contains(" link to ") || listing.contains(" -> "),
+        "the crafted bundle carries a hard link:\n{listing}"
+    );
+
+    let said = case.assert_refused(&bundle);
+    assert!(said.contains("not a regular file or a directory"), "{said}");
+}
+
+#[test]
+fn a_bundle_with_a_fifo_member_is_refused() {
+    let sqlite3 = sqlite3_or_skip!();
+    let case = Refusal::new("fifo-member", sqlite3);
+    let fifo = Command::new("mkfifo")
+        .arg(case.stage.join("uploads/pipe"))
+        .output()
+        .expect("mkfifo");
+    assert!(fifo.status.success());
+    let bundle = case.tmp.path().join("crafted.tar.gz");
+    tar_in(
+        &case.stage,
+        &[
+            "-czf",
+            bundle.to_str().unwrap(),
+            "coterie.db",
+            "uploads",
+            "private-uploads",
+        ],
+    );
+
+    let said = case.assert_refused(&bundle);
+    assert!(
+        said.contains("not a regular file or a directory") && said.contains("uploads/pipe"),
+        "{said}"
+    );
+}
+
+/// The check must not cost a legitimate restore: a bundle of plain files
+/// and directories — nested, with spaces in the names — still restores.
+#[test]
+fn a_bundle_of_plain_files_and_directories_still_restores() {
+    let sqlite3 = sqlite3_or_skip!();
+    let case = Refusal::new("plain-members", sqlite3);
+    fs::create_dir_all(case.stage.join("uploads/nested dir")).unwrap();
+    fs::write(case.stage.join("uploads/nested dir/a file.png"), "nested").unwrap();
+    let bundle = case.tmp.path().join("plain.tar.gz");
+    tar_in(
+        &case.stage,
+        &[
+            "-czf",
+            bundle.to_str().unwrap(),
+            "coterie.db",
+            "uploads",
+            "private-uploads",
+        ],
+    );
+
+    let systemctl = systemctl_shim(case.tmp.path());
+    let out = run_restore(&case.sqlite3, &systemctl, &case.data, &bundle);
+    assert!(out.status.success(), "{}", stdout_of(&out));
+    assert_eq!(
+        fs::read_to_string(case.data.join("uploads/flyer.png")).unwrap(),
+        "from the bundle"
+    );
+    assert_eq!(
+        fs::read_to_string(case.data.join("uploads/nested dir/a file.png")).unwrap(),
+        "nested"
+    );
+}
+
+/// restore.sh refuses hard-link members, so backup.sh must never write
+/// one — or a host whose uploads were deduplicated with hard links would
+/// take backups it cannot restore.
+#[test]
+fn hard_linked_uploads_are_backed_up_as_files_and_restore() {
+    let tmp = TempDir::new("hardlinked-uploads");
+    let sqlite3 = sqlite3_or_skip!();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    seed_data_dir(&sqlite3, &data, "original");
+    fs::hard_link(
+        data.join("uploads/flyer.png"),
+        data.join("uploads/same-inode.png"),
+    )
+    .unwrap();
+    let backups = tmp.path().join("backups");
+
+    let out = run_backup(&sqlite3, &data, &backups);
+    assert!(out.status.success(), "backup failed: {}", stdout_of(&out));
+    let bundle = only_bundle(&backups);
+    let listing = bundle_listing(&bundle);
+    if listing.contains(" link to ") {
+        // Only a tar without --hard-dereference gets here (BusyBox).
+        let help = Command::new("tar").arg("--help").output().expect("tar");
+        assert!(
+            !stdout_of(&help).contains("--hard-dereference"),
+            "this tar can dereference hard links, and the bundle still has one:\n{listing}"
+        );
+        eprintln!("skipping: this host's tar has no --hard-dereference");
+        return;
+    }
+
+    fs::remove_dir_all(data.join("uploads")).unwrap();
+    let systemctl = systemctl_shim(tmp.path());
+    let out = run_restore(&sqlite3, &systemctl, &data, &bundle);
+    assert!(out.status.success(), "restore failed: {}", stdout_of(&out));
+    for name in ["flyer.png", "same-inode.png"] {
+        assert_eq!(
+            fs::read_to_string(data.join("uploads").join(name)).unwrap(),
+            "original",
+            "{name}"
+        );
+    }
+}
+
 /// A failed integrity check on a fresh host must not send the operator
 /// looking for a pre-restore-* directory: nothing was displaced, so it
 /// was never created.

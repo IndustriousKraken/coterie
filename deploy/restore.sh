@@ -137,6 +137,33 @@ while IFS= read -r member; do
     esac
 done <<<"$MEMBERS"
 
+# Every member must be a plain file or a directory. A symlink member
+# followed by a member written through it lands outside the staging
+# directory, whatever the names say; a hard-link member makes the chown
+# in step 5 change the owner of whichever inode it names. GNU tar
+# defuses some of this while extracting and BusyBox tar some of the
+# rest — as root, with the data already displaced, is not when to find
+# out which. backup.sh writes neither kind: it archives the upload roots
+# with -h, and with --hard-dereference where tar has it.
+#
+# The verbose listing starts each member with its type: `-` file, `d`
+# directory, `l` symlink, `h` hard link (GNU), `c`/`b`/`p` device or
+# FIFO. BusyBox lists a hard link as a file with ` -> target` after it.
+LISTING=$(tar -tvzf "$BUNDLE") || die "bundle is unreadable, truncated, or not a coterie bundle: $BUNDLE"
+while IFS= read -r entry; do
+    case "$entry" in
+        [!d-]*|-*" -> "*|-*" link to "*)
+            die "bundle contains a member that is not a regular file or a directory
+       (a symlink, hard link, device or FIFO):
+           $entry
+       This is not an artifact deploy/backup.sh produces. Treat the bundle
+       as tampered with and restore from another copy. If the bundle is
+       known to be your own (an older backup of hard-linked uploads), unpack
+       it as an unprivileged user and re-pack it with tar --hard-dereference."
+            ;;
+    esac
+done <<<"$LISTING"
+
 log "Bundle looks complete (database + uploads + private-uploads)"
 
 # --- 2. stage, then stop the service ----------------------------------
