@@ -328,8 +328,25 @@
             }
         });
         
-        // Handle HTMX errors
+        // Handle HTMX errors. A form that names an hx-target-error and is
+        // answered with JSON carrying an `error` (sign-in, two-factor,
+        // first-run setup) shows that message there; htmx swaps nothing
+        // on a 4xx, so without this the reason never reaches the page.
         document.body.addEventListener('htmx:responseError', (event) => {
+            const source = event.detail.elt;
+            const selector = source && source.getAttribute && source.getAttribute('hx-target-error');
+            const target = selector && document.querySelector(selector);
+            if (target) {
+                let message = null;
+                try {
+                    const body = JSON.parse(event.detail.xhr.responseText);
+                    if (body && typeof body.error === 'string') { message = body.error; }
+                } catch (_) { /* not JSON: fall through to the toast */ }
+                if (message) {
+                    target.textContent = message;
+                    return;
+                }
+            }
             console.error('HTMX error:', event.detail);
             showToast('An error occurred. Please try again.', 'error');
         });
