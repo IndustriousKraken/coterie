@@ -57,7 +57,11 @@ RUN tailwindcss -i static/input.css -o static/style.css --minify
 # ---------------------------------------------------------------------
 # Stage 2: Rust build
 # ---------------------------------------------------------------------
-FROM rust:1.83-bookworm AS rust-builder
+# Cargo.lock pins crates that need edition 2024 and declare rust-version
+# up to 1.89, so the toolchain has to be at least that. `--locked` means
+# the lockfile is not rewritten to suit an older compiler; raise this
+# when a dependency update raises the floor.
+FROM rust:1.99-bookworm AS rust-builder
 
 # Coterie is fully rustls (sqlx, reqwest, lettre, async-stripe all
 # configured to use rustls + ring). No system OpenSSL link, so the
@@ -75,10 +79,28 @@ WORKDIR /build
 # compiled. Subsequent rebuilds reuse it as long as Cargo.toml /
 # Cargo.lock don't change.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src src/bin \
+# The manifest is a workspace and deploy/coterie-provision is a member:
+# cargo refuses to load the workspace — to build anything in it — unless
+# every member's manifest is there, and a file exists for each target
+# that manifest declares. Only the manifest is copied. Nothing from that
+# crate is compiled into the image (`--bin coterie` builds the root
+# package only), so its targets are stubbed like the root's, and editing
+# its sources does not rebuild this layer. The member's stubs stay for
+# the real build below, which loads the same workspace.
+COPY deploy/coterie-provision/Cargo.toml ./deploy/coterie-provision/Cargo.toml
+# One stub per target the manifests name: the root's [lib] and [[bin]]s,
+# the member's [lib], [[bin]] and each [[test]].
+RUN mkdir -p src/bin deploy/coterie-provision/src deploy/coterie-provision/tests \
     && echo "fn main() {}" > src/main.rs \
     && echo "" > src/lib.rs \
     && echo "fn main() {}" > src/bin/seed.rs \
+    && echo "fn main() {}" > src/bin/create_admin.rs \
+    && echo "fn main() {}" > deploy/coterie-provision/src/main.rs \
+    && echo "" > deploy/coterie-provision/src/lib.rs \
+    && for t in $(sed -n '/^\[\[test\]\]/,/^$/s/^name = "\(.*\)"$/\1/p' \
+           deploy/coterie-provision/Cargo.toml); do \
+           echo "" > "deploy/coterie-provision/tests/$t.rs"; \
+       done \
     && cargo build --release --locked --bin coterie \
     && rm -rf src
 
@@ -104,12 +126,20 @@ RUN apt-get update \
     && useradd --system --uid 10001 --gid coterie --no-create-home \
         --home-dir /app --shell /usr/sbin/nologin coterie \
     && mkdir -p /app /data \
-    && chown coterie:coterie /app /data
+    && chown coterie:coterie /data
 
 WORKDIR /app
 
-COPY --from=rust-builder --chown=coterie:coterie /build/target/release/coterie /app/coterie
-COPY --from=css-builder --chown=coterie:coterie /work/static /app/static
+# /app is root's, as /opt/coterie is on a host install: the server reads
+# its binary and assets and writes only to /data.
+COPY --from=rust-builder /build/target/release/coterie /app/coterie
+# The whole static tree (static/js and the rest), then the stylesheet
+# built above over it. The css-builder stage holds only input.css and
+# style.css, so copying its static/ alone ships an image with no
+# JavaScript. .dockerignore keeps a host-built style.css out of the
+# context.
+COPY static /app/static
+COPY --from=css-builder /work/static/style.css /app/static/style.css
 
 USER coterie
 
