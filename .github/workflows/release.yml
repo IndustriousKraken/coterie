@@ -15,6 +15,12 @@ name: Release
 #       static/, migrations/, deploy/
 #       VERSION file (the tag + commit SHA)
 #   - SHA256SUMS file for integrity check on the prod side
+#   - a signed build-provenance attestation for each tarball, recorded
+#     against this repository (not attached to the release), which the
+#     prod side checks with `gh attestation verify --repo <this repo>`.
+#     The checksum only shows the download is intact: it sits in the
+#     same release as the tarball, so whoever can replace one can
+#     replace the other.
 
 on:
   push:
@@ -35,6 +41,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write  # required to create releases
+      id-token: write  # the OIDC token Sigstore signs the attestation against
+      attestations: write  # required to record the attestation
 
     steps:
       - name: Checkout
@@ -181,6 +189,15 @@ jobs:
           (cd dist && sha256sum "$PROVISION_STAGE.tar.gz" > "$PROVISION_STAGE.tar.gz.sha256")
 
           ls -lh dist/
+
+      # Before the release is published, so a tarball is never offered
+      # for download without its attestation. deploy/update.sh,
+      # deploy/provision.sh, deploy/release-deploy.sh and
+      # `coterie-provision update` verify it when gh is available.
+      - name: Attest release tarballs
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
 
       - name: Extract changelog section for this tag
         # Pull the CHANGELOG.md section whose header matches the tag

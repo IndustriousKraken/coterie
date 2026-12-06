@@ -229,8 +229,9 @@ nothing places it there. That is expected, not a broken install.
 
 The update logic lives in the `coterie-provision update` binary, and
 `deploy/update.sh` bootstraps it: it downloads the **latest stable**
-`coterie-provision` release asset, verifies its SHA256, and execs it from
-a temp directory that is removed when the run ends. Fetching it per run is
+`coterie-provision` release asset, verifies it (see the next section),
+and execs it from a temp directory that is removed when the run ends.
+Fetching it per run is
 the point — the update logic is always current, even when you are pinning
 Coterie itself to an older tag with `--tag`.
 
@@ -246,6 +247,38 @@ So `release-deploy.sh` on an existing install resolves in this order:
 shebang. Running it under `sh` on Debian (where `/bin/sh` is dash) fails
 with `trap: bad trap` — `tests/deploy_script_interpreter_test.rs` keeps
 any caller in this repo from doing that.
+
+### Release authenticity: checksum, and attestation when `gh` can check
+
+Every download is checked against the `.sha256` published beside it.
+That shows the download is intact; it does not show who built it, since
+the checksum sits in the same release as the tarball.
+
+Each release tarball also has a signed build-provenance attestation,
+recorded by the release workflow. `update.sh`, `provision.sh`,
+`release-deploy.sh` and `coterie-provision update` verify it with
+`gh attestation verify <tarball> --repo IndustriousKraken/coterie` when
+the host has a `gh` that can:
+
+- **No usable `gh`** (not installed, older than 2.49, or not logged in):
+  the update proceeds on the checksum and prints one line —
+  `NOTICE: authenticity of <tarball> NOT verified (checksum only): …`.
+- **`gh` can check and the attestation verifies:** `attestation verified`.
+- **`gh` can check and it does not verify:** the update stops before
+  anything on the host changes.
+
+To turn verification on: install GitHub CLI 2.49 or later from
+<https://cli.github.com> — Debian 13's own `gh` package is 2.46 and has
+no `attestation` command — and run `sudo gh auth login` (the scripts
+run as root).
+
+A release cut before attestations were introduced has none, which is
+indistinguishable from a replaced asset. To install or roll back to one
+on a host where `gh` checks, say so explicitly:
+
+```bash
+sudo COTERIE_ALLOW_UNATTESTED=1 bash /opt/coterie/deploy/update.sh --tag v1.0.26
+```
 
 ### `deploy/` tracks the installed release
 

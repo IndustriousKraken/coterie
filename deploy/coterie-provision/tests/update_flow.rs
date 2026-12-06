@@ -35,6 +35,7 @@ fn base_args() -> UpdateArgs {
     UpdateArgs {
         tag: None,
         install_dir: Some(PathBuf::from(INSTALL)),
+        allow_unattested: false,
         skip_root_check: true,
         // Keep the smoke-test poll loop fast in tests.
         smoke_test_interval: Some(Duration::from_millis(1)),
@@ -714,6 +715,191 @@ fn update_never_activates_a_unit_or_writes_outside_the_install_dir() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// Release authenticity: the attestation, when gh can check it
+// ---------------------------------------------------------------------
+
+const TARBALL: &str = "/work/coterie-v1.1.0-x86_64-linux-musl.tar.gz";
+const GH_VERIFY: &[&str] = &[
+    "attestation",
+    "verify",
+    TARBALL,
+    "--repo",
+    "IndustriousKraken/coterie",
+];
+
+fn exit(status: i32, stderr: &str) -> CommandOutput {
+    CommandOutput {
+        status,
+        stdout: String::new(),
+        stderr: stderr.to_string(),
+    }
+}
+
+/// Run an update over the standard world with `prepare` applied to the
+/// fake system first.
+fn update_with_gh(
+    args: UpdateArgs,
+    prepare: impl FnOnce(&FakeSystem),
+) -> (
+    anyhow::Result<i32>,
+    FakeSystem,
+    FakeSnapshotter,
+    CaptureOutput,
+) {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    let snap = FakeSnapshotter::new();
+    let fetch = FakeReleaseFetcher::new(releases_fixture());
+    let out = CaptureOutput::new();
+    stage_world(&fs);
+    checksum_matches(&sys);
+    prepare(&sys);
+    let result = update::run_with_paths(args, &sys, &fs, &snap, &fetch, &out, &paths(), NOW);
+    (result, sys, snap, out)
+}
+
+fn notices(out: &CaptureOutput) -> Vec<String> {
+    out.lines
+        .borrow()
+        .iter()
+        .filter(|l| l.contains("NOT verified"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_verified_attestation_is_reported_and_checked_before_anything_changes() {
+    // FakeSystem answers every gh call with exit 0: installed, logged
+    // in, attestation good.
+    let (result, sys, _snap, out) = update_with_gh(base_args(), |_| {});
+
+    assert_eq!(result.expect("update succeeds"), 0);
+    assert!(
+        sys.called_with("gh", GH_VERIFY),
+        "gh was asked about the tarball"
+    );
+    assert!(
+        out.contains("Attestation verified: coterie-v1.1.0-x86_64-linux-musl.tar.gz"),
+        "{}",
+        out.joined()
+    );
+    assert!(notices(&out).is_empty(), "{}", out.joined());
+
+    let i_sha = first_call_index(&sys, "sha256sum", None);
+    let i_gh = first_call_index(&sys, "gh", Some("--repo"));
+    let i_tar = first_call_index(&sys, "tar", None);
+    let i_stop = first_call_index(&sys, "systemctl", Some("stop"));
+    assert!(i_sha < i_gh, "the checksum is still checked, and first");
+    assert!(
+        i_gh < i_tar,
+        "nothing is unpacked from a tarball that has not been verified"
+    );
+    assert!(i_gh < i_stop);
+}
+
+#[test]
+fn a_failed_attestation_stops_the_update_before_anything_changes() {
+    let (result, sys, snap, _out) = update_with_gh(base_args(), |sys| {
+        sys.respond_to("gh", GH_VERIFY, exit(1, "Error: no attestations found"));
+    });
+
+    let err = result.expect_err("an unattested tarball must not be installed");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("not attested") && msg.contains("no attestations found"),
+        "the error says why, with gh's own words: {msg}"
+    );
+    assert!(
+        msg.contains("COTERIE_ALLOW_UNATTESTED=1"),
+        "and how to install a pre-attestation release on purpose: {msg}"
+    );
+    assert_eq!(snap.call_count(), 0, "no snapshot");
+    assert_eq!(sys.call_count("tar"), 0, "nothing unpacked");
+    assert!(!sys.called_with("systemctl", &["stop", "coterie"]));
+}
+
+#[test]
+fn an_operator_can_install_an_unattested_release_on_purpose() {
+    let mut args = base_args();
+    args.allow_unattested = true;
+    let (result, _sys, _snap, out) = update_with_gh(args, |sys| {
+        sys.respond_to("gh", GH_VERIFY, exit(1, "Error: no attestations found"));
+    });
+
+    assert_eq!(result.expect("the override lets the update through"), 0);
+    assert!(
+        out.contains("WARNING: coterie-v1.1.0-x86_64-linux-musl.tar.gz has NO valid attestation"),
+        "{}",
+        out.joined()
+    );
+}
+
+/// gh is not a requirement. Each way of not having a usable one leaves
+/// the checksum check in force and says, in one line, that authenticity
+/// was not verified and how to enable it.
+#[test]
+fn without_a_usable_gh_the_update_proceeds_and_says_what_was_not_verified() {
+    type Prepare = fn(&FakeSystem);
+    let cases: [(&str, Prepare); 3] = [
+        ("gh is not installed", |sys| sys.fail_cmd("gh")),
+        ("this gh has no 'attestation' command", |sys| {
+            // Debian 13's packaged gh (2.46) predates `gh attestation`.
+            sys.respond_to(
+                "gh",
+                &["attestation", "verify", "--help"],
+                exit(1, "unknown command \"attestation\" for \"gh\""),
+            )
+        }),
+        ("gh is not logged in to github.com", |sys| {
+            sys.respond_to(
+                "gh",
+                &["auth", "status", "--hostname", "github.com"],
+                exit(1, "You are not logged into any GitHub hosts."),
+            )
+        }),
+    ];
+    for (why, prepare) in cases {
+        let (result, sys, snap, out) = update_with_gh(base_args(), prepare);
+
+        assert_eq!(result.expect(why), 0, "{why}");
+        let said = notices(&out);
+        assert_eq!(said.len(), 1, "{why}: exactly one notice line: {said:?}");
+        assert!(
+            said[0].starts_with("NOTICE: authenticity of coterie-v1.1.0-x86_64-linux-musl.tar.gz NOT verified (checksum only)")
+                && said[0].contains(why)
+                && said[0].contains("gh auth login")
+                && !said[0].contains('\n'),
+            "{why}: {}",
+            said[0]
+        );
+        assert!(
+            !sys.called_with("gh", GH_VERIFY),
+            "{why}: a gh that cannot check is not asked to"
+        );
+        // The checksum check is not what was skipped.
+        assert_eq!(sys.call_count("sha256sum"), 1, "{why}");
+        assert_eq!(snap.call_count(), 1, "{why}: the update went ahead");
+    }
+}
+
+#[test]
+fn a_bad_checksum_is_refused_whatever_gh_would_have_said() {
+    let (result, sys, _snap, _out) = update_with_gh(base_args(), |sys| {
+        sys.respond_to_cmd(
+            "sha256sum",
+            CommandOutput {
+                status: 0,
+                stdout: format!("00000000ffff  {TARBALL}\n"),
+                stderr: String::new(),
+            },
+        );
+    });
+
+    assert!(format!("{:#}", result.unwrap_err()).contains("checksum"));
+    assert_eq!(sys.call_count("gh"), 0);
 }
 
 // ---------------------------------------------------------------------

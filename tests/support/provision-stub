@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stand-in for the coterie-provision binary inside a fixture release
+# tarball. deploy/update.sh and deploy/provision.sh end by exec'ing the
+# binary they downloaded; this records that it ran, and with what.
+echo "$*" > "$COTERIE_TEST_PROVISION_LOG"

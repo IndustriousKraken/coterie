@@ -11,7 +11,9 @@
 //!    service.
 //! 3. Download the prebuilt release tarball + its `.sha256`, verify the
 //!    checksum, and abort before any change on mismatch. Never compiles
-//!    on the host.
+//!    on the host. When `gh` can check it, the tarball's build
+//!    attestation must verify too; when it cannot, one NOTICE line says
+//!    the release's authenticity was not verified.
 //! 4. Take a pre-update `VACUUM INTO` database snapshot BEFORE stopping
 //!    the service or swapping any file. Abort on snapshot failure.
 //! 5. Stop the service, place the new binaries (retaining the previous
@@ -143,6 +145,9 @@ pub struct UpdateArgs {
     /// Override the install dir (default `/opt/coterie`). Tests point
     /// this at a temp dir.
     pub install_dir: Option<PathBuf>,
+    /// Proceed on the checksum alone when `gh` checked the release's
+    /// attestation and it did not verify.
+    pub allow_unattested: bool,
     /// Test-only escape hatch. The CLI never sets this. Production always
     /// enforces the root check.
     #[doc(hidden)]
@@ -287,6 +292,7 @@ where
     // --- 4. Verify checksum (abort before any service/file change) ---
     verify_checksum(sys, fs, &tarball_path, &sha_path).context("verifying release checksum")?;
     output.println("Checksum verified.");
+    verify_attestation(sys, &tarball_path, args.allow_unattested, output)?;
 
     // --- 5. Extract --------------------------------------------------
     extract(sys, &tarball_path, &paths.work_dir, output)?;
@@ -452,6 +458,85 @@ where
         ));
     }
     Ok(())
+}
+
+/// Check the tarball's build-provenance attestation with `gh`, when
+/// there is a `gh` that can.
+///
+/// The `.sha256` comes from the same release as the tarball, so it
+/// catches a corrupted download and nothing else: whoever can replace
+/// the asset can replace its checksum. The attestation is signed by the
+/// release workflow's identity and recorded outside the release.
+///
+/// `gh` is not required. Not installed, too old to have `gh
+/// attestation`, or not logged in: the checksum stands alone and one
+/// NOTICE line says so. Able to check and the check fails: the update
+/// stops here, before anything on the host has changed — including for
+/// a release cut before attestations existed, which is
+/// indistinguishable from a replaced asset. `allow_unattested` is the
+/// operator saying they mean to install one of those.
+fn verify_attestation<S: SystemCommand, O: Output>(
+    sys: &S,
+    tarball: &Path,
+    allow_unattested: bool,
+    output: &O,
+) -> Result<()> {
+    let name = tarball
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let unverified = |why: &str| {
+        output.println(&format!(
+            "NOTICE: authenticity of {name} NOT verified (checksum only): {why}. \
+             To verify release attestations: install GitHub CLI 2.49+ from \
+             https://cli.github.com (Debian's own gh package is older) and run \
+             'gh auth login' as root."
+        ));
+        Ok(())
+    };
+    match sys.run("gh", &["attestation", "verify", "--help"]) {
+        Err(_) => return unverified("gh is not installed"),
+        Ok(out) if !out.success() => return unverified("this gh has no 'attestation' command"),
+        Ok(_) => {}
+    }
+    let logged_in = sys
+        .run("gh", &["auth", "status", "--hostname", "github.com"])
+        .is_ok_and(|out| out.success());
+    if !logged_in {
+        return unverified("gh is not logged in to github.com");
+    }
+
+    let tarball_str = tarball.to_string_lossy();
+    let out = sys.run(
+        "gh",
+        &[
+            "attestation",
+            "verify",
+            tarball_str.as_ref(),
+            "--repo",
+            REPO,
+        ],
+    )?;
+    if out.success() {
+        output.println(&format!(
+            "Attestation verified: {name} was built by the {REPO} release workflow."
+        ));
+        return Ok(());
+    }
+    if allow_unattested {
+        output.println(&format!(
+            "WARNING: {name} has NO valid attestation; continuing on its checksum alone \
+             because COTERIE_ALLOW_UNATTESTED / --allow-unattested is set."
+        ));
+        return Ok(());
+    }
+    Err(anyhow!(
+        "{name} is not attested as built by {REPO} — refusing to install it.\n{}{}\n\
+         A release cut before attestations were introduced has none. To install one \
+         anyway, re-run with COTERIE_ALLOW_UNATTESTED=1.",
+        out.stdout,
+        out.stderr
+    ))
 }
 
 fn extract<S: SystemCommand, O: Output>(
