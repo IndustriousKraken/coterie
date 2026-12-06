@@ -120,7 +120,7 @@ Coterie release, this version pin should bump in lock-step.
 
 ### Events to subscribe to
 
-Coterie's webhook dispatcher handles these nine event types. Select
+Coterie's webhook dispatcher handles these eleven event types. Select
 exactly these — other events Stripe might send get logged and
 ignored by Coterie, but they add noise.
 
@@ -128,6 +128,8 @@ ignored by Coterie, but they add noise.
 | ----- | -------------------------- |
 | `checkout.session.completed` | Flips a Pending payment to Completed, extends dues, schedules next renewal |
 | `checkout.session.expired` | Marks the Pending payment Failed |
+| `checkout.session.async_payment_succeeded` | Same as `completed`, for a payment that settles after Checkout closes. Checkout is card-only, so this is not expected; subscribe anyway |
+| `checkout.session.async_payment_failed` | Marks the Pending payment Failed |
 | `payment_intent.succeeded` | Idempotency-safe dues extension for direct saved-card charges |
 | `payment_intent.payment_failed` | Marks the Pending row Failed |
 | `charge.refunded` | Mirrors an out-of-band (Stripe-dashboard) refund to Coterie's Payment row |
