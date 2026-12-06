@@ -345,6 +345,76 @@ async fn verifying_paid_signup_opens_checkout_with_contract_metadata() {
     assert_eq!(pending, 1);
 }
 
+/// The return addresses handed to Stripe for a signup checkout, after
+/// `success` and `cancel` are stored as the operator's settings.
+async fn signup_checkout_return_urls(success: &str, cancel: &str) -> (String, String) {
+    let pool = fresh_pool().await;
+    insert_membership_type(&pool, PAID_SLUG, 4500).await;
+    set_signup_mode(&pool, "payment").await;
+    for (key, value) in [
+        ("stripe.success_url", success),
+        ("stripe.cancel_url", cancel),
+    ] {
+        sqlx::query("UPDATE app_settings SET value = ? WHERE key = ?")
+            .bind(value)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .expect("store return address");
+    }
+    let (state, fake) = state_with_fake_stripe(&pool, None).await;
+    let app = coterie::api::create_app(state.clone());
+    let web = coterie::web::create_web_routes(state);
+
+    post_signup(app, &signup_body("v@x.com", "victor", PAID_SLUG)).await;
+    let token = verification_token(&pool, member_id_of(&pool, "v@x.com").await).await;
+    get_verify(web, &token).await;
+
+    fake.calls()
+        .into_iter()
+        .find_map(|c| match c {
+            coterie::payments::fake_gateway::FakeCall::CreateCheckoutSession(input) => {
+                Some((input.success_url, input.cancel_url))
+            }
+            _ => None,
+        })
+        .expect("a checkout session was created at verification")
+}
+
+/// Stripe refuses a session whose return address is not a full URL, and
+/// the address the migrations once seeded was a path.
+#[tokio::test]
+async fn a_fresh_install_has_no_return_address_set() {
+    let pool = fresh_pool().await;
+    let seeded: Vec<String> = sqlx::query_scalar(
+        "SELECT value FROM app_settings WHERE key IN ('stripe.success_url', 'stripe.cancel_url')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(seeded, ["", ""], "no return address is set out of the box");
+}
+
+#[tokio::test]
+async fn a_relative_return_address_falls_back_to_the_portal_pages() {
+    let (success, cancel) = signup_checkout_return_urls("/payment/success", "welcome").await;
+
+    assert!(success.starts_with("http"), "{success}");
+    assert!(success.ends_with("/portal/payments/success"), "{success}");
+    assert!(cancel.starts_with("http"), "{cancel}");
+    assert!(cancel.ends_with("/portal/payments/cancel"), "{cancel}");
+}
+
+#[tokio::test]
+async fn an_absolute_return_address_is_used_as_set() {
+    let (success, cancel) =
+        signup_checkout_return_urls("https://example.org/welcome", "https://example.org/join")
+            .await;
+
+    assert_eq!(success, "https://example.org/welcome");
+    assert_eq!(cancel, "https://example.org/join");
+}
+
 // ---------------------------------------------------------------------
 // 4.3 Approval-mode / fee-0 verification stays in the approval funnel:
 //     verified + awaiting-review, no checkout.

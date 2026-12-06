@@ -581,3 +581,42 @@ async fn build_billing(
         pool.clone(),
     )
 }
+
+/// Stripe rejects a Checkout session whose return address is not a full
+/// URL, so one that is not is refused at save, before anything is stored.
+#[tokio::test]
+async fn a_return_address_that_is_not_a_full_url_is_refused_and_nothing_is_saved() {
+    let pool = fresh_pool().await;
+    let svc = settings_service(&pool);
+    let config = |success: &str, cancel: &str| UpdateStripeConfig {
+        enabled: true,
+        publishable_key: "pk_test_changed".into(),
+        success_url: success.into(),
+        cancel_url: cancel.into(),
+        secret_key: None,
+        webhook_secret: None,
+    };
+
+    for (success, cancel) in [
+        ("/payment/success", ""),
+        ("", "welcome"),
+        ("javascript:alert(1)", ""),
+        ("https://", ""),
+    ] {
+        let err = svc
+            .update_stripe_config(config(success, cancel), Uuid::nil())
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains("https://"), "{err}");
+    }
+    let stored = svc.get_stripe_config().await.unwrap();
+    assert!(!stored.enabled, "the refused saves stored nothing");
+    assert_eq!(stored.publishable_key, "");
+
+    svc.update_stripe_config(config(" https://example.org/welcome ", ""), Uuid::nil())
+        .await
+        .expect("a full URL and a blank are both accepted");
+    let stored = svc.get_stripe_config().await.unwrap();
+    assert_eq!(stored.success_url, "https://example.org/welcome");
+    assert_eq!(stored.cancel_url, "");
+}

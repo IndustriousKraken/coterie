@@ -164,6 +164,14 @@ pub mod stripe_keys {
     pub const LAST_TEST_ERROR: &str = "stripe.last_test_error";
 }
 
+/// Whether `value` is an address Stripe accepts as a Checkout return
+/// address: a full http(s) URL. A path is not.
+pub fn is_checkout_return_url(value: &str) -> bool {
+    reqwest::Url::parse(value)
+        .map(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        .unwrap_or(false)
+}
+
 /// Full Stripe configuration loaded from the settings table. The secret
 /// key and webhook signing secret are decrypted into plaintext for
 /// in-process use — they only live in memory, never leave the process.
@@ -921,6 +929,15 @@ impl SettingsService {
         config: UpdateStripeConfig,
         updated_by: Uuid,
     ) -> Result<()> {
+        let success_url = config.success_url.trim();
+        let cancel_url = config.cancel_url.trim();
+        for (label, value) in [("Success URL", success_url), ("Cancel URL", cancel_url)] {
+            if !value.is_empty() && !is_checkout_return_url(value) {
+                return Err(AppError::BadRequest(format!(
+                    "{label} must be a full address starting with https://, or blank to use the portal's own pages"
+                )));
+            }
+        }
         self.set_value_raw(
             stripe_keys::ENABLED,
             if config.enabled { "true" } else { "false" },
@@ -933,9 +950,9 @@ impl SettingsService {
             updated_by,
         )
         .await?;
-        self.set_value_raw(stripe_keys::SUCCESS_URL, &config.success_url, updated_by)
+        self.set_value_raw(stripe_keys::SUCCESS_URL, success_url, updated_by)
             .await?;
-        self.set_value_raw(stripe_keys::CANCEL_URL, &config.cancel_url, updated_by)
+        self.set_value_raw(stripe_keys::CANCEL_URL, cancel_url, updated_by)
             .await?;
 
         if let Some(new_secret) = config.secret_key {

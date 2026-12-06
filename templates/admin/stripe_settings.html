@@ -145,17 +145,17 @@
             <!-- Redirect URLs -->
             <div class="p-6 space-y-4">
                 <h3 class="text-sm font-semibold text-gray-900 uppercase tracking-wide">Redirect URLs</h3>
-                <p class="text-xs text-gray-500">Optional. Where Stripe Checkout returns the browser.</p>
+                <p class="text-xs text-gray-500">Optional. Full addresses (https://…) where Stripe Checkout returns the browser after a signup payment. Leave blank to use the portal's own pages.</p>
                 <div>
                     <label class="block text-sm font-medium text-gray-700">Success URL</label>
                     <input type="text" name="success_url" value="{{ success_url }}"
-                           placeholder="/payment/success"
+                           placeholder="https://yoursite.example/welcome"
                            class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm text-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500">
                 </div>
                 <div>
                     <label class="block text-sm font-medium text-gray-700">Cancel URL</label>
                     <input type="text" name="cancel_url" value="{{ cancel_url }}"
-                           placeholder="/payment/cancel"
+                           placeholder="https://yoursite.example/join"
                            class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm text-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500">
                 </div>
             </div>

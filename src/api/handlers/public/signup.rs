@@ -423,17 +423,23 @@ async fn answer_existing_account(
 }
 
 /// Success/cancel URLs for a signup checkout: the operator-set
-/// `stripe.success_url` / `stripe.cancel_url` settings when non-blank
-/// (point these at the marketing site's welcome/cancel pages), else the
-/// portal payment pages.
+/// `stripe.success_url` / `stripe.cancel_url` settings when they are full
+/// URLs (point these at the marketing site's welcome/cancel pages), else
+/// the portal payment pages. Stripe refuses the whole session over a
+/// return address that is not a full URL, so a stored value that is not
+/// one is passed over rather than sent.
 async fn signup_checkout_urls(
     settings_service: &SettingsService,
     settings: &Settings,
 ) -> (String, String) {
-    let nonblank = |v: crate::error::Result<String>| v.ok().filter(|s| !s.trim().is_empty());
-    let success = nonblank(settings_service.get_value(stripe_keys::SUCCESS_URL).await)
+    let usable = |v: crate::error::Result<String>| {
+        v.ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| crate::service::settings_service::is_checkout_return_url(s))
+    };
+    let success = usable(settings_service.get_value(stripe_keys::SUCCESS_URL).await)
         .unwrap_or_else(|| format!("{}/portal/payments/success", settings.server.base_url));
-    let cancel = nonblank(settings_service.get_value(stripe_keys::CANCEL_URL).await)
+    let cancel = usable(settings_service.get_value(stripe_keys::CANCEL_URL).await)
         .unwrap_or_else(|| format!("{}/portal/payments/cancel", settings.server.base_url));
     (success, cancel)
 }
