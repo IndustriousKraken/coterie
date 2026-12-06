@@ -15,9 +15,10 @@ use crate::{
     api::state::{LoginLimiter, StepUpFactor},
     auth::{AuthService, CsrfService, PendingLoginService, TotpService},
     config::Settings,
-    repository::MemberRepository,
+    repository::{MemberRepository, PaymentRepository},
     service::{
         audit_service::AuditService,
+        membership_type_service::MembershipTypeService,
         settings_service::{org_keys, SettingsService},
     },
     util::auth_log,
@@ -153,6 +154,9 @@ pub async fn login_handler(
     State(auth_service): State<Arc<AuthService>>,
     State(totp_service): State<Arc<TotpService>>,
     State(pending_login_service): State<Arc<PendingLoginService>>,
+    State(payment_repo): State<Arc<dyn PaymentRepository>>,
+    State(membership_type_service): State<Arc<MembershipTypeService>>,
+    State(settings_service): State<Arc<SettingsService>>,
     headers: HeaderMap,
     Json(credentials): Json<LoginRequest>,
 ) -> Response {
@@ -241,7 +245,16 @@ pub async fn login_handler(
                         Json(LoginResponse {
                             success: false,
                             redirect: None,
-                            error: Some("Your account is awaiting admin approval.".to_string()),
+                            error: Some(
+                                crate::api::handlers::public::pending_sign_in_message(
+                                    payment_repo.as_ref(),
+                                    &membership_type_service,
+                                    &settings_service,
+                                    &member,
+                                )
+                                .await
+                                .to_string(),
+                            ),
                         }),
                     )
                         .into_response();

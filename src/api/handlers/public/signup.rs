@@ -501,6 +501,65 @@ async fn create_signup_checkout(
     Ok(url)
 }
 
+/// The membership type a signup still owes its first payment for: payment
+/// mode, member still `Pending`, no completed membership payment, and a
+/// type with a fee. `None` when the member is in the approval funnel
+/// instead.
+async fn unpaid_signup_type(
+    payment_repo: &dyn PaymentRepository,
+    membership_type_service: &MembershipTypeService,
+    settings_service: &SettingsService,
+    member: &crate::domain::Member,
+) -> Result<Option<MembershipTypeConfig>> {
+    if settings_service.signup_mode().await != SignupMode::Payment {
+        return Ok(None);
+    }
+    if member.status != MemberStatus::Pending {
+        return Ok(None);
+    }
+    let payments = payment_repo.find_by_member(member.id).await?;
+    let has_completed_membership_payment = payments.iter().any(|p| {
+        matches!(p.kind, crate::domain::PaymentKind::Membership)
+            && p.status == PaymentStatus::Completed
+    });
+    if has_completed_membership_payment {
+        return Ok(None);
+    }
+    Ok(membership_type_service
+        .get(member.membership_type_id)
+        .await?
+        .filter(|membership_type| membership_type.fee_cents > 0))
+}
+
+/// What a `Pending` member who has just proved their password is told at
+/// sign-in. Only the owner sees this, so it can say what is missing.
+pub(crate) async fn pending_sign_in_message(
+    payment_repo: &dyn PaymentRepository,
+    membership_type_service: &MembershipTypeService,
+    settings_service: &SettingsService,
+    member: &crate::domain::Member,
+) -> &'static str {
+    const AWAITING_APPROVAL: &str = "Your account is awaiting admin approval.";
+    let owes_payment = unpaid_signup_type(
+        payment_repo,
+        membership_type_service,
+        settings_service,
+        member,
+    )
+    .await;
+    match owes_payment {
+        Ok(Some(_)) if !member.email_verified() => {
+            "Your email address hasn't been verified yet. Open the link we emailed you, \
+             or submit the join form again to be sent a new one."
+        }
+        Ok(Some(_)) => {
+            "Your membership isn't active yet because payment hasn't been completed. \
+             Submit the join form again with the same email and password to continue to payment."
+        }
+        Ok(None) | Err(_) => AWAITING_APPROVAL,
+    }
+}
+
 /// Initiate a signup checkout at email-verification time, when the funnel
 /// requires it. The verify handler calls this AFTER marking the email
 /// verified, so the "a Stripe Checkout session is only ever created for a
@@ -522,29 +581,16 @@ pub(crate) async fn initiate_checkout_on_verify(
     settings: &Settings,
     member: &crate::domain::Member,
 ) -> Result<Option<String>> {
-    if settings_service.signup_mode().await != SignupMode::Payment {
-        return Ok(None);
-    }
-    if member.status != MemberStatus::Pending {
-        return Ok(None);
-    }
-    let payments = payment_repo.find_by_member(member.id).await?;
-    let has_completed_membership_payment = payments.iter().any(|p| {
-        matches!(p.kind, crate::domain::PaymentKind::Membership)
-            && p.status == PaymentStatus::Completed
-    });
-    if has_completed_membership_payment {
-        return Ok(None);
-    }
-    let Some(membership_type) = membership_type_service
-        .get(member.membership_type_id)
-        .await?
+    let Some(membership_type) = unpaid_signup_type(
+        payment_repo,
+        membership_type_service,
+        settings_service,
+        member,
+    )
+    .await?
     else {
         return Ok(None);
     };
-    if membership_type.fee_cents <= 0 {
-        return Ok(None);
-    }
     let Some(stripe_client) = stripe_client else {
         tracing::error!(
             "signup_mode=payment but Stripe is not configured; member {} verified \

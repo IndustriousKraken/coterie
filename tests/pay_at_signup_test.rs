@@ -1118,3 +1118,69 @@ async fn verify_checkout_auto_renew_off_keeps_one_off_checkout() {
     assert!(!session.save_card_for_offsession);
     assert!(!session.metadata.contains_key("save_card"));
 }
+
+// ---------------------------------------------------------------------
+// The sign-in refusal for a Pending signup says what is actually missing.
+// ---------------------------------------------------------------------
+
+async fn sign_in_refusal(web: Router, username: &str) -> (StatusCode, String) {
+    let body = serde_json::json!({ "username": username, "password": "Sup3rSecretPw!" });
+    let resp = web
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    (
+        status,
+        json["error"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_pending_signup_is_told_at_sign_in_what_it_is_waiting_on() {
+    let pool = fresh_pool().await;
+    insert_membership_type(&pool, PAID_SLUG, 4500).await;
+    insert_membership_type(&pool, "free-tier", 0).await;
+    set_signup_mode(&pool, "payment").await;
+    let (state, _fake) = state_with_fake_stripe(&pool, None).await;
+    let app = coterie::api::create_app(state.clone());
+    let web = coterie::web::create_web_routes(state);
+
+    post_signup(
+        app.clone(),
+        &signup_body("u@x.com", "unverified", PAID_SLUG),
+    )
+    .await;
+    post_signup(app.clone(), &signup_body("p@x.com", "unpaid", PAID_SLUG)).await;
+    mark_verified(&pool, "p@x.com").await;
+    post_signup(app, &signup_body("f@x.com", "freebie", "free-tier")).await;
+    mark_verified(&pool, "f@x.com").await;
+
+    let (status, unverified) = sign_in_refusal(web.clone(), "unverified").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(unverified.contains("hasn't been verified"), "{unverified}");
+
+    let (status, unpaid) = sign_in_refusal(web.clone(), "unpaid").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(unpaid.contains("payment hasn't been completed"), "{unpaid}");
+    assert!(!unpaid.contains("approval"), "{unpaid}");
+
+    // Nothing to pay for: this one really is waiting on an administrator.
+    let (_, free) = sign_in_refusal(web.clone(), "freebie").await;
+    assert!(free.contains("awaiting admin approval"), "{free}");
+
+    set_signup_mode(&pool, "approval").await;
+    let (_, approval) = sign_in_refusal(web, "unpaid").await;
+    assert!(approval.contains("awaiting admin approval"), "{approval}");
+}

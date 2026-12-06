@@ -38,6 +38,7 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 - Signup checkout failed with Stripe's "Not a valid URL" on any instance that had never changed the Stripe "Redirect URLs" settings: their seeded values were the paths `/payment/success` and `/payment/cancel`, and Stripe requires full URLs. Those values are now blank (the portal's own payment pages are used), a stored value that is not a full URL is ignored, and the settings form refuses one. Instances with full URLs set are unaffected.
 - The sign-in, two-factor and first-run setup forms now show the server's reason for a refusal ("Invalid username or password", "Your account is awaiting admin approval.") in the form. They showed a generic "An error occurred" notice for every refusal.
+- A signup that has not finished is told at sign-in what it is waiting on. In pay-at-signup mode an unverified account is pointed to its verification email and an unpaid one back to the join form; both were told "awaiting admin approval".
 - Dues reminders are no longer sent to members on a Stripe-managed subscription. Coterie holds no saved card for them, so the reminder told them their card on file was no longer valid.
 
 ## [v1.0.24] — 2026-08-20
