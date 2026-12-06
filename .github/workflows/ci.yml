@@ -144,80 +144,125 @@ jobs:
       # suppression, no "ignore anything older than" rule. An advisory not named
       # here fails the build, including a new one against a crate already listed.
       # Nothing is waived that an upgrade or a removal would resolve —
-      # RUSTSEC-2026-0213 (ammonia) is absent because ammonia moved to 4.1.4.
+      # RUSTSEC-2026-0213 (ammonia) is absent because ammonia moved to 4.1.4,
+      # RUSTSEC-2026-0459 (libsqlite3-sys) because sqlx moved to 0.9, and the
+      # six `zip` findings because utoipa-swagger-ui moved to 10. A waiver is
+      # also removed once it stops being needed: RUSTSEC-2023-0071 (rsa) was
+      # waived here until sqlx 0.9 took `rsa` out of Cargo.lock.
       #
       # Revisit dates are a prompt to re-check the reasoning, not an expiry: an
       # entry stays until the finding is fixed or the argument stops holding.
       - name: cargo audit
         run: |
-          # RUSTSEC-2023-0071 — rsa 0.9.10, Marvin attack (key recovery via a
-          # timing side-channel). No fixed version exists.
+          # Every waiver below sits on one dependency path, and none of it is
+          # the application's own stack:
           #
-          # Not built. `rsa` is reachable only through `sqlx-mysql`, and this
-          # application is SQLite-only: `sqlx` is declared with
-          # `default-features = false` and the `sqlite` driver alone, so neither
-          # crate is compiled or linked. `cargo tree -i rsa --target all` prints
-          # nothing. It appears here anyway because Cargo records a package's
-          # optional dependencies in Cargo.lock whether or not a feature enables
-          # them, and this check reads the lockfile — deliberately, since that is
-          # what covers transitive exposure. Narrowing the sqlx features cannot
-          # drop the lockfile entry; only sqlx dropping the optional dependency
-          # would. Revisit 2026-11-14 — and this waiver is void the moment a
-          # MySQL driver is enabled, because then the crate is really in the
-          # binary.
+          #   async-stripe 0.39.1 -> hyper 0.14        -> h2 0.3.27
+          #   async-stripe 0.39.1 -> hyper-rustls 0.24 -> rustls 0.21.12
+          #                                            -> rustls-webpki 0.101.7
           #
-          # The other three are all rustls-webpki 0.101.7, reached by one path:
-          # async-stripe 0.39.1 -> hyper-rustls 0.24 -> rustls 0.21 ->
-          # rustls-webpki 0.101.7. That is not the application's own TLS —
-          # the server, reqwest and lettre's SMTP all run on rustls 0.23 with
-          # rustls-webpki 0.103, which is unaffected. The old stack is compiled,
-          # and is used for exactly one thing: the Stripe client's outbound
-          # HTTPS to api.stripe.com.
+          # The server, reqwest and lettre's SMTP run on h2 0.4, rustls 0.23 and
+          # rustls-webpki 0.103, each at a fixed version. The old stack is
+          # compiled, and is used for exactly one thing: the Stripe client's
+          # outbound HTTPS to api.stripe.com.
+          #
+          # That client trusts the HOST's CA bundle, not a root set compiled into
+          # the binary: the `runtime-tokio-hyper-rustls` feature is hyper-rustls'
+          # `with_native_roots()`, which reads the system bundle (or
+          # SSL_CERT_FILE) through rustls-native-certs. This comment used to say
+          # "the webpki roots". That was wrong, and three entries below turn on
+          # it.
+          #
+          # No fix is reachable. Each finding is fixed only in h2 0.4, rustls
+          # 0.23 or rustls-webpki 0.103, and async-stripe 0.39.1 cannot use them;
+          # it is still the newest stable release (checked 2026-12-05). The only
+          # newer publication is 1.0.0-rc.10, a prerelease that splits the crate
+          # into a different API surface: the gateway, the webhook dispatcher
+          # modules and the SDK-typed test fixtures would all be rewritten
+          # against it. Revisit 2027-03-05, or when async-stripe 1.0 ships
+          # stable, whichever comes first — that upgrade clears every entry here
+          # along with the second HTTP and TLS stack. The revisit that was due
+          # 2026-11-14 was carried out on 2026-12-05, with that result.
+          #
+          # rustls-webpki 0.101.7
           #   * RUSTSEC-2026-0104 — panic parsing a certificate revocation list.
           #     The Stripe client configures no CRLs, so nothing reaches the
           #     affected parser.
-          #   * RUSTSEC-2026-0098 — name constraints for URI names incorrectly
-          #     accepted. Exploiting it needs a certificate chaining to a
-          #     name-constrained CA in the trust store; this client validates
-          #     api.stripe.com against the webpki roots.
+          #   * RUSTSEC-2026-0098 — name constraints for URI names ignored. The
+          #     client asserts a DNS name, api.stripe.com, and the library has no
+          #     API for asserting a URI name. Exploiting it needs a certificate
+          #     misissued under a name-constrained CA that chains to a root in
+          #     the host's bundle.
           #   * RUSTSEC-2026-0099 — name constraints accepted for a certificate
-          #     asserting a wildcard name. Same trust path, same reasoning.
-          # No fix is reachable: async-stripe 0.39.1 is the newest stable release
-          # (checked 2026-08-14), and the only newer publication is 1.0.0-rc.8, a
-          # prerelease that reorganises the crate into a different API surface.
-          # Taking a release candidate of the payment client to move a transitive
-          # TLS dependency is the larger of the two risks. Revisit 2026-11-14, or
-          # when async-stripe 1.0 ships stable, whichever comes first — that
-          # upgrade clears all three at once along with the second TLS stack.
+          #     asserting a wildcard name. Same trust path, same precondition: a
+          #     constrained CA under a host-trusted root has to misissue a
+          #     wildcard that covers api.stripe.com, and whoever holds it has to
+          #     be on the network path to Stripe.
           #
-          # RUSTSEC-2026-0258 — h2 unbounded empty DATA frames. Published
-          # 2026-08-17; the scheduled run caught it on 2026-08-19 against code
-          # that had not changed, which is what that schedule is for.
+          # rustls 0.21.12 — both published 2026-10-14
+          #   * RUSTSEC-2026-0349 — an unauthenticated ServerHello steers the
+          #     client's key-share prediction, so later handshakes settle on a
+          #     classical group instead of the hybrid post-quantum one. rustls
+          #     0.21 has no post-quantum group to lose: its whole list is X25519,
+          #     secp256r1 and secp384r1. The hint can only move the first key
+          #     share between classical groups.
+          #   * RUSTSEC-2026-0346 — the derived `Debug` on client session values
+          #     prints the TLS 1.2 master secret or the TLS 1.3 resumption PSK.
+          #     It takes a custom `ClientSessionStore` that formats them, and
+          #     there is none: async-stripe builds the connector itself on
+          #     rustls' in-memory cache, `stripe::Client` implements no `Debug`,
+          #     and rustls 0.21 is not a direct dependency, so nothing in this
+          #     repository can name those types to format them.
           #
-          # Two h2 versions are in the lockfile and only one is waived here.
-          # h2 0.4 (hyper 1.x — this application's own HTTP stack) HAS a fix and
-          # took it: 0.4.12 -> 0.4.18. The remaining instance is h2 0.3.27, via
-          # async-stripe 0.39.1 -> hyper 0.14 -> h2 0.3, and the advisory's fix
-          # is `>=0.4.16`: there is no 0.3.x release to move to. `cargo update
-          # -p h2@0.3.27` locks 0 packages. Same root and same exit as the three
-          # rustls-webpki waivers above, and the same revisit trigger.
+          # h2 0.3.27
+          #   * RUSTSEC-2026-0258 — unbounded empty DATA frames. Published
+          #     2026-08-17; the scheduled run caught it on 2026-08-19 against
+          #     code that had not changed, which is what that schedule is for.
           #
-          # Reachability: h2 0.3 here is a client speaking HTTP/2 outbound to
-          # api.stripe.com. The frames the advisory concerns arrive from the
-          # peer, so exploiting it requires the peer to be hostile — Stripe, or
-          # something that has already broken TLS. Coterie terminates no TLS and
-          # serves no HTTP/2 itself.
+          #     Two h2 versions are in the lockfile and only one is waived here.
+          #     h2 0.4 (hyper 1.x — this application's own HTTP stack) HAS a fix
+          #     and took it. The remaining instance is h2 0.3.27, and the
+          #     advisory's fix is `>=0.4.16`: there is no 0.3.x release to move
+          #     to. `cargo update -p h2@0.3.27` locks 0 packages.
+          #
+          #     Reachability: h2 0.3 here is a client speaking HTTP/2 outbound
+          #     to api.stripe.com. The frames the advisory concerns arrive from
+          #     the peer, so exploiting it requires the peer to be hostile —
+          #     Stripe, or something that has already broken TLS. Coterie
+          #     terminates no TLS and serves no HTTP/2 itself.
           #
           # CAVEAT, deliberately recorded: `--ignore` is keyed by advisory ID,
-          # not by package version, so this line would ALSO mask this advisory
-          # if it ever applied to the 0.4 line again. What keeps that from going
-          # unnoticed is the routine cargo cadence keeping 0.4 current, not this
-          # waiver. Revisit 2026-11-14 with the others.
+          # not by package version. Every ID below also names a crate line the
+          # application itself runs (h2 0.4, rustls 0.23, rustls-webpki 0.103),
+          # so each flag would ALSO mask its advisory if that line ever fell
+          # back to an affected version. What keeps that from going unnoticed
+          # is the routine cargo cadence keeping those lines current, not these
+          # waivers.
+          #
+          # NOT waived, and this job fails on it until that changes:
+          # RUSTSEC-2026-0382 — rustls-webpki 0.101.7 accepts a certificate path
+          # through the distrusted emSign intermediates, whose private keys are
+          # public. The fix is a list of those keys compiled into 0.103.16.
+          # 0.101.7 has no such list, so all that stands between it and a forged
+          # api.stripe.com certificate is whether an emSign root is still a
+          # trust anchor — and this client's anchors are the host's CA bundle.
+          # Distributions have been withdrawing those roots (Ubuntu's
+          # ca-certificates 20260816 and 20261130 blacklist or drop them), so on
+          # a host that has taken its updates the path does not verify. On one
+          # that has not, anyone on the network path to Stripe can present a
+          # certificate this client accepts and read the secret key off the
+          # request.
+          #
+          # "Unreachable provided the host is patched" is a risk somebody
+          # accepts, not a property of this application, so it is not recorded
+          # as a waiver in passing. The exits are async-stripe 1.x, or a waiver
+          # added on purpose that names the host condition it depends on.
           cargo audit \
-            --ignore RUSTSEC-2023-0071 \
             --ignore RUSTSEC-2026-0104 \
             --ignore RUSTSEC-2026-0098 \
             --ignore RUSTSEC-2026-0099 \
+            --ignore RUSTSEC-2026-0349 \
+            --ignore RUSTSEC-2026-0346 \
             --ignore RUSTSEC-2026-0258
 
   # The `# vX.Y.Z` beside every pinned SHA is decorative — GitHub resolves the
