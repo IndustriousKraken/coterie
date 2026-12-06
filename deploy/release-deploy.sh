@@ -204,12 +204,14 @@ echo "First install detected (no existing binary at $INSTALL_DIR/coterie)."
 mkdir -p "$INSTALL_DIR"
 # create_admin is required: `coterie-provision install` runs it to bootstrap
 # the first admin, and asserts it is present. Ships in the tarball alongside
-# coterie/seed, so place it the same way.
+# coterie, so place it the same way.
+#
+# The `seed` binary is deliberately NOT installed, whether or not the
+# tarball carries one (releases up to v1.0.26 did): it creates accounts
+# with fixed, published passwords.
 install -m 0755 "$STAGE_DIR/coterie"      "$INSTALL_DIR/coterie.new"
-install -m 0755 "$STAGE_DIR/seed"         "$INSTALL_DIR/seed.new"
 install -m 0755 "$STAGE_DIR/create_admin" "$INSTALL_DIR/create_admin.new"
 mv "$INSTALL_DIR/coterie.new"      "$INSTALL_DIR/coterie"
-mv "$INSTALL_DIR/seed.new"         "$INSTALL_DIR/seed"
 mv "$INSTALL_DIR/create_admin.new" "$INSTALL_DIR/create_admin"
 
 # Static, migrations: replace wholesale.

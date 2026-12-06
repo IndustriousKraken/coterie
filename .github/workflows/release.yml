@@ -11,8 +11,11 @@ name: Release
 # What gets produced:
 #   - coterie-<tag>-x86_64-linux-musl.tar.gz containing:
 #       coterie binary (musl-static — runs on Debian/Ubuntu/Alpine)
-#       seed binary (for first-time setup)
+#       create_admin binary (first-admin bootstrap)
 #       static/, migrations/, deploy/
+#     NOT the `seed` binary: it creates accounts with fixed, published
+#     passwords and has no business on a production host. It is neither
+#     built nor staged here.
 #       VERSION file (the tag + commit SHA)
 #   - SHA256SUMS file for integrity check on the prod side
 #   - a signed build-provenance attestation for each tarball, recorded
@@ -141,8 +144,9 @@ jobs:
         run: |
           cargo build --release --locked \
             --target x86_64-unknown-linux-musl \
-            --bins
-        # `--bins` builds every binary target (coterie + seed).
+            --bin coterie --bin create_admin
+        # The two binaries a release ships, named rather than `--bins`,
+        # which would also build `seed`.
         # `--target x86_64-unknown-linux-musl` produces a fully
         # static binary that runs on any glibc OR musl Linux.
         # Coterie is rustls-only so this works cleanly.
@@ -161,10 +165,9 @@ jobs:
           STAGE="coterie-$TAG-x86_64-linux-musl"
           mkdir -p "dist/$STAGE"
           cp target/x86_64-unknown-linux-musl/release/coterie "dist/$STAGE/"
-          cp target/x86_64-unknown-linux-musl/release/seed "dist/$STAGE/"
-          # create_admin is built by the main `cargo build --bins` step.
-          [ -f target/x86_64-unknown-linux-musl/release/create_admin ] && \
-              cp target/x86_64-unknown-linux-musl/release/create_admin "dist/$STAGE/" || true
+          # Required: `coterie-provision install` runs it to create the
+          # first admin, and release-deploy.sh installs it.
+          cp target/x86_64-unknown-linux-musl/release/create_admin "dist/$STAGE/"
           cp -r static "dist/$STAGE/"
           cp -r migrations "dist/$STAGE/"
           cp -r deploy "dist/$STAGE/"

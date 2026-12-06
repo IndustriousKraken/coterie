@@ -8,8 +8,11 @@
 //!   script text;
 //! - release builds use the committed `Cargo.lock`.
 //!
-//! The Makefile and the workflow's version step are exercised for real
-//! (`make`, `bash`); the rest is read as text.
+//! And what leaves the repository is only what belongs in a release: the
+//! tarball does not carry the `seed` binary.
+//!
+//! The Makefile and the workflow's version and staging steps are
+//! exercised for real (`make`, `bash`); the rest is read as text.
 
 use std::{
     fs,
@@ -274,4 +277,120 @@ fn the_release_workflow_refuses_a_tag_that_is_not_a_version_tag() {
         !dir.path().join("pwned").exists(),
         "nothing in a tag was run"
     );
+}
+
+// ---------------------------------------------------------------------
+// What a release ships
+// ---------------------------------------------------------------------
+
+/// `seed` fills a database with sample accounts whose passwords are
+/// fixed and published in this repository. The release workflow's
+/// staging script is run here against a build tree that HAS a seed
+/// binary, and the tarball it produces must not.
+#[test]
+fn the_release_tarball_carries_no_seed_binary() {
+    let dir = TempDir::new("release-stage");
+    let root = dir.path();
+    let built = root.join("target/x86_64-unknown-linux-musl/release");
+    fs::create_dir_all(&built).expect("build dir");
+    for binary in ["coterie", "create_admin", "seed", "coterie-provision"] {
+        write_executable(&built.join(binary), "#!/bin/sh\n");
+    }
+    for (path, content) in [
+        ("static/style.css", "css"),
+        ("migrations/001_init.sql", "sql"),
+        ("deploy/update.sh", "#!/usr/bin/env bash\n"),
+        (".env.example", "COTERIE__SERVER__PORT=8080\n"),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).expect("parent dir");
+        fs::write(path, content).expect("write");
+    }
+
+    let script = run_scripts(&read(".github/workflows/release.yml"))
+        .into_iter()
+        .find(|(step, _)| step == "Stage release artifacts")
+        .expect("the staging step")
+        .1;
+    let staged = Command::new("bash")
+        .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script])
+        .current_dir(root)
+        .env("TAG", "v9.9.9")
+        .env("SHA", "abc1234")
+        .output()
+        .expect("bash is installed");
+    assert!(
+        staged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+
+    let listing = Command::new("tar")
+        .arg("-tzf")
+        .arg(root.join("dist/coterie-v9.9.9-x86_64-linux-musl.tar.gz"))
+        .output()
+        .expect("tar");
+    assert!(listing.status.success());
+    let members: Vec<String> = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .map(|l| {
+            l.trim_start_matches("coterie-v9.9.9-x86_64-linux-musl/")
+                .to_string()
+        })
+        .collect();
+    for expected in [
+        "coterie",
+        "create_admin",
+        "VERSION",
+        ".env.example",
+        "static/style.css",
+        "migrations/001_init.sql",
+        "deploy/update.sh",
+    ] {
+        assert!(
+            members.iter().any(|m| m == expected),
+            "the tarball lacks {expected}: {members:?}"
+        );
+    }
+    assert!(
+        !members.iter().any(|m| m.contains("seed")),
+        "the seed binary shipped: {members:?}"
+    );
+
+    // Not built for the release target either: the binaries are named.
+    let build = run_scripts(&read(".github/workflows/release.yml"))
+        .into_iter()
+        .find(|(step, _)| step == "Build release binaries (musl-static)")
+        .expect("the build step")
+        .1;
+    assert!(
+        build.contains("--bin coterie --bin create_admin") && !build.contains("--bins"),
+        "{build}"
+    );
+}
+
+/// The first-install path places what the tarball carries by name, and
+/// `seed` is not one of the names — including for an older tarball that
+/// still has one.
+#[test]
+fn release_deploy_does_not_install_a_seed_binary() {
+    let script = read("deploy/release-deploy.sh");
+    let installs: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("install -m 0755 \"$STAGE_DIR/"))
+        .collect();
+    assert_eq!(
+        installs,
+        [
+            r#"install -m 0755 "$STAGE_DIR/coterie"      "$INSTALL_DIR/coterie.new""#,
+            r#"install -m 0755 "$STAGE_DIR/create_admin" "$INSTALL_DIR/create_admin.new""#,
+        ]
+    );
+    for line in script.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        assert!(
+            !line.contains("seed"),
+            "release-deploy.sh still handles seed: {line}"
+        );
+    }
 }

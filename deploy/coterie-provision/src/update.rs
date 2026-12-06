@@ -589,18 +589,32 @@ fn swap_binaries<F: FileSystem, O: Output>(
     let coterie = install_dir.join("coterie");
     let coterie_new = install_dir.join("coterie.new");
     let coterie_prev = install_dir.join("coterie.prev");
-    let seed = install_dir.join("seed");
-    let seed_new = install_dir.join("seed.new");
 
     // Place the new binaries alongside first. copy_file (not rename) is
     // cross-device-safe — the work dir may be on a different mount.
     fs.copy_file(&stage_dir.join("coterie"), &coterie_new)
         .context("staging the new coterie binary")?;
     fs.chmod(&coterie_new, 0o755)?;
-    if fs.is_file(&stage_dir.join("seed")) {
-        fs.copy_file(&stage_dir.join("seed"), &seed_new)
-            .context("staging the new seed binary")?;
-        fs.chmod(&seed_new, 0o755)?;
+
+    // `seed` creates accounts with fixed, published passwords. Earlier
+    // releases shipped and installed it; it is never placed now — not
+    // even when the tarball carries one, as a rollback target will —
+    // and a copy an earlier release left behind is removed.
+    for name in ["seed", "seed.new"] {
+        let path = install_dir.join(name);
+        if !fs.exists(&path) && !fs.is_symlink(&path) {
+            continue;
+        }
+        match fs.remove_file(&path) {
+            Ok(()) => output.println(&format!(
+                "Removed {} (the sample-data seeder does not belong on a production host).",
+                path.display()
+            )),
+            Err(e) => output.println(&format!(
+                "WARNING: could not remove {}: {e:#}",
+                path.display()
+            )),
+        }
     }
 
     // Retain the currently-installed coterie binary for instant,
@@ -630,10 +644,6 @@ fn swap_binaries<F: FileSystem, O: Output>(
     // Promote the staged binaries (same-dir renames are atomic).
     fs.rename(&coterie_new, &coterie)
         .context("promoting the new coterie binary")?;
-    if fs.is_file(&seed_new) {
-        fs.rename(&seed_new, &seed)
-            .context("promoting the new seed binary")?;
-    }
 
     // Replace static + migrations wholesale.
     for sub in ["static", "migrations"] {

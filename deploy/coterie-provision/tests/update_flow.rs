@@ -718,6 +718,57 @@ fn update_never_activates_a_unit_or_writes_outside_the_install_dir() {
 }
 
 // ---------------------------------------------------------------------
+// The seed binary
+// ---------------------------------------------------------------------
+
+/// `seed` creates accounts with fixed, published passwords. The staged
+/// world has one installed by an earlier release AND one in the tarball
+/// (what rolling back to such a release looks like): the update removes
+/// the first and never places the second.
+#[test]
+fn update_removes_an_installed_seed_binary_and_never_places_one() {
+    let (_sys, fs, out) = updated_world();
+
+    assert!(
+        fs.get(Path::new("/opt/coterie/seed")).is_none(),
+        "the seed binary must not survive an update"
+    );
+    assert!(fs.get(Path::new("/opt/coterie/seed.new")).is_none());
+    assert!(
+        out.contains("Removed /opt/coterie/seed"),
+        "the operator is told; got:\n{}",
+        out.joined()
+    );
+    use coterie_provision::test_support::FsOp;
+    for op in fs.ops.borrow().iter() {
+        if let FsOp::CopyFile(_, to) | FsOp::Rename(_, to) | FsOp::Write(to, _) = op {
+            assert!(
+                !to.to_string_lossy().contains("seed"),
+                "the update placed {}",
+                to.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_host_with_no_seed_binary_is_told_nothing_about_one() {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    let snap = FakeSnapshotter::new();
+    let fetch = FakeReleaseFetcher::new(releases_fixture());
+    let out = CaptureOutput::new();
+    stage_world(&fs);
+    checksum_matches(&sys);
+    fs.remove_file(Path::new("/opt/coterie/seed")).unwrap();
+
+    update::run_with_paths(base_args(), &sys, &fs, &snap, &fetch, &out, &paths(), NOW)
+        .expect("update should succeed");
+
+    assert!(!out.contains("seed"), "{}", out.joined());
+}
+
+// ---------------------------------------------------------------------
 // Release authenticity: the attestation, when gh can check it
 // ---------------------------------------------------------------------
 

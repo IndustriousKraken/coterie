@@ -41,6 +41,9 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/coterie dist/
+          # Staging only: `seed` fills the database with sample members
+          # whose passwords are fixed and public. Release tarballs do not
+          # carry it, and `coterie-provision update` removes it.
           cp target/release/seed dist/
           cp -r templates dist/
           cp -r static dist/
