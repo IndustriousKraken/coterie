@@ -213,7 +213,7 @@ listing; `GET /health` is the health check.
 
 | Endpoint | Description |
 |----------|-------------|
-| `POST /public/signup` | Register a new member |
+| `POST /public/signup` | Register a new member. Does not reveal whether an email is already registered: both cases answer `201` and the address is told by email |
 | `POST /public/donate` | One-time donation (returns a Stripe Checkout URL) |
 | `POST /public/events/:id/register` | Guest (non-member) event registration — free, or a Stripe Checkout URL |
 | `GET /public/events` | Public events (JSON or iCal); a registerable event carries `registration_url` + `guest_price_cents` |

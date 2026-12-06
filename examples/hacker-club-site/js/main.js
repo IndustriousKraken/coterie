@@ -427,8 +427,11 @@ async function handleSignup(e) {
     messageEl.innerHTML = '';
 
     try {
-        const result = await CoterieAPI.signup(data);
-        showMessage(messageEl, 'SUCCESS: Registration complete! Check your email to verify your account.', 'success');
+        // A 201 means "accepted", not "account created": Coterie answers the
+        // same whether or not the address already has an account, and says
+        // which by email. So the message only sends the visitor to their inbox.
+        await CoterieAPI.signup(data);
+        showMessage(messageEl, 'SUCCESS: Thanks! Check your email to continue.', 'success');
         form.reset();
     } catch (error) {
         showMessage(messageEl, `ERROR: ${error.message}`, 'error');

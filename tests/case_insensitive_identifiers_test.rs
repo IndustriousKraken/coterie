@@ -233,8 +233,8 @@ async fn a_case_variant_username_or_email_is_refused_as_a_duplicate() {
 }
 
 #[tokio::test]
-async fn signup_refuses_a_case_variant_email_with_the_generic_conflict() {
-    let (_, state, app) = harness().await;
+async fn signup_treats_a_case_variant_email_as_the_registered_address() {
+    let (pool, state, app) = harness().await;
     active_member(&state).await;
 
     let status = post_json(
@@ -249,9 +249,15 @@ async fn signup_refuses_a_case_variant_email_with_the_generic_conflict() {
         }),
     )
     .await;
-    // The same generic 409 an exact duplicate gets — not a second account,
-    // and not a 500 from an unrecognised constraint.
-    assert_eq!(status, StatusCode::CONFLICT);
+    // What an exact duplicate gets: the answer a new signup gets, with
+    // no second account behind it and no 500 from an unrecognised
+    // constraint.
+    assert_eq!(status, StatusCode::CREATED);
+    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(members, 1);
 }
 
 #[tokio::test]

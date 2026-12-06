@@ -23,6 +23,8 @@
 //! - [`events`] — `dispatch_member_updated` (private helper)
 //! - [`notify`] — admin notifications (signup awaiting approval, admin role
 //!   granted or revoked)
+//! - [`signup`] — the mail a public signup causes: the verification link,
+//!   and the notice to an address that already has an account
 
 use std::sync::Arc;
 
@@ -40,6 +42,7 @@ use crate::{
         audit_service::AuditService, membership_type_service::MembershipTypeService,
         settings_service::SettingsService,
     },
+    util::mail_budget::MailBudget,
 };
 
 mod admin_actions;
@@ -49,6 +52,7 @@ mod dues;
 mod events;
 mod notify;
 mod queries;
+mod signup;
 mod status;
 mod updates;
 
@@ -120,6 +124,9 @@ pub struct MemberService {
     /// copy here so emails can be sent without reaching back into
     /// `AppState`.
     base_url: String,
+    /// Caps the "someone tried to sign up with your address" notice per
+    /// address. See [`signup`].
+    signup_notice_budget: MailBudget,
 }
 
 impl MemberService {
@@ -145,6 +152,10 @@ impl MemberService {
             settings_service,
             db_pool,
             base_url,
+            signup_notice_budget: MailBudget::new(
+                signup::NOTICES_PER_ADDRESS,
+                signup::NOTICE_WINDOW,
+            ),
         }
     }
 }

@@ -101,6 +101,15 @@ Static Site → GET /public/events → Coterie API → JSON Response → Render 
 Static Site Form → POST /public/signup → Coterie API → Create Pending Member → Email Notification
 ```
 
+The response does not say whether the email address already has an
+account. A new address and a registered one both get `201` with the same
+body and no member id; a new address is emailed a verification link, a
+registered one a notice with sign-in and password-reset links. The site
+should tell the visitor to check their email and nothing more specific.
+A taken username is still a `409`. In payment mode the account's owner
+(email verified, password correct, not yet paid) gets `200` with a
+`checkout_url` to resume payment.
+
 ### Admin Member Approval
 ```
 Admin Portal → POST /portal/admin/members/:id/activate → Portal Handler

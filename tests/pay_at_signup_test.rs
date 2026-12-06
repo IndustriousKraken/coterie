@@ -768,12 +768,14 @@ async fn unverified_retry_requeues_verification_no_checkout() {
     insert_membership_type(&pool, PAID_SLUG, 4500).await;
     set_signup_mode(&pool, "payment").await;
     let (state, fake) = state_with_fake_stripe(&pool, None).await;
+    let background = state.service_context.integration_manager.clone();
     let app = coterie::api::create_app(state);
 
     let body = signup_body("un@x.com", "unis", PAID_SLUG);
-    let (status, _) = post_signup(app.clone(), &body).await;
+    let (status, first) = post_signup(app.clone(), &body).await;
     assert_eq!(status, StatusCode::CREATED);
     let member_id = member_id_of(&pool, "un@x.com").await;
+    background.flush().await;
     assert_eq!(
         verification_token_count(&pool, member_id).await,
         1,
@@ -782,8 +784,12 @@ async fn unverified_retry_requeues_verification_no_checkout() {
 
     // Retry with the correct password while STILL unverified → the
     // verification email is re-queued and NO checkout session is created.
+    // The answer is the one the first signup got: an unverified account
+    // is one anybody could have made for this address, so answering it
+    // differently would say the address was taken.
     let (status, retry) = post_signup(app, &body).await;
-    assert_eq!(status, StatusCode::OK, "body: {retry}");
+    assert_eq!(status, StatusCode::CREATED, "body: {retry}");
+    assert_eq!(retry, first);
     assert!(
         retry.get("checkout_url").is_none(),
         "an unverified retry must not return a checkout URL: {retry}"
@@ -792,6 +798,7 @@ async fn unverified_retry_requeues_verification_no_checkout() {
         fake.calls().is_empty(),
         "an unverified retry must not reach Stripe"
     );
+    background.flush().await;
     assert_eq!(
         verification_token_count(&pool, member_id).await,
         2,
@@ -800,18 +807,18 @@ async fn unverified_retry_requeues_verification_no_checkout() {
 }
 
 // ---------------------------------------------------------------------
-// 4.6b Retry anti-enumeration: every non-resuming duplicate yields the
-// SAME 409 body, across all three early-return branches — wrong
-// password, unknown email (username-only collision), and non-Pending
-// status. The handler also runs `AuthService::verify_dummy` on the
-// email-not-found and non-Pending branches so their Argon2 latency
-// matches the wrong-password branch, closing the timing side-channel.
-// Timing itself is inherently flaky to assert; this test locks the
-// observable-body invariant and exercises those dummy-verify call sites.
+// 4.6b Retry anti-enumeration: a duplicate that does not resume a
+// checkout is answered by the username alone, never by the email. A
+// username held by an established account is the same 409 whether the
+// email is unknown or belongs to that account; a wrong password against
+// an unverified signup is the same 201 a new signup gets. Every branch
+// does one Argon2 operation (`AuthService::verify_dummy` where there is
+// no hash to check), so latency does not separate them either. Timing
+// is too flaky to assert; this locks the status and body.
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-async fn duplicate_signup_409_is_identical_across_branches() {
+async fn duplicate_signups_are_answered_by_username_not_by_email() {
     let pool = fresh_pool().await;
     insert_membership_type(&pool, PAID_SLUG, 4500).await;
     set_signup_mode(&pool, "payment").await;
@@ -828,35 +835,41 @@ async fn duplicate_signup_409_is_identical_across_branches() {
         .await
         .unwrap();
 
-    // (c) Wrong password on the Pending member — the only branch that
-    // ran Argon2 before the fix.
+    let (s_new, b_new) =
+        post_signup_raw(app.clone(), &signup_body("c@x.com", "charlie", PAID_SLUG)).await;
+    assert_eq!(s_new, StatusCode::CREATED);
+
+    // (c) Wrong password on the Pending, unverified member, under its
+    // own username: what a new signup gets.
     let mut wrong_pw = signup_body("a@x.com", "alpha", PAID_SLUG);
     wrong_pw["password"] = serde_json::json!("WrongPassw0rd!");
     let (s_wrong, b_wrong) = post_signup_raw(app.clone(), &wrong_pw).await;
 
-    // (a) Unknown email but colliding username → username unique
-    // violation, find_by_email misses → verify_dummy, then Ok(None).
+    // (a) Unknown email but a username an established account holds.
     let (s_unknown, b_unknown) = post_signup_raw(
         app.clone(),
-        &signup_body("nobody@x.com", "alpha", PAID_SLUG),
+        &signup_body("nobody@x.com", "bravo", PAID_SLUG),
     )
     .await;
 
-    // (b) Email matches a non-Pending (Active) member → verify_dummy,
-    // then Ok(None).
+    // (b) Email matches a non-Pending (Active) member, under its own
+    // username.
     let (s_active, b_active) =
         post_signup_raw(app.clone(), &signup_body("b@x.com", "bravo", PAID_SLUG)).await;
 
-    assert_eq!(s_wrong, StatusCode::CONFLICT);
+    // (d) The Active member's email with a username nobody holds.
+    let (s_free, b_free) =
+        post_signup_raw(app.clone(), &signup_body("b@x.com", "delta", PAID_SLUG)).await;
+
+    assert_eq!(s_wrong, StatusCode::CREATED);
+    assert_eq!(b_wrong, b_new, "a wrong password reads as a new signup");
+    assert_eq!(s_free, StatusCode::CREATED);
+    assert_eq!(b_free, b_new, "a registered email reads as a new signup");
     assert_eq!(s_unknown, StatusCode::CONFLICT);
     assert_eq!(s_active, StatusCode::CONFLICT);
     assert_eq!(
-        b_wrong, b_unknown,
-        "unknown-email 409 body must be byte-identical to the wrong-password 409 body"
-    );
-    assert_eq!(
-        b_wrong, b_active,
-        "non-Pending 409 body must be byte-identical to the wrong-password 409 body"
+        b_unknown, b_active,
+        "a taken username is the same 409 whether or not the email is registered"
     );
 }
 

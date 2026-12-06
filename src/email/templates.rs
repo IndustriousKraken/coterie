@@ -20,6 +20,27 @@ pub struct VerifyText<'a> {
     pub verify_url: &'a str,
 }
 
+/// Sent to the existing account's address when a signup names it.
+/// Carries nothing from the signup request: that text was typed by
+/// someone who has not shown they own the address.
+#[derive(Template)]
+#[template(path = "emails/signup_attempt.html")]
+pub struct SignupAttemptHtml<'a> {
+    pub full_name: &'a str,
+    pub org_name: &'a str,
+    pub login_url: &'a str,
+    pub reset_url: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "emails/signup_attempt.txt")]
+pub struct SignupAttemptText<'a> {
+    pub full_name: &'a str,
+    pub org_name: &'a str,
+    pub login_url: &'a str,
+    pub reset_url: &'a str,
+}
+
 #[derive(Template)]
 #[template(path = "emails/reset.html")]
 pub struct ResetHtml<'a> {
