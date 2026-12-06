@@ -40,6 +40,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # No debug info in test builds. The suite links one executable per test
+  # file, each close to half a gigabyte with debug info, and together they
+  # no longer fit on a hosted runner: the linker dies with a bus error
+  # when the disk fills. A failing test still reports its file and line.
+  # The same in ci.yml and release.yml, which share a build cache.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   test:
