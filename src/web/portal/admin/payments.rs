@@ -48,18 +48,37 @@ fn refund_result_html(ok: bool, detail: &str) -> Html<String> {
     } else {
         ("bg-red-50", "text-red-900")
     };
-    // On success we trigger a soft reload so the payments list re-renders
-    // with the new Refunded badge. On failure we just show the message.
-    let suffix = if ok {
-        r#"<script>setTimeout(() => htmx.trigger('#payments-list', 'refresh'), 800);</script>"#
+    // On success the panel asks static/js/actions.js to refresh the
+    // payments list, so it re-renders with the new Refunded badge. On
+    // failure it just shows the message.
+    let refresh = if ok {
+        r##" data-load-action="refresh" data-target="#payments-list" data-delay="800""##
     } else {
         ""
     };
     Html(format!(
-        r#"<div class="mt-2 p-3 {bg} {fg} rounded-md text-sm">{escaped}</div>{suffix}"#,
-        bg = bg,
-        fg = fg,
-        escaped = escaped,
-        suffix = suffix,
+        r#"<div class="mt-2 p-3 {bg} {fg} rounded-md text-sm"{refresh}>{escaped}</div>"#
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refund_asks_actions_js_to_refresh_the_list_and_carries_no_script() {
+        let Html(html) = refund_result_html(true, "Refunded <$25.00>");
+        assert!(
+            html.contains(
+                r##"data-load-action="refresh" data-target="#payments-list" data-delay="800""##
+            ),
+            "{html}"
+        );
+        assert!(html.contains("Refunded &lt;$25.00&gt;"), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+
+        let Html(html) = refund_result_html(false, "Already refunded");
+        assert!(!html.contains("data-load-action"), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+    }
 }

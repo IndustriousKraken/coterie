@@ -4,7 +4,10 @@ use askama::Template;
 use axum::{extract::State, response::IntoResponse, Extension};
 
 use crate::{
-    api::middleware::auth::{CurrentUser, SessionInfo},
+    api::middleware::{
+        auth::{CurrentUser, SessionInfo},
+        security_headers::CspNonce,
+    },
     auth::CsrfService,
     domain::Payment,
     error::AppError,
@@ -75,6 +78,7 @@ pub struct ReceiptTemplate {
     pub campaign: Option<String>,
     pub payment_method_label: String, // "Card via Stripe" | "Manual" | "Waived"
     pub generated_on: String,
+    pub csp_nonce: String,
 }
 
 /// Tax-year aggregation page. Lists every Completed payment grouped
@@ -349,6 +353,7 @@ async fn build_receipt_template(
         campaign,
         payment_method_label,
         generated_on: chrono::Utc::now().format("%B %-d, %Y").to_string(),
+        csp_nonce: CspNonce::current(),
     })
 }
 
@@ -376,6 +381,7 @@ pub struct StatementTemplate {
     pub lines: Vec<StatementLineDisplay>,
     pub dues_total_display: String,
     pub generated_on: String,
+    pub csp_nonce: String,
 }
 
 pub struct StatementLineDisplay {
@@ -461,6 +467,7 @@ async fn build_statement(
         lines,
         dues_total_display: format!("${:.2}", dues_cents as f64 / 100.0),
         generated_on: chrono::Utc::now().format("%B %-d, %Y").to_string(),
+        csp_nonce: CspNonce::current(),
     })
 }
 

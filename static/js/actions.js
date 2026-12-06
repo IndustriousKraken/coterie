@@ -12,6 +12,11 @@
 //   data-action="print"               window.print()
 //   data-action="reload"              reload the page
 //   data-action="clear"               empty the element named by data-target
+//   data-action="refresh"             fire "refresh" on the element named by
+//                                     data-target
+//   data-load-action="reload"         on markup htmx swaps in: carry out the
+//                                     named action (any of the above) once
+//                                     data-delay milliseconds have passed
 //   data-sync-value="#other"          on change, copy this value into #other;
 //                                     data-sync-default fills in for blank
 //   data-checked-into="field"         on change, write "true"/"false" into
@@ -25,8 +30,18 @@
 //
 // Attribute values are only ever used as text or as a selector written in
 // a template; nothing here evaluates them or inserts them as HTML.
+//
+// A fragment never carries a <script> of its own. Left to itself htmx
+// re-creates every script element in the markup it swaps in, and
+// 'strict-dynamic' trusts whatever a nonced script creates — so such a
+// script would run with any nonce or none, and so would one injected into
+// a fragment, which is what the policy is there to stop. htmx is therefore
+// told to leave script tags in swapped markup alone, and a fragment that
+// needs behaviour declares it with data-load-action.
 (function () {
     'use strict';
+
+    if (window.htmx) { window.htmx.config.allowScriptTags = false; }
 
     function target(element, attribute) {
         var selector = element.getAttribute(attribute);
@@ -51,6 +66,10 @@
         clear: function (element) {
             var box = target(element, 'data-target');
             if (box) { box.replaceChildren(); }
+        },
+        refresh: function (element) {
+            var list = target(element, 'data-target');
+            if (list && window.htmx) { window.htmx.trigger(list, 'refresh'); }
         },
     };
 
@@ -78,6 +97,22 @@
                 label.textContent = label.getAttribute(element.checked ? 'data-on' : 'data-off');
             }
         }
+    });
+
+    // htmx fires htmx:load on each element it swaps in, and once on the
+    // body when the page itself has loaded; only swapped markup counts.
+    document.addEventListener('htmx:load', function (event) {
+        var added = event.detail && event.detail.elt;
+        if (!added || !added.querySelectorAll || added === document.body) { return; }
+
+        var marked = Array.prototype.slice.call(added.querySelectorAll('[data-load-action]'));
+        if (added.hasAttribute('data-load-action')) { marked.push(added); }
+        marked.forEach(function (element) {
+            var action = actions[element.getAttribute('data-load-action')];
+            if (!action) { return; }
+            var delay = parseInt(element.getAttribute('data-delay'), 10) || 0;
+            window.setTimeout(function () { action(element); }, delay);
+        });
     });
 
     document.addEventListener('htmx:afterRequest', function (event) {

@@ -51,7 +51,10 @@ fn fixture_dues() -> chrono::DateTime<chrono::Utc> {
 }
 
 fn fixture_base() -> BaseContext {
-    BaseContext::default()
+    BaseContext {
+        csp_nonce: "fixture-nonce".to_string(),
+        ..BaseContext::default()
+    }
 }
 
 fn member_info(status: MemberStatus) -> MemberInfo {

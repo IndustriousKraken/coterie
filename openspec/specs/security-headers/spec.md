@@ -19,7 +19,7 @@ The `security_headers` middleware SHALL be layered on the application router and
 
 ### Requirement: CSP uses per-request script nonce, not 'unsafe-inline'
 
-The Content-Security-Policy SHALL omit `'unsafe-inline'` from `script-src` and instead use a per-request nonce (24 random bytes, base64-encoded) plus `'strict-dynamic'`. Each request SHALL get a fresh nonce. The middleware SHALL substitute the placeholder `__CSP_NONCE__` in HTML response bodies with the per-request nonce; templates SHALL stamp this placeholder on every inline `<script>` they emit.
+The Content-Security-Policy SHALL omit `'unsafe-inline'` from `script-src` and instead use a per-request nonce (24 random bytes, base64-encoded) plus `'strict-dynamic'`. Each request SHALL get a fresh nonce, drawn before the handler runs, stored as a request extension, and named in that response's policy header. Templates SHALL render it from their rendering context (`BaseContext::csp_nonce`, or a field of their own on a page that does not use the base layout) on every `<script>` they emit. The middleware SHALL NOT rewrite response bodies: text that merely spells a placeholder is data and is sent as stored. HTML fragments returned to htmx SHALL NOT contain `<script>` elements and SHALL declare behaviour with data attributes handled by `static/js/actions.js`. That script SHALL set `htmx.config.allowScriptTags = false`: htmx otherwise re-creates the script elements of swapped markup, and `'strict-dynamic'` runs a script created by a nonced one whatever nonce it carries, which would execute markup injected into a fragment.
 
 #### Scenario: Inline script without matching nonce does not execute
 
@@ -29,17 +29,27 @@ The Content-Security-Policy SHALL omit `'unsafe-inline'` from `script-src` and i
 #### Scenario: Two requests get distinct nonces
 
 - **WHEN** the same template is rendered twice for two different requests
-- **THEN** the two responses SHALL carry distinct nonces in the CSP header AND in the rewritten `<script nonce="...">` attributes
+- **THEN** the two responses SHALL carry distinct nonces in the CSP header AND in their `<script nonce="...">` attributes
 
-#### Scenario: Non-HTML responses skip the body rewrite
+#### Scenario: No response body is rewritten
 
-- **WHEN** a response with `Content-Type` that does not start with `text/html` passes through the middleware
+- **WHEN** any response passes through the middleware
 - **THEN** the body SHALL pass through untouched; only the headers SHALL be added
 
-#### Scenario: HTML body without placeholder is not modified
+#### Scenario: Stored text spelling the old placeholder is shown as stored
 
-- **WHEN** an HTML response (e.g., partial HTMX fragment with no scripts) does not contain `__CSP_NONCE__`
-- **THEN** the body SHALL pass through untouched without being decoded/re-encoded
+- **WHEN** a page or an htmx fragment renders stored text containing `__CSP_NONCE__` (a member's name, say)
+- **THEN** the text SHALL appear exactly as stored AND the response's nonce SHALL appear nowhere outside its `<script>` tags
+
+#### Scenario: A script in swapped markup does not run
+
+- **WHEN** htmx swaps in a fragment containing a `<script>` element, inline or with `src`, with or without a `nonce` attribute
+- **THEN** the script SHALL NOT execute
+
+#### Scenario: A page rendered outside a request gets no usable nonce
+
+- **WHEN** a template is rendered where no request is being served (a test, a task spawned away from the request)
+- **THEN** its `nonce` attributes SHALL be empty, which no policy matches
 
 ### Requirement: HSTS only when cookies are secure
 

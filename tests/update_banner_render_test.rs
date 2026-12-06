@@ -92,6 +92,12 @@ fn admin_behind_a_newer_release_sees_the_banner() {
         html.contains("update_dismissed"),
         "the client-side dismiss script should be present"
     );
+    // The settings forms swap the body in place and htmx runs no script
+    // in swapped markup, so the banner on screen has to be kept.
+    assert!(
+        html.contains("id=\"update-banner\" data-tag=\"v1.4.0\" hx-preserve=\"true\""),
+        "the banner survives an in-place body swap"
+    );
 }
 
 #[test]

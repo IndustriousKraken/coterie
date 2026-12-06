@@ -16,8 +16,8 @@ use crate::{integrations::public_site::PublicSiteOutcome, web::portal::admin::fo
 /// Result panel rendered after an admin HTMX action — the small
 /// green/red/yellow div that appears under a button. `kind` is one of
 /// `"success" | "error" | "warning"`. When `autoreload` is true, the
-/// panel includes a 1.5s setTimeout that reloads the page so the
-/// underlying row reflects the new server state.
+/// panel asks `static/js/actions.js` to reload the page 1.5s after it
+/// is swapped in, so the underlying row reflects the new server state.
 #[derive(Template)]
 #[template(path = "admin/_admin_alert.html")]
 pub struct AdminAlertTemplate<'a> {
@@ -274,5 +274,23 @@ mod tests {
         let html = alert_fallback("<script>alert(1)</script> & \"quoted\"");
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quoted&quot;"));
+    }
+
+    #[test]
+    fn autoreload_is_declared_for_actions_js_not_scripted() {
+        for kind in ["success", "warning"] {
+            let Html(html) = admin_alert(kind, "Saved", true);
+            assert!(
+                html.contains(r#"data-load-action="reload" data-delay="1500""#),
+                "{html}"
+            );
+            assert!(!html.contains("<script"), "{html}");
+
+            let Html(html) = admin_alert(kind, "Saved", false);
+            assert!(!html.contains("data-load-action"), "{html}");
+        }
+        // An error leaves the page as it is, whatever the caller asked.
+        let Html(html) = admin_alert("error", "Failed", true);
+        assert!(!html.contains("data-load-action"), "{html}");
     }
 }

@@ -1,5 +1,6 @@
+use std::sync::Arc;
+
 use axum::{
-    body::{to_bytes, Body},
     extract::{Request, State},
     http::{header, HeaderValue},
     middleware::Next,
@@ -10,16 +11,47 @@ use rand::RngCore;
 
 use crate::api::state::AppState;
 
-/// Sentinel that templates use in `<script nonce="__CSP_NONCE__">`.
-/// The middleware substitutes the per-request nonce on the way out.
-/// Distinctive enough that legitimate HTML won't carry it, but easy
-/// to grep for in templates.
-const NONCE_PLACEHOLDER: &str = "__CSP_NONCE__";
+tokio::task_local! {
+    static CURRENT_NONCE: CspNonce;
+}
 
-/// Cap on response-body size we'll rewrite in-memory. HTML pages on
-/// this app top out in the low hundreds of KB; 4 MB is generous and
-/// also bounds memory under any pathological response.
-const MAX_REWRITE_BYTES: usize = 4 * 1024 * 1024;
+/// The script nonce of one request: the value its
+/// Content-Security-Policy header names and its `<script>` tags carry.
+///
+/// [`security_headers`] draws it before the handler runs, stores it as
+/// a request extension, and keeps it in a task-local for as long as the
+/// request is being served. The task-local is what lets
+/// `BaseContext::for_member` / `for_anon` pick it up without every
+/// handler that renders a page taking one more extractor.
+#[derive(Clone, Debug)]
+pub struct CspNonce(Arc<str>);
+
+impl CspNonce {
+    fn generate() -> Self {
+        // 24 random bytes → 32 base64 chars, well above the 128-bit minimum.
+        let mut bytes = [0u8; 24];
+        rand::rng().fill_bytes(&mut bytes);
+        Self(
+            base64::engine::general_purpose::STANDARD
+                .encode(bytes)
+                .into(),
+        )
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The nonce of the request being served on this task, or an empty
+    /// string outside one (a template rendered directly in a test, or
+    /// on a task spawned away from the request). Empty fails closed: no
+    /// policy ever names an empty nonce, so such a script cannot run.
+    pub fn current() -> String {
+        CURRENT_NONCE
+            .try_with(|nonce| nonce.as_str().to_owned())
+            .unwrap_or_default()
+    }
+}
 
 /// Adds baseline security response headers including a strict
 /// Content-Security-Policy with a per-request script nonce.
@@ -27,15 +59,25 @@ const MAX_REWRITE_BYTES: usize = 4 * 1024 * 1024;
 /// Why nonces and not 'unsafe-inline': removing 'unsafe-inline' from
 /// `script-src` is the single biggest XSS-mitigation lever in CSP.
 /// An injected `<script>` payload no longer executes because it
-/// can't carry a matching nonce. Inline scripts in our templates
-/// stamp the placeholder NONCE_PLACEHOLDER which this middleware
-/// replaces with a fresh per-request value AND echoes into the CSP
-/// header, so legit scripts keep working.
+/// can't carry a matching nonce.
+///
+/// The nonce reaches a page only through its rendering context
+/// ([`CspNonce`]); the response body is never rewritten. A body-wide
+/// substitution of a placeholder would hand the live nonce to any
+/// stored or injected text that spelled the placeholder, which is
+/// exactly the markup the policy exists to stop.
 ///
 /// `'strict-dynamic'` lets nonced scripts (HTMX, Alpine, our inline
 /// bootstrap) load further scripts transitively without each chained
 /// load needing its own nonce — important for Stripe.js, which
 /// dynamically injects more script tags.
+///
+/// The same trust would reach any `<script>` in markup htmx swaps in:
+/// htmx re-creates script elements it finds there, and a script made by
+/// a nonced one runs whatever nonce it carries, or none. So
+/// `static/js/actions.js` sets `htmx.config.allowScriptTags = false`,
+/// and fragments declare behaviour with data attributes instead of
+/// carrying scripts.
 ///
 /// Alpine.js: served via the CSP build (no `Function()` constructor),
 /// so we don't need `'unsafe-eval'`.
@@ -50,17 +92,13 @@ const MAX_REWRITE_BYTES: usize = 4 * 1024 * 1024;
 /// the redirect as well as to the form's own target.
 pub async fn security_headers(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    // Generate a fresh script-src nonce for this request. 24 random
-    // bytes → 32 base64 chars, well above the 128-bit minimum.
-    let mut bytes = [0u8; 24];
-    rand::rng().fill_bytes(&mut bytes);
-    let nonce = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let nonce = CspNonce::generate();
+    request.extensions_mut().insert(nonce.clone());
 
-    let response = next.run(request).await;
-    let mut response = rewrite_html_nonce(response, &nonce).await;
+    let mut response = CURRENT_NONCE.scope(nonce.clone(), next.run(request)).await;
     let headers = response.headers_mut();
 
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -73,6 +111,7 @@ pub async fn security_headers(
         HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
 
+    let nonce = nonce.as_str();
     let csp = format!(
         "default-src 'self'; \
          script-src 'self' 'nonce-{nonce}' 'strict-dynamic' https://js.stripe.com; \
@@ -99,46 +138,4 @@ pub async fn security_headers(
     }
 
     response
-}
-
-/// Substitute the per-request nonce into HTML responses. Other
-/// content types (JSON API, static assets, redirects, errors) pass
-/// through untouched.
-async fn rewrite_html_nonce(response: Response, nonce: &str) -> Response {
-    let is_html = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.starts_with("text/html"))
-        .unwrap_or(false);
-    if !is_html {
-        return response;
-    }
-
-    let (parts, body) = response.into_parts();
-    let bytes = match to_bytes(body, MAX_REWRITE_BYTES).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::error!("Failed to read HTML body for nonce rewrite: {}", e);
-            return Response::from_parts(parts, Body::empty());
-        }
-    };
-
-    // Fast-path: most responses don't carry the placeholder (e.g.
-    // partial HTMX fragments without scripts). `String::replace`
-    // does a single pass and returns the original buffer if there's
-    // nothing to replace.
-    let s = match std::str::from_utf8(&bytes) {
-        Ok(s) => s,
-        Err(_) => {
-            // Non-UTF8 HTML is theoretically possible but we don't
-            // produce it. Return as-is rather than mangling.
-            return Response::from_parts(parts, Body::from(bytes));
-        }
-    };
-    if !s.contains(NONCE_PLACEHOLDER) {
-        return Response::from_parts(parts, Body::from(bytes));
-    }
-    let replaced = s.replace(NONCE_PLACEHOLDER, nonce);
-    Response::from_parts(parts, Body::from(replaced))
 }

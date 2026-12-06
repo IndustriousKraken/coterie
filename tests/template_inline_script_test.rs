@@ -67,7 +67,11 @@ fn blank_spans(text: &str, open: &str, close: &str) -> String {
             .find(close)
             .map(|i| open.len() + i + close.len())
             .unwrap_or(after.len());
-        out.extend(after[..end].chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
+        out.extend(
+            after[..end]
+                .chars()
+                .map(|c| if c == '\n' { '\n' } else { ' ' }),
+        );
         rest = &after[end..];
     }
     out.push_str(rest);
@@ -192,22 +196,40 @@ fn no_template_uses_a_javascript_url() {
     }
 }
 
+/// How a `<script>` tag names its response's nonce: a page built on the
+/// base layout through its `BaseContext`, a standalone page through a
+/// field of its own. Both are filled from `CspNonce::current()`.
+const NONCE_ATTRIBUTES: &[&str] = &[
+    r#"nonce="{{ base.csp_nonce }}""#,
+    r#"nonce="{{ csp_nonce }}""#,
+];
+
+/// `(line, tag)` for every `<script` opening tag outside a comment.
+fn script_tags(text: &str) -> Vec<(usize, String)> {
+    let markup = blank_spans(text, "<!--", "-->");
+    let markup = blank_spans(&markup, "{#", "#}");
+    let mut found = Vec::new();
+    let mut offset = 0;
+    while let Some(start) = markup[offset..].find("<script").map(|i| offset + i) {
+        let end = markup[start..]
+            .find('>')
+            .map(|i| start + i)
+            .unwrap_or(markup.len());
+        let line = markup[..start].lines().count().max(1);
+        found.push((line, markup[start..end].replace('\n', " ")));
+        offset = end;
+    }
+    found
+}
+
 #[test]
 fn every_script_tag_in_a_template_carries_the_nonce() {
     let mut offenders = Vec::new();
     for (path, text) in templates() {
-        let markup = blank_spans(&text, "<!--", "-->");
-        let mut rest = markup.as_str();
-        let mut consumed = 0;
-        while let Some(start) = rest.find("<script") {
-            let tag_end = rest[start..].find('>').map(|i| start + i).unwrap_or(rest.len());
-            let tag = &rest[start..tag_end];
-            if !tag.contains(r#"nonce="__CSP_NONCE__""#) {
-                let line = markup[..consumed + start].lines().count().max(1);
-                offenders.push(format!("{path}:{line}  {}", tag.replace('\n', " ")));
+        for (line, tag) in script_tags(&text) {
+            if !NONCE_ATTRIBUTES.iter().any(|nonce| tag.contains(nonce)) {
+                offenders.push(format!("{path}:{line}  {tag}"));
             }
-            consumed += tag_end;
-            rest = &rest[tag_end..];
         }
     }
     assert!(
@@ -218,11 +240,63 @@ fn every_script_tag_in_a_template_carries_the_nonce() {
     );
 }
 
+/// A fragment is swapped into a page that was sent earlier, under that
+/// page's policy, and the nonce a fragment could render — its own
+/// response's — means nothing there. htmx is told not to run script tags
+/// in swapped markup at all (`allowScriptTags` in `actions.js`): if it
+/// did, `'strict-dynamic'` would run every one of them, injected ones
+/// included. Fragments declare behaviour with `data-load-action`.
+#[test]
+fn no_fragment_template_has_a_script_tag() {
+    let mut offenders = Vec::new();
+    for (path, text) in templates() {
+        let is_page = text.contains("<html") || text.contains("{% extends");
+        if is_page {
+            continue;
+        }
+        for (line, tag) in script_tags(&text) {
+            offenders.push(format!("{path}:{line}  {tag}"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a <script> in an htmx fragment is not run by the page it lands in — use \
+         data-load-action, handled in static/js/actions.js:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// The same holds for markup assembled in a handler with `format!`: it
+/// is always a fragment.
+#[test]
+fn no_hand_built_html_has_a_script_tag() {
+    let mut paths = Vec::new();
+    files_under(Path::new("src"), "rs", &mut paths);
+    assert!(paths.len() > 50, "sources not found — wrong working dir?");
+    let mut offenders = Vec::new();
+    for path in paths {
+        let text = std::fs::read_to_string(&path).expect("read source");
+        let production = text.split("#[cfg(test)]").next().unwrap_or_default();
+        for (index, line) in production.lines().enumerate() {
+            if !line.trim_start().starts_with("//") && line.contains("<script") {
+                offenders.push(format!("{}:{}  {}", path.display(), index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a <script> built in a handler is not run by the page it lands in — use \
+         data-load-action, handled in static/js/actions.js:\n{}",
+        offenders.join("\n")
+    );
+}
+
 #[test]
 fn the_shared_behaviour_script_is_loaded_by_every_page_that_needs_it() {
     let needs = [
         "data-confirm=",
         "data-action=",
+        "data-load-action=",
         "data-sync-value=",
         "data-checked-into=",
         "data-refresh=",
@@ -272,7 +346,24 @@ async fn the_behaviour_script_is_served_and_evaluates_nothing() {
     let script = body_string(resp).await;
     // Messages and selectors come from data attributes and are only ever
     // used as text or as selectors — never run or parsed as markup.
-    for forbidden in ["eval(", "new Function", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
-        assert!(!script.contains(forbidden), "actions.js must not use {forbidden}");
+    for forbidden in [
+        "eval(",
+        "new Function",
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+    ] {
+        assert!(
+            !script.contains(forbidden),
+            "actions.js must not use {forbidden}"
+        );
     }
+    // htmx re-creates the script tags of markup it swaps in, and
+    // 'strict-dynamic' runs a script made by a nonced one whatever nonce
+    // it carries. No fragment needs it, so it is switched off.
+    assert!(
+        script.contains("window.htmx.config.allowScriptTags = false;"),
+        "htmx must not run script tags found in swapped markup"
+    );
 }

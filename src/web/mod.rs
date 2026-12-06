@@ -82,7 +82,7 @@ pub fn create_web_routes(state: AppState) -> Router {
         // side before the merge never reaches the other side's routes.
         // Without this every HTML page (login, the whole portal) went
         // out with no Content-Security-Policy, X-Frame-Options, nosniff
-        // or HSTS, and with the nonce placeholder left unsubstituted.
+        // or HSTS, and with no nonce for its scripts to carry.
         .layer(axum::middleware::from_fn_with_state(
             state,
             crate::api::middleware::security_headers::security_headers,

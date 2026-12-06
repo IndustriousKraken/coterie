@@ -139,7 +139,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script nonce="__CSP_NONCE__">
+<script nonce="{{ base.csp_nonce }}">
     // Auto-refresh dashboard data every 30 seconds
     setInterval(() => {
         htmx.trigger('#upcoming-events', 'load');

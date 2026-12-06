@@ -12,23 +12,23 @@
          with CDN traffic. The version pin lives in the filename
          convention — keep it in lock-step with whatever's in
          static/js/ when upgrading. -->
-    <script nonce="__CSP_NONCE__" src="/static/js/htmx.min.js"></script>
-    <script nonce="__CSP_NONCE__" src="/static/js/htmx-json-enc.js"></script>
+    <script nonce="fixture-nonce" src="/static/js/htmx.min.js"></script>
+    <script nonce="fixture-nonce" src="/static/js/htmx-json-enc.js"></script>
 
     <!-- Alpine.js CSP build (no `Function()` so works without 'unsafe-eval'). -->
-    <script nonce="__CSP_NONCE__" defer src="/static/js/alpine.min.js"></script>
+    <script nonce="fixture-nonce" defer src="/static/js/alpine.min.js"></script>
 
     <!-- data-confirm / data-action / data-sync-* behaviours. Inline
          handler attributes (onclick=, onsubmit=) and hx-on:* cannot run
          under the CSP, so templates declare these instead. -->
-    <script nonce="__CSP_NONCE__" defer src="/static/js/actions.js"></script>
+    <script nonce="fixture-nonce" defer src="/static/js/actions.js"></script>
 
     <!-- Alpine components. The CSP build forbids inline expressions
          (object literals, assignments, comparisons) in x-data/@click/etc.,
          so every component is registered here and templates reference only
          property getters and no-arg methods. Runs during parse, before the
          deferred Alpine boots, so the alpine:init listener is in place. -->
-    <script nonce="__CSP_NONCE__">
+    <script nonce="fixture-nonce">
         document.addEventListener('alpine:init', () => {
             Alpine.data('dropdown', () => ({
                 open: false,
@@ -478,7 +478,7 @@
     <div class="htmx-indicator fixed top-0 left-0 right-0 h-1 bg-blue-600"></div>
     
     <!-- Global scripts -->
-    <script nonce="__CSP_NONCE__">
+    <script nonce="fixture-nonce">
         // HTMX configuration
         document.body.addEventListener('htmx:configRequest', (event) => {
             event.detail.headers['X-Requested-With'] = 'XMLHttpRequest';

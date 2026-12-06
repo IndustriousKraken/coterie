@@ -12,7 +12,10 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 
-use crate::api::middleware::auth::{CurrentUser, SessionInfo};
+use crate::api::middleware::{
+    auth::{CurrentUser, SessionInfo},
+    security_headers::CspNonce,
+};
 use crate::auth::CsrfService;
 
 /// Context every page that extends `layouts/base.html` carries.
@@ -32,6 +35,10 @@ pub struct BaseContext {
     pub current_user: Option<UserInfo>,
     pub is_admin: bool,
     pub csrf_token: String,
+    /// The script nonce of the request being answered; every `<script>`
+    /// tag in the layout and its pages renders it. Empty when the
+    /// context is built outside a request — see [`CspNonce::current`].
+    pub csp_nonce: String,
     /// The running version string (e.g. `"v1.2.3 (abc1234)"` or
     /// `"0.1.0-dev (abc1234)"`), rendered in the footer's "about this
     /// version" line on every portal page. See [`crate::version`].
@@ -99,6 +106,7 @@ impl BaseContext {
             }),
             is_admin,
             csrf_token,
+            csp_nonce: CspNonce::current(),
             version: crate::version::current(),
             release_url: crate::version::release_tag().map(crate::version::release_url),
             update_banner,
@@ -114,6 +122,7 @@ impl BaseContext {
     /// out-of-band (password reset link).
     pub fn for_anon() -> Self {
         Self {
+            csp_nonce: CspNonce::current(),
             version: crate::version::current(),
             release_url: crate::version::release_tag().map(crate::version::release_url),
             ..Self::default()

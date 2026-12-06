@@ -343,7 +343,7 @@
 {% if form.recurrence_kind() != "none" %}
 {# The recurrence component always starts on "none"; put it back on the
    kind this submission asked for so the series fields below reappear. #}
-<script nonce="__CSP_NONCE__">
+<script nonce="{{ base.csp_nonce }}">
 document.addEventListener('alpine:initialized', function() {
     const repeat = document.querySelector('[data-repeat-kind]');
     Alpine.$data(repeat).kind = repeat.dataset.repeatKind;
