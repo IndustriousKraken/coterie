@@ -30,9 +30,49 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 ### Added
 
+### Changed
+
+### Fixed
+
+## [v1.0.27] — 2026-12-06
+
+This release follows a full security review of the application and its deployment tooling. The Security entries say what now happens; the detail behind them will be published as advisories once instances have had time to update. **Read "Changed" before updating** — several defaults are stricter.
+
+### Security
+
+- **Sign-in and two-factor.** Enrolling in two-factor authentication asks for the account password and is refused on an account that is already enrolled. A one-time code is accepted once. Second-factor and step-up prompts are limited per account as well as per address. Changing two-factor settings, or changing or resetting a password, ends the member's other sessions and pending sign-ins; a new password-reset link retires earlier ones. The sign-in handlers accept requests only from the instance's own origin (the JSON API also accepts the configured CORS origins).
+- **Signup and guest registration.** `POST /public/signup` answers the same way whether or not the address already has an account, and a guest's registration for an event or class takes effect only after they confirm it from an emailed link. Usernames follow one rule everywhere they are created.
+- **Payments.** A session of a class sold by pass can only be joined through the pass. A saved-card dues payment extends membership by the type that was paid for. Late failure and expiry events leave a settled payment alone. The renewal runner no longer charges a Suspended or Pending member; it cancels the scheduled renewal and records that in the audit log. Public donations are always recorded against a public donor. Checkout, card-setup and saved-card endpoints are rate limited, and IPv6 clients are limited by /64.
+- **Integrations.** A stored UniFi or SMTP password is only ever sent to the destination it was saved for. The UniFi client verifies TLS, requires `https` and follows no redirects. Discord posts cannot mention anyone. Alerts about rejected webhook signatures are throttled and the endpoint limits repeated failures per address.
+- **Browser protections.** The security headers are sent on every route, including the portal. Scripts run only with a per-request nonce, fragments loaded by HTMX carry no scripts, forms may only post to the instance and Stripe Checkout, and no third-party script host is allowed. Authenticated pages are sent `Cache-Control: no-store`.
+- **Admin and uploads.** The general settings page saves only its own keys, with types checked and a 30-day floor on audit retention. Non-public uploaded images need a member in good standing, and the large upload buffer applies only to upload routes (and, on admin upload routes, only for admins).
+- **Logging.** The request log records the path without the query string, the default level is `info`, and email mode `log` records only the envelope unless debug logging is on.
+- **Calendar feed.** Members-only events in the public iCal feed carry a derived identifier and no creation or modification times.
+- **Deployment.** The install tree is owned by root and the service account owns only its data directory. Release tarballs carry a signed build-provenance attestation, which the install and update scripts verify when a recent `gh` is present. The `seed` binary is no longer shipped and is removed on update. `restore.sh` refuses an archive containing anything other than files and directories. The Tailwind binary used at build time is pinned by checksum.
+- **Dependencies.** Updates `sqlx` to 0.9 and `rusqlite` to 0.43 (bundled SQLite 3.54.1, RUSTSEC-2026-0459) and `utoipa-swagger-ui` to 10 (`zip` 9.9, six advisories). The remaining advisories all sit under `async-stripe` 0.39 and are waived in CI with their reasoning; one of them depends on the host, see the emSign entry under Added.
+
+### Added
+
 - `coterie-provision install` and `update` now end with a warning when the server's certificate store trusts an emSign root, and print the commands that remove it. Private keys for emSign intermediate certificates are public, and the TLS library behind Coterie's Stripe client (rustls-webpki 0.101, through `async-stripe`) cannot reject them (RUSTSEC-2026-0382), so on a server that still trusts those roots, someone able to intercept its traffic to Stripe could impersonate Stripe. Debian 13 trusts them today. The tool changes nothing itself, because the certificate store is system-wide. On Debian and Ubuntu: `sudo sed -i 's|^mozilla/emSign|!mozilla/emSign|' /etc/ca-certificates.conf && sudo update-ca-certificates && sudo systemctl restart coterie`.
+- A notifications settings page (`/portal/admin/settings/notifications`) with a switch per notification kind and channel, a choice of who receives admin email, and several notifications that were previously never sent.
+- A failed or unfinished admin event or announcement submission is kept as an incomplete draft, listed above both admin lists, instead of being lost.
+- Open submissions carry a Withdraw action on the My Submissions list.
 
 ### Changed
+
+- **The server refuses to start on an example `session_secret`.** If `COTERIE__AUTH__SESSION_SECRET` is still one of the values from `.env.example` or the deploy guides, set a real one (`openssl rand -hex 32`) before updating; the update's health check rolls back otherwise. A secret shorter than 32 bytes logs a warning. Note that changing the secret invalidates stored integration credentials and two-factor seeds, which then need re-entering.
+- **UniFi: TLS is verified and `http://` controllers are refused.** A controller with a self-signed certificate stops working until "Accept invalid certificates" is turned on in the UniFi settings.
+- **Signup API.** `POST /public/signup` returns 201 with the same body for a new and for an already-registered address, and the body no longer contains `member_id`. A registered address is emailed a notice instead. A taken username is still a 409. Front ends must not read `member_id` or tell the visitor an account was created; "check your email" is the accurate message.
+- **Guest registration API.** `POST /public/events/:id/register` and `POST /public/series/:id/enroll` now send a confirmation email and reserve nothing until the guest follows the link (`/register/confirm`). At most five such emails go to one address per hour.
+- **Usernames** may contain only letters, digits, `.`, `_` and `-`. Existing accounts are untouched; sign-in with something shaped like an email address looks the account up by email first.
+- **Logging.** Without `RUST_LOG` the level is now `info`. To see whole email bodies in email mode `log`, set `RUST_LOG=coterie=debug`.
+- **Install layout.** `/opt/coterie` becomes root-owned on update; the service account keeps `/var/lib/coterie`. Anything you run as the service account that writes into the install tree needs moving.
+- **Update output.** `update.sh` prints a notice when it could verify only the checksum (no `gh`, or one older than 2.49), and `coterie-provision` ends by listing anything on the host it expects and did not find. Neither stops the update. `COTERIE_ALLOW_UNATTESTED=1` installs a release cut before attestations existed.
+- **Calendar subscribers** may see members-only events once as new entries, because their identifiers changed.
+- **Stripe webhook.** `checkout.session.async_payment_succeeded` and `checkout.session.async_payment_failed` are handled; `docs/deploy/STRIPE-SETUP.md` lists them. Existing endpoints need no change while Checkout is card-only.
+- Login lockout after repeated failures is intended behaviour and is now documented, with its budgets and the recovery steps, in `docs/deploy/OPS.md`.
+- A refused full-page form (types, finance, member fields, events, announcements) comes back as the whole page with the error and everything that was typed, instead of a bare fragment. An upload over the 12 MB limit gets a readable 413 page.
+- Building from source needs Rust 1.94 or newer.
 
 ### Fixed
 
@@ -40,6 +80,14 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 - The sign-in, two-factor and first-run setup forms now show the server's reason for a refusal ("Invalid username or password", "Your account is awaiting admin approval.") in the form. They showed a generic "An error occurred" notice for every refusal.
 - A signup that has not finished is told at sign-in what it is waiting on. In pay-at-signup mode an unverified account is pointed to its verification email and an unpaid one back to the join form; both were told "awaiting admin approval".
 - Dues reminders are no longer sent to members on a Stripe-managed subscription. Coterie holds no saved card for them, so the reminder told them their card on file was no longer valid.
+- An uploaded image is fully written to disk before it is reported saved; a failed write is now reported.
+- The Docker image builds again and includes its static assets.
+
+## [v1.0.26] — 2026-12-05
+
+### Security
+
+- Fulfils a Stripe Checkout only once the session reports it paid. Coterie credited dues, event seats and class passes on `checkout.session.completed` alone; with a delayed-notification payment method enabled on the Stripe account (ACH Direct Debit, SEPA, bank transfer) that event arrives days before the money does, and a debit that later failed left the benefit in place. Checkout sessions are now created for cards only, as saved-card setup already was, a completed-but-unpaid session grants nothing, and the two settlement events (`checkout.session.async_payment_succeeded` / `async_payment_failed`) are handled. Instances whose Stripe account accepts only cards were not affected.
 
 ## [v1.0.24] — 2026-08-20
 
