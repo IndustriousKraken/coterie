@@ -9,6 +9,7 @@ pub mod expense_account_service;
 pub mod expense_category_service;
 pub mod expense_service;
 pub mod form_draft_service;
+pub mod guest_registration_service;
 pub mod member_field_service;
 pub mod member_service;
 pub mod membership_type_service;
@@ -38,6 +39,7 @@ use expense_account_service::ExpenseAccountService;
 use expense_category_service::ExpenseCategoryService;
 use expense_service::ExpenseService;
 use form_draft_service::FormDraftService;
+use guest_registration_service::GuestRegistrationService;
 use member_field_service::MemberFieldService;
 use member_service::MemberService;
 use membership_type_service::MembershipTypeService;
@@ -88,6 +90,7 @@ pub struct ServiceContext {
     pub event_admin_service: Arc<EventAdminService>,
     pub event_registration_service: Arc<EventRegistrationService>,
     pub series_enrollment_service: Arc<SeriesEnrollmentService>,
+    pub guest_registration_service: Arc<GuestRegistrationService>,
     pub announcement_admin_service: Arc<AnnouncementAdminService>,
     pub payment_admin_service: Arc<PaymentAdminService>,
     /// Hot-swappable Stripe wiring (client + inbound webhook dispatcher),
@@ -255,6 +258,18 @@ impl ServiceContext {
             series_enrollment_repo.clone(),
             payment_repo.clone(),
             stripe_handle.clone(),
+            base_url.clone(),
+        ));
+
+        let guest_registration_service = Arc::new(GuestRegistrationService::new(
+            Arc::new(SqlitePendingRegistrationRepository::new(db_pool.clone())),
+            event_repo.clone(),
+            event_series_repo.clone(),
+            event_registration_service.clone(),
+            series_enrollment_service.clone(),
+            email_sender.clone(),
+            settings_service.clone(),
+            integration_manager.clone(),
             base_url,
         ));
 
@@ -347,6 +362,7 @@ impl ServiceContext {
             event_admin_service,
             event_registration_service,
             series_enrollment_service,
+            guest_registration_service,
             announcement_admin_service,
             payment_admin_service,
             stripe_handle,

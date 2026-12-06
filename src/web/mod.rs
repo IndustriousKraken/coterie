@@ -40,8 +40,9 @@ pub fn create_web_routes(state: AppState) -> Router {
         .route("/verify", get(templates::verify::verify_handler))
         // Coterie-hosted public event registration page. Anonymous: the
         // shareable URL an organizer pastes into Discord or a newsletter.
-        // The money endpoint it posts to lives on the API surface at
-        // POST /public/events/:id/register.
+        // The endpoint it posts to lives on the API surface at
+        // POST /public/events/:id/register, and answers by emailing a
+        // link to /register/confirm below.
         .route(
             "/events/:id/register",
             get(templates::event_register::event_register_page),
@@ -52,6 +53,15 @@ pub fn create_web_routes(state: AppState) -> Router {
         .route(
             "/classes/:id/register",
             get(templates::class_register::class_register_page),
+        )
+        // Where the link in a guest registration's confirmation email
+        // lands, for events and classes alike. Anonymous: the emailed
+        // token is the authorization. GET shows what is being confirmed
+        // and changes nothing; POST claims the seat.
+        .route(
+            "/register/confirm",
+            get(templates::register_confirm::register_confirm_page)
+                .post(templates::register_confirm::register_confirm_handler),
         )
         // Password reset flow
         .route(

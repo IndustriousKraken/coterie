@@ -11,6 +11,7 @@ pub mod member_field_repository;
 pub mod member_repository;
 pub mod membership_type_repository;
 pub mod payment_repository;
+pub mod pending_registration_repository;
 pub mod processed_events_repository;
 pub mod saved_card_repository;
 pub mod scheduled_payment_repository;
@@ -35,6 +36,9 @@ pub use member_repository::{
 };
 pub use membership_type_repository::{MembershipTypeRepository, SqliteMembershipTypeRepository};
 pub use payment_repository::{MonthlyRevenue, PaymentRepository, SqlitePaymentRepository};
+pub use pending_registration_repository::{
+    NewPendingRegistration, PendingRegistrationRepository, SqlitePendingRegistrationRepository,
+};
 pub use processed_events_repository::{ProcessedEventsRepository, SqliteProcessedEventsRepository};
 pub use saved_card_repository::{SavedCardRepository, SqliteSavedCardRepository};
 pub use scheduled_payment_repository::{

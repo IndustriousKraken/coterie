@@ -1,6 +1,12 @@
 //! Public event registration (guests) and class enrollment — the two
-//! unauthenticated, money-moving registration endpoints. Both keep the
-//! same fixed protection order documented on [`register_for_event`].
+//! unauthenticated registration endpoints. Both keep the same fixed
+//! protection order documented on [`register_for_event`].
+//!
+//! Neither claims a seat or reaches Stripe. They take a request, mail
+//! the address a confirmation link, and answer the same for every
+//! address; the seat is claimed from the page that link opens (see
+//! `service::guest_registration_service` and
+//! `web::templates::register_confirm`).
 
 use std::sync::Arc;
 
@@ -20,8 +26,8 @@ use crate::{
     error::{AppError, Result},
     repository::{EventRepository, EventSeriesRepository},
     service::{
-        event_registration_service::{EventRegistrationService, RegistrationOutcome},
-        series_enrollment_service::SeriesEnrollmentService,
+        guest_registration_service::{GuestRegistrationService, RegistrationSubject},
+        series_enrollment_service::load_enrollable,
     },
 };
 
@@ -39,26 +45,27 @@ pub struct PublicEventRegisterRequest {
     pub captcha_token: Option<String>,
 }
 
+/// The one answer to a well-formed registration request. It is the same
+/// whether the address is new, already registered, or has already paid,
+/// and whether or not a message was actually sent.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PublicEventRegisterResponse {
-    /// Stripe-hosted Checkout URL when the event has a guest price —
-    /// redirect the guest here. `null` for a free registration, whose
-    /// seat is already confirmed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checkout_url: Option<String>,
-    /// `"registered"` when the seat is confirmed (free event, or an
-    /// already-paid guest), `"checkout"` when payment is still owed.
+    /// Always `"check_email"`: a confirmation link has been requested
+    /// for the address. Nothing is registered and no seat is held until
+    /// the guest opens that link and confirms. There is no
+    /// `checkout_url` — a paid registration reaches Stripe Checkout from
+    /// the confirmation page, not from here.
     pub status: &'static str,
     pub message: String,
 }
 
-/// `POST /public/events/:id/register` — an anonymous visitor registers
-/// for a publicly-registerable event.
+/// `POST /public/events/:id/register` — an anonymous visitor asks to
+/// register for a publicly-registerable event.
 ///
-/// This is an unauthenticated, money-moving, publicly-reachable endpoint
-/// — the same shape as `/public/signup` and `/public/donate`, which are
-/// exactly the endpoints card-testing abuse hit. The protections are
-/// therefore in a fixed order and are not optional:
+/// This is an unauthenticated, publicly-reachable endpoint that causes
+/// email to be sent — the same shape as `/public/signup` and
+/// `/public/donate`, which are exactly the endpoints scripted abuse hit.
+/// The protections are therefore in a fixed order and are not optional:
 ///
 ///   1. CORS allowlist (the router's global layer),
 ///   2. the per-IP `money_limiter` — BEFORE the provider, so a bursting
@@ -66,10 +73,12 @@ pub struct PublicEventRegisterResponse {
 ///   3. bot-challenge verification, fail-closed,
 ///   4. the registerability check (404, never 403 — a 403 on a
 ///      members-only id would confirm the event exists),
-///   5. then, and only then, a seat and a charge.
+///   5. then, and only then, a pending registration and a confirmation
+///      email, capped per address.
 ///
-/// Nothing before step 5 writes state, so a rate-limited or
-/// challenge-failed request claims no seat and creates no payment row.
+/// Nothing before step 5 writes state, and step 5 claims no seat and
+/// creates no payment row: that happens when the emailed link is
+/// confirmed.
 ///
 /// Accepts JSON (the marketing site's `fetch`) or form-urlencoded (the
 /// Coterie-hosted page's plain `<form>`, which works with no JavaScript);
@@ -80,15 +89,23 @@ pub struct PublicEventRegisterResponse {
     tag = "public",
     request_body = PublicEventRegisterRequest,
     responses(
-        (status = 200, description = "Seat held; redirect the guest to `checkout_url`, or the \
-            seat is confirmed for a free event", body = PublicEventRegisterResponse),
-        (status = 400, description = "Invalid name or email, or the event is full"),
+        (status = 200, description = "Request accepted: a confirmation link is emailed to the \
+            address (at most 5 per address per hour). The answer is identical whether the \
+            address is new, already registered or already paid, so it reveals nothing about \
+            who is attending. No seat is held and no `checkout_url` is returned; the guest \
+            opens the link, presses Confirm, and is then registered (free event) or sent to \
+            Stripe Checkout (paid event). Links expire after 60 minutes. A form-encoded \
+            post gets a redirect back to the hosted registration page instead of \
+            JSON", body = PublicEventRegisterResponse),
+        (status = 400, description = "Invalid name or email, or the event is a session of a \
+            class sold by pass"),
         (status = 403, description = "Bot-challenge verification failed (fail-closed)"),
         (status = 415, description = "Body is neither `application/json` nor form-encoded"),
         (status = 404, description = "No publicly registerable event with this id — the same \
             response a members-only event and a nonexistent id both get"),
         (status = 429, description = "Rate limited (per-IP money limiter)"),
-        (status = 503, description = "Payment processing not configured"),
+        (status = 503, description = "The event has a guest price and payment processing is \
+            not configured"),
     ),
 )]
 pub async fn register_for_event(
@@ -96,7 +113,7 @@ pub async fn register_for_event(
     State(money_limiter): State<MoneyLimiter>,
     State(bot_challenge_verifier): State<Arc<dyn BotChallengeVerifier>>,
     State(event_repo): State<Arc<dyn EventRepository>>,
-    State(registration_service): State<Arc<EventRegistrationService>>,
+    State(guest_registration): State<Arc<GuestRegistrationService>>,
     axum::extract::Path(event_id): axum::extract::Path<Uuid>,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -116,8 +133,7 @@ pub async fn register_for_event(
 
     // Fail closed: when the org has configured a provider, every request
     // must carry a token the provider verifies. A free registration gets
-    // no relaxation — with no card in front of it, this and the limiter
-    // are the only controls it has.
+    // no relaxation.
     if bot_challenge_verifier
         .verify(
             "public/events/register",
@@ -138,75 +154,57 @@ pub async fn register_for_event(
         .filter(|e| e.publicly_registerable())
         .ok_or_else(|| AppError::NotFound("Event not found".to_string()))?;
 
-    let outcome = registration_service
-        .register_guest(&event, &request.name, &request.email)
+    let subject = RegistrationSubject::Event(event);
+    guest_registration
+        .request(&subject, &request.name, &request.email)
         .await?;
 
-    let (checkout_url, status, message) = match outcome {
-        RegistrationOutcome::Checkout { url } => (
-            Some(url),
-            "checkout",
-            "Complete your payment to confirm your seat.".to_string(),
-        ),
-        RegistrationOutcome::Registered => (
-            None,
-            "registered",
-            "You're registered — check your email for the details.".to_string(),
-        ),
-    };
-
-    if wants_html {
-        // A browser posted a form, so answer with navigation rather than
-        // JSON: Stripe for a paid seat, back to the page for a free one
-        // (where the confirmed state is read from the database).
-        let location = checkout_url.unwrap_or_else(|| {
-            format!(
-                "{}/events/{}/register?registered=1",
-                settings.server.base_url.trim_end_matches('/'),
-                event.id,
-            )
-        });
-        return Ok(axum::response::Redirect::to(&location).into_response());
-    }
-
-    Ok(Json(PublicEventRegisterResponse {
-        checkout_url,
-        status,
-        message,
-    })
-    .into_response())
+    Ok(check_email(
+        wants_html,
+        &settings,
+        &subject,
+        "Check your email for a link to confirm your registration. Your seat is not held \
+         until you confirm.",
+    ))
 }
 
-/// `POST /public/series/:id/enroll` — an anonymous visitor buys a pass to
-/// a publicly-enrollable class.
+/// `POST /public/series/:id/enroll` — an anonymous visitor asks for a
+/// pass to a publicly-enrollable class.
 ///
 /// The class-scope sibling of [`register_for_event`], with the identical
-/// protection order and for the identical reasons — this is an
-/// unauthenticated, money-moving, publicly-reachable endpoint:
+/// protection order and for the identical reasons:
 ///
 ///   1. CORS allowlist (the router's global layer),
 ///   2. the per-IP `money_limiter` — BEFORE the provider, so a bursting
 ///      IP can't burn the org's Turnstile quota,
 ///   3. bot-challenge verification, fail-closed,
 ///   4. the enrollability check (404, never 403),
-///   5. then, and only then, a place and a charge.
+///   5. then, and only then, a pending enrollment and a confirmation
+///      email, capped per address.
 ///
-/// Nothing before step 5 writes state, so a rate-limited or
-/// challenge-failed request claims no place and creates no payment row.
+/// Nothing before step 5 writes state, and step 5 claims no place and
+/// creates no payment row.
 #[utoipa::path(
     post,
     path = "/public/series/{id}/enroll",
     tag = "public",
     request_body = PublicEventRegisterRequest,
     responses(
-        (status = 200, description = "Place held; redirect the guest to `checkout_url`, or the \
-            enrollment is confirmed for a free class", body = PublicEventRegisterResponse),
-        (status = 400, description = "Invalid name or email, or the class is full"),
+        (status = 200, description = "Request accepted: a confirmation link is emailed to the \
+            address (at most 5 per address per hour). The answer is identical whether the \
+            address is new, already enrolled or already paid. No place is held and no \
+            `checkout_url` is returned; the guest opens the link, presses Confirm, and is \
+            then enrolled (free class) or sent to Stripe Checkout (paid class). Links expire \
+            after 60 minutes. A form-encoded post gets a redirect back to the hosted class \
+            page instead of JSON", body = PublicEventRegisterResponse),
+        (status = 400, description = "Invalid name or email, or every session of the class has \
+            already started"),
         (status = 403, description = "Bot-challenge verification failed (fail-closed)"),
         (status = 415, description = "Body is neither `application/json` nor form-encoded"),
         (status = 404, description = "No publicly enrollable class with this id"),
         (status = 429, description = "Rate limited (per-IP money limiter)"),
-        (status = 503, description = "Payment processing not configured"),
+        (status = 503, description = "The class has a guest price and payment processing is \
+            not configured"),
     ),
 )]
 #[allow(clippy::too_many_arguments)]
@@ -216,7 +214,7 @@ pub async fn enroll_in_class(
     State(bot_challenge_verifier): State<Arc<dyn BotChallengeVerifier>>,
     State(event_repo): State<Arc<dyn EventRepository>>,
     State(series_repo): State<Arc<dyn EventSeriesRepository>>,
-    State(enrollment_service): State<Arc<SeriesEnrollmentService>>,
+    State(guest_registration): State<Arc<GuestRegistrationService>>,
     axum::extract::Path(series_id): axum::extract::Path<Uuid>,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -246,56 +244,49 @@ pub async fn enroll_in_class(
 
     // 404, not 403: a members-only class id and a nonexistent one must be
     // indistinguishable. One home for the rule, shared with the page.
-    let (series, occurrences) = crate::web::templates::class_register::load_enrollable(
-        &*event_repo,
-        &*series_repo,
-        series_id,
-    )
-    .await
-    .ok_or_else(|| AppError::NotFound("Class not found".to_string()))?;
+    let (series, occurrences) = load_enrollable(&*event_repo, &*series_repo, series_id)
+        .await
+        .ok_or_else(|| AppError::NotFound("Class not found".to_string()))?;
 
-    let title = occurrences
-        .first()
-        .map(|e| e.title.clone())
-        .unwrap_or_else(|| "Class".to_string());
-
-    let outcome = enrollment_service
-        .enroll_guest(&series, &title, &request.name, &request.email)
+    let subject = RegistrationSubject::Class {
+        series,
+        occurrences,
+    };
+    guest_registration
+        .request(&subject, &request.name, &request.email)
         .await?;
 
-    let (checkout_url, status, message) = match outcome {
-        RegistrationOutcome::Checkout { url } => (
-            Some(url),
-            "checkout",
-            "Complete your payment to confirm your place.".to_string(),
-        ),
-        RegistrationOutcome::Registered => (
-            None,
-            "registered",
-            "You're enrolled — check your email for the details.".to_string(),
-        ),
-    };
+    Ok(check_email(
+        wants_html,
+        &settings,
+        &subject,
+        "Check your email for a link to confirm your enrollment. Your place is not held \
+         until you confirm.",
+    ))
+}
 
+/// The uniform answer. A browser that posted a form is sent back to the
+/// page it came from, which shows the same message; a JSON caller gets
+/// it as JSON.
+fn check_email(
+    wants_html: bool,
+    settings: &Settings,
+    subject: &RegistrationSubject,
+    message: &str,
+) -> Response {
     if wants_html {
-        // A browser posted a form, so answer with navigation rather than
-        // JSON: Stripe for a paid place, back to the page for a free one
-        // (where the confirmed state is read from the database).
-        let location = checkout_url.unwrap_or_else(|| {
-            format!(
-                "{}/classes/{}/register?registered=1",
-                settings.server.base_url.trim_end_matches('/'),
-                series.id,
-            )
-        });
-        return Ok(axum::response::Redirect::to(&location).into_response());
+        let location = format!(
+            "{}{}?check_email=1",
+            settings.server.base_url.trim_end_matches('/'),
+            subject.register_path(),
+        );
+        return axum::response::Redirect::to(&location).into_response();
     }
-
-    Ok(Json(PublicEventRegisterResponse {
-        checkout_url,
-        status,
-        message,
+    Json(PublicEventRegisterResponse {
+        status: "check_email",
+        message: message.to_string(),
     })
-    .into_response())
+    .into_response()
 }
 
 /// The request's media type, without parameters (`; charset=...`).

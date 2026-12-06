@@ -64,19 +64,28 @@ use crate::{
 ///   the CORS allowed-origins list and rate-limited; that's the
 ///   security model for these endpoints.
 ///
-/// * **`POST /public/events/:id/register`** — public paid-event
-///   registration. The caller is an anonymous visitor (from the
+/// * **`POST /public/events/:id/register`** — public event
+///   registration request. The caller is an anonymous visitor (from the
 ///   marketing site or Coterie's own hosted registration page) with no
 ///   `session` cookie, so there is no session id to bind a token to.
 ///   Gated by the CORS allowlist + the per-IP `money_limiter` + the bot
 ///   challenge, in that order, and it only ever serves `Public`
-///   events that have guest registration enabled.
+///   events that have guest registration enabled. It claims nothing:
+///   all it does is mail the address a confirmation link, capped per
+///   address.
 ///
-/// * **`POST /public/series/:id/enroll`** — public paid-class
-///   enrollment. Same session-less anonymous caller as the event
+/// * **`POST /public/series/:id/enroll`** — public class enrollment
+///   request. Same session-less anonymous caller as the event
 ///   endpoint above, gated the same way and further constrained to
 ///   series whose occurrences are `Public` and whose guest enrollment
 ///   is enabled.
+///
+/// * **`POST /register/confirm`** — confirms a guest registration from
+///   the link mailed by the two endpoints above. Anonymous: a guest has
+///   no account, so no session exists to bind a CSRF token to. The
+///   authorization is the single-use, 60-minute token in the form body,
+///   which only the holder of the mailed address has; a cross-site
+///   request cannot supply it. Behind the per-IP `money_limiter`.
 ///
 /// * **`POST /login`** — the browser portal login form
 ///   (`templates/auth/login.html`) posts here; no `session` cookie
@@ -127,16 +136,20 @@ const CSRF_EXEMPT_PATHS: &[(&str, &str)] = &[
     ("POST", "/api/payments/webhook/stripe"),
     ("POST", "/public/signup"),
     ("POST", "/public/donate"),
-    // Public paid-event registration. The caller is an anonymous
+    // Public event registration request. The caller is an anonymous
     // visitor with no `session` cookie, so there is no session id to
     // bind a CSRF token to. Gated by the CORS allowlist, then the
     // per-IP `money_limiter`, then the bot challenge — in that order —
     // and further constrained to `Public`-visibility events that have
     // guest registration enabled.
     ("POST", "/public/events/:id/register"),
-    // Public class enrollment — same session-less caller, same
+    // Public class enrollment request — same session-less caller, same
     // protections in the same order, at series scope.
     ("POST", "/public/series/:id/enroll"),
+    // Guest registration confirmation. Anonymous (a guest has no
+    // session); the single-use emailed token in the body is the
+    // authorization, and a cross-site request cannot know it.
+    ("POST", "/register/confirm"),
     // Browser portal web-auth forms: the caller has no `session`
     // cookie yet (these endpoints exist to authenticate or first-
     // provision them), so there is no session id to bind a CSRF token
@@ -734,6 +747,9 @@ mod path_match_tests {
         // Static entries still match exactly, and only for their method.
         assert!(is_exempt(&post, "/public/donate"));
         assert!(!is_exempt(&post, "/public/donate/extra"));
+        assert!(is_exempt(&post, "/register/confirm"));
+        assert!(!is_exempt(&post, "/register/confirm/extra"));
+        assert!(!is_exempt(&post, "/register"));
         assert!(!is_exempt(&Method::DELETE, "/public/donate"));
     }
 }

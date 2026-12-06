@@ -222,6 +222,29 @@ pub struct EventRegistrationText<'a> {
     pub receipt_id: &'a str,
 }
 
+/// Asks the holder of an address to confirm a guest registration made
+/// in its name. Deliberately carries nothing the requester typed (no
+/// name): the address is unverified, and the text would be a stranger's.
+#[derive(Template)]
+#[template(path = "emails/registration_confirm.html")]
+pub struct RegistrationConfirmHtml<'a> {
+    pub org_name: &'a str,
+    pub event_title: &'a str,
+    pub event_when: &'a str,
+    pub confirm_url: &'a str,
+    pub expires_minutes: i64,
+}
+
+#[derive(Template)]
+#[template(path = "emails/registration_confirm.txt")]
+pub struct RegistrationConfirmText<'a> {
+    pub org_name: &'a str,
+    pub event_title: &'a str,
+    pub event_when: &'a str,
+    pub confirm_url: &'a str,
+    pub expires_minutes: i64,
+}
+
 #[derive(Template)]
 #[template(path = "emails/admin_alert.html")]
 pub struct AdminAlertHtml<'a> {
