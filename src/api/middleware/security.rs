@@ -36,6 +36,7 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use futures_util::StreamExt;
+use uuid::Uuid;
 
 use crate::{
     api::{middleware::auth::SessionInfo, state::AppState},
@@ -63,19 +64,28 @@ use crate::{
 ///   the CORS allowed-origins list and rate-limited; that's the
 ///   security model for these endpoints.
 ///
-/// * **`POST /public/events/:id/register`** — public paid-event
-///   registration. The caller is an anonymous visitor (from the
+/// * **`POST /public/events/:id/register`** — public event
+///   registration request. The caller is an anonymous visitor (from the
 ///   marketing site or Coterie's own hosted registration page) with no
 ///   `session` cookie, so there is no session id to bind a token to.
 ///   Gated by the CORS allowlist + the per-IP `money_limiter` + the bot
 ///   challenge, in that order, and it only ever serves `Public`
-///   events that have guest registration enabled.
+///   events that have guest registration enabled. It claims nothing:
+///   all it does is mail the address a confirmation link, capped per
+///   address.
 ///
-/// * **`POST /public/series/:id/enroll`** — public paid-class
-///   enrollment. Same session-less anonymous caller as the event
+/// * **`POST /public/series/:id/enroll`** — public class enrollment
+///   request. Same session-less anonymous caller as the event
 ///   endpoint above, gated the same way and further constrained to
 ///   series whose occurrences are `Public` and whose guest enrollment
 ///   is enabled.
+///
+/// * **`POST /register/confirm`** — confirms a guest registration from
+///   the link mailed by the two endpoints above. Anonymous: a guest has
+///   no account, so no session exists to bind a CSRF token to. The
+///   authorization is the single-use, 60-minute token in the form body,
+///   which only the holder of the mailed address has; a cross-site
+///   request cannot supply it. Behind the per-IP `money_limiter`.
 ///
 /// * **`POST /login`** — the browser portal login form
 ///   (`templates/auth/login.html`) posts here; no `session` cookie
@@ -126,16 +136,20 @@ const CSRF_EXEMPT_PATHS: &[(&str, &str)] = &[
     ("POST", "/api/payments/webhook/stripe"),
     ("POST", "/public/signup"),
     ("POST", "/public/donate"),
-    // Public paid-event registration. The caller is an anonymous
+    // Public event registration request. The caller is an anonymous
     // visitor with no `session` cookie, so there is no session id to
     // bind a CSRF token to. Gated by the CORS allowlist, then the
     // per-IP `money_limiter`, then the bot challenge — in that order —
     // and further constrained to `Public`-visibility events that have
     // guest registration enabled.
     ("POST", "/public/events/:id/register"),
-    // Public class enrollment — same session-less caller, same
+    // Public class enrollment request — same session-less caller, same
     // protections in the same order, at series scope.
     ("POST", "/public/series/:id/enroll"),
+    // Guest registration confirmation. Anonymous (a guest has no
+    // session); the single-use emailed token in the body is the
+    // authorization, and a cross-site request cannot know it.
+    ("POST", "/register/confirm"),
     // Browser portal web-auth forms: the caller has no `session`
     // cookie yet (these endpoints exist to authenticate or first-
     // provision them), so there is no session id to bind a CSRF token
@@ -229,6 +243,7 @@ pub async fn csrf_protect_unless_exempt(
         .await?
         .ok_or(AppError::Forbidden)?;
     let session_id = session.id.clone();
+    let member_id = session.member_id;
 
     // Path 1: header-bearing requests (HTMX, fetch). Validate
     // immediately — no need to touch the body.
@@ -264,8 +279,16 @@ pub async fn csrf_protect_unless_exempt(
         return validate_form_body(state, session_id, request, next).await;
     }
     if content_type.starts_with("multipart/form-data") {
-        return validate_multipart_body(state, session_id, &content_type, &path, request, next)
-            .await;
+        return validate_multipart_body(
+            state,
+            session_id,
+            member_id,
+            &content_type,
+            &path,
+            request,
+            next,
+        )
+        .await;
     }
     // JSON / missing / other — expected to bring the header.
     Err(AppError::Forbidden)
@@ -342,23 +365,64 @@ fn is_upload_path(path: &str) -> bool {
         .any(|pattern| path_matches(pattern, path))
 }
 
+/// Whether `path` is under the admin router, where only an admin's
+/// session gets the large limit on an upload route.
+fn is_admin_path(path: &str) -> bool {
+    path.starts_with("/portal/admin/")
+}
+
+/// How much of a multipart body posted to `path` by `member_id` is
+/// buffered: [`MULTIPART_BODY_LIMIT`] on an upload route the member
+/// could actually use, [`FORM_BODY_LIMIT`] otherwise.
+///
+/// The admin upload routes are refused to a non-admin by the router's
+/// own gate, but that gate runs after this layer has read the body. So
+/// the member is looked up here for those routes, and a session that is
+/// not an admin's is held to the small limit. A failed lookup counts as
+/// "not an admin". The member upload routes (proposal submissions) keep
+/// the large limit for every session.
+async fn multipart_limit(state: &AppState, member_id: Uuid, path: &str) -> usize {
+    if !is_upload_path(path) {
+        return FORM_BODY_LIMIT;
+    }
+    if !is_admin_path(path) {
+        return MULTIPART_BODY_LIMIT;
+    }
+    let is_admin = state
+        .service_context
+        .member_repo
+        .find_by_id(member_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|member| member.is_admin);
+    if is_admin {
+        MULTIPART_BODY_LIMIT
+    } else {
+        FORM_BODY_LIMIT
+    }
+}
+
 /// Multipart body path, for a plain (non-HTMX) form post that carries
 /// its token as a field rather than in `X-CSRF-Token`. Templates emit
 /// `csrf_token` as the first field, so we stream the buffered body
 /// through `multer`, stop after we find it, and then reconstruct the
 /// request from the buffered bytes for the handler to re-parse.
 ///
-/// How much is buffered depends on the route: [`MULTIPART_BODY_LIMIT`]
-/// on [`UPLOAD_PATHS`], where a larger body is answered by
-/// [`upload_too_large`], and [`FORM_BODY_LIMIT`] everywhere else.
+/// How much is buffered depends on the route and the caller (see
+/// [`multipart_limit`]): [`MULTIPART_BODY_LIMIT`] on [`UPLOAD_PATHS`],
+/// where a larger body is answered by [`upload_too_large`], and
+/// [`FORM_BODY_LIMIT`] everywhere else.
 ///
 /// This runs before routing and before any admin gate: all it takes to
 /// get here is a valid session cookie, of any member in any status. The
 /// limits above are therefore what one member can make the server hold
-/// per request, which is why the large one is not the default.
+/// per request, which is why the large one is not the default, and why
+/// an admin upload route grants it to admins only.
 async fn validate_multipart_body(
     state: AppState,
     session_id: String,
+    member_id: Uuid,
     content_type: &str,
     path: &str,
     request: Request,
@@ -367,7 +431,7 @@ async fn validate_multipart_body(
     let boundary = multer::parse_boundary(content_type).map_err(|_| AppError::Forbidden)?;
 
     let (mut parts, body) = request.into_parts();
-    let bytes = if is_upload_path(path) {
+    let bytes = if multipart_limit(&state, member_id, path).await == MULTIPART_BODY_LIMIT {
         let read = read_within_limit(
             body,
             &parts.headers,
@@ -593,6 +657,19 @@ mod oversize_tests {
     }
 
     #[test]
+    fn the_admin_upload_routes_are_told_apart_from_the_member_ones() {
+        for pattern in UPLOAD_PATHS {
+            let path = pattern.replace(":id", "7b1c");
+            assert_eq!(
+                is_admin_path(&path),
+                !path.starts_with("/portal/submissions"),
+                "{path}"
+            );
+        }
+        assert!(!is_admin_path("/portal/administrators"));
+    }
+
+    #[test]
     fn only_the_upload_routes_get_the_large_limit() {
         for path in [
             "/portal/submissions",
@@ -670,6 +747,9 @@ mod path_match_tests {
         // Static entries still match exactly, and only for their method.
         assert!(is_exempt(&post, "/public/donate"));
         assert!(!is_exempt(&post, "/public/donate/extra"));
+        assert!(is_exempt(&post, "/register/confirm"));
+        assert!(!is_exempt(&post, "/register/confirm/extra"));
+        assert!(!is_exempt(&post, "/register"));
         assert!(!is_exempt(&Method::DELETE, "/public/donate"));
     }
 }

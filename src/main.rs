@@ -340,6 +340,7 @@ async fn main() -> anyhow::Result<()> {
         let settings_service = service_context.settings_service.clone();
         let cleanup_pool = db_pool.clone();
         let pending_login_service = service_context.pending_login_service.clone();
+        let guest_registration_service = service_context.guest_registration_service.clone();
         tokio::spawn(async move {
             let cleanup_interval = tokio::time::Duration::from_secs(60 * 60); // 1 hour
             loop {
@@ -379,6 +380,18 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Err(e) => {
                         tracing::warn!("Failed to prune expired tokens: {:?}", e);
+                    }
+                    _ => {}
+                }
+
+                // Guest registrations nobody confirmed, a day past
+                // their 60-minute expiry.
+                match guest_registration_service.prune_expired().await {
+                    Ok(count) if count > 0 => {
+                        tracing::info!("Pruned {} expired guest registration requests", count);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to prune guest registration requests: {:?}", e);
                     }
                     _ => {}
                 }

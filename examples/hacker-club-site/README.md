@@ -106,7 +106,7 @@ See the main Coterie documentation for full API details. Key endpoints used:
 |----------|--------|-------------|
 | `/public/events` | GET | List upcoming public events |
 | `/public/announcements` | GET | List public announcements |
-| `/public/signup` | POST | Register a new member |
+| `/public/signup` | POST | Register a new member. Answers `201` whether or not the email already has an account; a taken username is `409` |
 | `/public/feed/calendar` | GET | iCal feed of public events |
 | `/public/feed/rss` | GET | RSS feed of announcements |
 

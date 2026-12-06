@@ -309,6 +309,38 @@ pub async fn build_app_state_with_email_sender(
     .await
 }
 
+/// Every knob at once: a Stripe surface, a bot-challenge verifier, a
+/// CORS allowlist, and an `email_sender` the test can read back. `None`
+/// keeps each default.
+pub async fn build_app_state_with(
+    pool: SqlitePool,
+    stripe_handle: Option<Arc<coterie::payments::StripeHandle>>,
+    verifier: Option<Arc<dyn BotChallengeVerifier>>,
+    cors_origins: Option<String>,
+    email_sender: Arc<dyn EmailSender>,
+) -> AppState {
+    let crypto = Arc::new(SecretCrypto::new("test-secret-please-ignore"));
+    let totp_service = Arc::new(TotpService::new(
+        pool.clone(),
+        crypto,
+        "Coterie".to_string(),
+    ));
+    let auth_service = Arc::new(AuthService::new(
+        pool.clone(),
+        "test-session-secret-please-ignore".to_string(),
+    ));
+    build_app_state_inner(
+        pool,
+        totp_service,
+        auth_service,
+        stripe_handle,
+        verifier,
+        cors_origins,
+        email_sender,
+    )
+    .await
+}
+
 async fn build_app_state_inner(
     pool: SqlitePool,
     totp_service: Arc<TotpService>,

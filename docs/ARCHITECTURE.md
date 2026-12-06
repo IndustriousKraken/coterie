@@ -101,6 +101,32 @@ Static Site → GET /public/events → Coterie API → JSON Response → Render 
 Static Site Form → POST /public/signup → Coterie API → Create Pending Member → Email Notification
 ```
 
+The response does not say whether the email address already has an
+account. A new address and a registered one both get `201` with the same
+body and no member id; a new address is emailed a verification link, a
+registered one a notice with sign-in and password-reset links. The site
+should tell the visitor to check their email and nothing more specific.
+A taken username is still a `409`. In payment mode the account's owner
+(email verified, password correct, not yet paid) gets `200` with a
+`checkout_url` to resume payment.
+
+### Guest Registration (events and classes)
+```
+Site or hosted page → POST /public/events/:id/register  (or /public/series/:id/enroll)
+   → pending registration stored + confirmation email → "check your email"
+Guest opens the emailed link → GET /register/confirm?token=…  (shows the event, changes nothing)
+   → presses Confirm → POST /register/confirm
+   → seat claimed (capacity checked here) → registered, or redirect to Stripe Checkout
+```
+
+The request endpoints hold no seat and open no Checkout session, and
+their answer is the same whether the address is new, already registered
+or already paid. An existing registration shows only at the confirm
+step, to whoever holds the emailed token. Links are single-use and last
+60 minutes; an address is sent at most 5 confirmation emails an hour.
+Guest registration therefore needs working outbound email. Members
+registering from the portal are unaffected.
+
 ### Admin Member Approval
 ```
 Admin Portal → POST /portal/admin/members/:id/activate → Portal Handler
@@ -162,7 +188,10 @@ https://api.yourorg.com/public/feed/rss
 - Role-based access control (member vs admin), declared per-router
 - Rate limiting on login (5 **failed** attempts / 15min / account, plus 20
   distinct accounts / 15min / address for sustained abuse — successes cost
-  nothing) and money-moving endpoints (10/min/IP)
+  nothing) and money-moving endpoints (10/min/IP). While an account is over
+  its budget the correct password is refused too; that lockout is intended.
+  What it costs and how a locked-out admin recovers:
+  [`deploy/OPS.md`](deploy/OPS.md#login-lockout)
 
 ### CSRF — top-level, secure-by-default
 
@@ -179,6 +208,12 @@ The exempt list is small, explicit, and lives in
 - `POST /api/payments/webhook/stripe` — Stripe HMAC signature.
 - `POST /public/signup`, `POST /public/donate` — cross-origin POSTs
   from the marketing site, CORS-gated.
+- `POST /public/events/:id/register`, `POST /public/series/:id/enroll` —
+  anonymous guest registration requests; CORS-gated, rate-limited, and
+  they do nothing but email a confirmation link.
+- `POST /register/confirm` — the guest pressing Confirm on the page that
+  link opens. Anonymous; the single-use emailed token is the
+  authorization.
 - `POST /auth/login` — no session yet to bind a token to.
 
 Adding to that list requires a clear answer to "why can't this carry

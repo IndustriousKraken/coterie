@@ -2,6 +2,7 @@ pub mod auth;
 pub mod class_register;
 pub mod event_register;
 pub mod filters;
+pub mod register_confirm;
 pub mod reset;
 pub mod setup;
 pub mod verify;

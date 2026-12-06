@@ -16,7 +16,17 @@ use crate::domain;
         title = "Coterie Public API",
         description = "Public API surface consumed by the marketing site (signup, event \
             and announcement reads, donations, calendar/RSS feeds). Authenticated portal \
-            and admin endpoints are intentionally not documented here.",
+            and admin endpoints are intentionally not documented here.\n\n\
+            Signup does not disclose whether an email address is already registered: \
+            `POST /public/signup` answers `201` with the same body for a new address and \
+            for one that has an account, and tells the address which by email. Show the \
+            visitor a \"check your email\" message; do not treat `201` as proof that an \
+            account was created.\n\n\
+            Guest registration is confirmed by email: `POST /public/events/{id}/register` \
+            and `POST /public/series/{id}/enroll` hold no seat and return no \
+            `checkout_url`. They always answer `status: \"check_email\"`; the guest \
+            finishes (and, for a paid event or class, reaches Stripe Checkout) from the \
+            link emailed to them. Show the returned `message`, not \"you're registered\".",
         version = env!("CARGO_PKG_VERSION"),
     ),
     paths(

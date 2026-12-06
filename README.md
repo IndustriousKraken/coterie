@@ -208,14 +208,17 @@ listing; `GET /health` is the health check.
 | `/portal/payments` | Payment history and receipts |
 | `/portal/admin/*` | Admin: members, events, announcements, payments, settings, audit |
 | `/events/:id/register` | Public, shareable guest registration page (no login) |
+| `/classes/:id/register` | The same page for a class sold by pass |
+| `/register/confirm` | Where the confirmation link in a guest's email lands; pressing Confirm there registers them |
 
 **Public API** (`/public/*`, for your website):
 
 | Endpoint | Description |
 |----------|-------------|
-| `POST /public/signup` | Register a new member |
+| `POST /public/signup` | Register a new member. Does not reveal whether an email is already registered: both cases answer `201` and the address is told by email |
 | `POST /public/donate` | One-time donation (returns a Stripe Checkout URL) |
-| `POST /public/events/:id/register` | Guest (non-member) event registration — free, or a Stripe Checkout URL |
+| `POST /public/events/:id/register` | Request a guest (non-member) event registration. Always answers "check your email": the guest confirms from an emailed link, and only then is registered or sent to Stripe Checkout |
+| `POST /public/series/:id/enroll` | The same, for a pass to a class |
 | `GET /public/events` | Public events (JSON or iCal); a registerable event carries `registration_url` + `guest_price_cents` |
 | `GET /public/announcements` | Public announcements |
 | `GET /public/feed/rss` | RSS feed |

@@ -25,7 +25,10 @@ use crate::{
     repository::{
         EventRepository, EventSeriesRepository, MemberRepository, SeriesEnrollmentRepository,
     },
-    service::settings_service::{bot_challenge_keys, SettingsService},
+    service::{
+        series_enrollment_service::load_enrollable,
+        settings_service::{bot_challenge_keys, SettingsService},
+    },
     web::templates::{
         event_register::{holds_a_seat, RegisterPageQuery, SignedInMember},
         BaseContext, HtmlTemplate,
@@ -61,7 +64,8 @@ pub struct ClassRegisterTemplate {
     /// left to sell, so the form is replaced with a notice.
     pub is_over: bool,
     pub captcha_site_key: Option<String>,
-    pub just_registered: bool,
+    /// See `EventRegisterTemplate::check_email`.
+    pub check_email: bool,
     /// The visitor's member session, when they have one — see
     /// [`SignedInMember`]. `None` renders today's guest page.
     pub signed_in: Option<SignedInMember>,
@@ -186,38 +190,10 @@ pub async fn class_register_page(
         is_full: places_remaining == Some(0),
         is_over: upcoming.is_empty(),
         captcha_site_key,
-        just_registered: query.registered.is_some(),
+        check_email: query.check_email.is_some() && signed_in.is_none(),
         signed_in,
     };
     HtmlTemplate(template).into_response()
-}
-
-/// The series and its occurrences, but only when the public may enroll.
-///
-/// One rule, one home: [`crate::domain::EventSeries::publicly_enrollable`]
-/// read against an occurrence, since a series row carries no visibility of
-/// its own. A series with no occurrences at all is not enrollable —
-/// there'd be nothing to sell.
-pub async fn load_enrollable(
-    event_repo: &dyn EventRepository,
-    series_repo: &dyn EventSeriesRepository,
-    series_id: Uuid,
-) -> Option<(crate::domain::EventSeries, Vec<crate::domain::Event>)> {
-    let series = match series_repo.find_by_id(series_id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => return None,
-        Err(e) => {
-            tracing::error!("Class page lookup failed for series {}: {}", series_id, e);
-            return None;
-        }
-    };
-    let occurrences = event_repo
-        .list_series_occurrences(series_id)
-        .await
-        .unwrap_or_default();
-    let first = occurrences.first()?;
-    series.publicly_enrollable(first).then_some(())?;
-    Some((series, occurrences))
 }
 
 /// The one response a non-enrollable class, a bad id, and a lookup error

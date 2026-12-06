@@ -32,10 +32,11 @@ use crate::{
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterPageQuery {
-    /// Set by the redirect after a successful form post, so a guest
-    /// returning from Stripe (or from a free registration) sees that it
-    /// worked. Purely cosmetic — the seat's real state lives in the DB.
-    pub registered: Option<String>,
+    /// Set by the redirect after the guest form is posted, so the page
+    /// can tell them to look for the confirmation email. Purely cosmetic:
+    /// it is shown to whoever opens the URL and says nothing about any
+    /// address.
+    pub check_email: Option<String>,
 }
 
 /// What a shareable registration page knows about a signed-in member.
@@ -92,7 +93,9 @@ pub struct EventRegisterTemplate {
     /// Turnstile site key when a provider is configured; the widget (and
     /// the token it produces) is only rendered when there is one.
     pub captcha_site_key: Option<String>,
-    pub just_registered: bool,
+    /// The guest form was just posted: show the "check your email"
+    /// notice. Nothing is registered until the emailed link is confirmed.
+    pub check_email: bool,
     /// The visitor's member session, when they have one. `None` renders
     /// today's guest page; `Some` renders the member-priced authenticated
     /// action instead of the guest form.
@@ -208,7 +211,7 @@ pub async fn event_register_page(
             .map(|n| format!("{} seat{} remaining", n, if n == 1 { "" } else { "s" })),
         is_full,
         captcha_site_key,
-        just_registered: query.registered.is_some(),
+        check_email: query.check_email.is_some() && signed_in.is_none(),
         signed_in,
     };
     HtmlTemplate(template).into_response()

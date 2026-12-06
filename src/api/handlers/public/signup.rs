@@ -1,7 +1,12 @@
 //! The public signup funnel: `POST /public/signup`, the payment-mode
-//! abandoned-checkout retry, the verification email, and the Stripe
-//! Checkout session creation shared by both the fresh-signup and
-//! verify-time paths.
+//! abandoned-checkout retry, and the Stripe Checkout session creation
+//! shared by the retry and the verify-time path.
+//!
+//! The endpoint does not say whether an email address already has an
+//! account. A new address and a registered one get the same status and
+//! the same body; what differs is the mail the address receives (see
+//! `MemberService::queue_verification_email` and
+//! `MemberService::notify_signup_attempt`).
 
 use std::sync::Arc;
 
@@ -23,13 +28,14 @@ use crate::{
     auth::AuthService,
     config::Settings,
     domain::{
-        configurable_types::MembershipTypeConfig, CreateMemberRequest, MemberStatus, PaymentStatus,
+        configurable_types::MembershipTypeConfig, CreateMemberRequest, Member, MemberStatus,
+        PaymentStatus,
     },
-    email::EmailSender,
     error::{AppError, Result},
     payments::StripeClient,
     repository::{MemberRepository, PaymentRepository},
     service::{
+        member_service::MemberService,
         membership_type_service::MembershipTypeService,
         settings_service::{stripe_keys, SettingsService, SignupMode},
     },
@@ -54,19 +60,46 @@ pub struct SignupRequest {
     pub captcha_token: Option<String>,
 }
 
+/// Carries no member id: one would tell a new signup from a request
+/// naming an address that already has an account.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SignupResponse {
-    pub member_id: Uuid,
+    /// Always `Pending`.
     pub status: MemberStatus,
     pub message: String,
     /// Present only on the payment-mode abandoned-checkout retry (an
     /// existing, email-verified Pending member proving their password):
     /// redirect the browser here to resume/complete the Stripe Checkout.
-    /// Fresh signups never carry it — the Stripe surface is deferred until
+    /// Every other answer omits it — the Stripe surface is deferred until
     /// the member verifies their email (then the verify handler initiates
     /// checkout and redirects to it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkout_url: Option<String>,
+}
+
+type SignupAnswer = (StatusCode, Json<SignupResponse>);
+
+/// The answer to every accepted signup that is not the owner's checkout
+/// retry: a new account, and an address that already had one.
+fn accepted(signup_mode: SignupMode) -> SignupAnswer {
+    let message = if signup_mode == SignupMode::Payment {
+        "Registration successful. Please check your email to verify your address and \
+         continue to payment."
+    } else {
+        "Registration successful. Please check your email to verify your account."
+    };
+    (
+        StatusCode::CREATED,
+        Json(SignupResponse {
+            status: MemberStatus::Pending,
+            message: message.to_string(),
+            checkout_url: None,
+        }),
+    )
+}
+
+fn username_taken() -> AppError {
+    AppError::Conflict("Registration failed: that username is already in use".to_string())
 }
 
 #[utoipa::path(
@@ -75,23 +108,31 @@ pub struct SignupResponse {
     tag = "public",
     request_body = SignupRequest,
     responses(
-        (status = 201, description = "Member created; verification email sent. No \
-            `checkout_url` — in payment mode the Stripe Checkout is initiated only after \
-            the member verifies their email", body = SignupResponse),
-        (status = 200, description = "Payment-mode retry: the email belongs to a Pending \
-            signup with no completed payment and the password verified. For a verified \
-            member a `checkout_url` resumes/creates the session; for an unverified member \
-            the verification email is re-queued and no `checkout_url` is returned", body = SignupResponse),
-        (status = 400, description = "Invalid email or weak password"),
-        (status = 409, description = "Email or username already in use"),
+        (status = 201, description = "Accepted. Returned both for a new signup and for an \
+            email address that already has an account; the two are deliberately \
+            indistinguishable (same status, same body, no member id). A new signup is \
+            emailed a verification link. An address that already has an account is emailed \
+            a notice with sign-in and password-reset links instead, and nothing is created. \
+            Tell the visitor to check their email in both cases. No `checkout_url` — in \
+            payment mode the Stripe Checkout is initiated only after the member verifies \
+            their email", body = SignupResponse),
+        (status = 200, description = "Payment-mode retry by the account's owner: the email \
+            belongs to a Pending signup with a verified email and no completed payment, and \
+            the password verified. `checkout_url` resumes or creates the Checkout \
+            session", body = SignupResponse),
+        (status = 400, description = "Invalid email, username or membership type, or weak \
+            password"),
+        (status = 409, description = "Username already in use. Never returned for an email \
+            address"),
         (status = 429, description = "Rate limited (per-IP money limiter, both signup modes)"),
     ),
 )]
+#[allow(clippy::too_many_arguments)]
 pub async fn signup(
     State(member_repo): State<Arc<dyn MemberRepository>>,
+    State(member_service): State<Arc<MemberService>>,
     State(membership_type_service): State<Arc<MembershipTypeService>>,
     State(bot_challenge_verifier): State<Arc<dyn BotChallengeVerifier>>,
-    State(email_sender): State<Arc<dyn EmailSender>>,
     State(settings): State<Arc<Settings>>,
     State(settings_service): State<Arc<SettingsService>>,
     State(db_pool): State<SqlitePool>,
@@ -101,7 +142,7 @@ pub async fn signup(
     State(payment_repo): State<Arc<dyn PaymentRepository>>,
     headers: HeaderMap,
     Json(request): Json<SignupRequest>,
-) -> Result<(StatusCode, Json<SignupResponse>)> {
+) -> Result<SignupAnswer> {
     let signup_mode = settings_service.signup_mode().await;
     let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
 
@@ -184,7 +225,39 @@ pub async fn signup(
         None => None,
     };
 
-    // Create member with Pending status
+    // Everything above answers the same for any email. From here the
+    // request is shaped so the registered and the unregistered address
+    // also look alike: both lookups run for both, each path then does
+    // exactly one Argon2 operation (hashing the new password, or
+    // checking it against the existing account, or a dummy), every
+    // email goes out on the background worker, and the username is
+    // judged by one rule. A taken username answers 409 whatever the
+    // email — if it did not, the status would say which emails exist to
+    // anyone holding a username they know is taken.
+    let retry = RetryContext {
+        member_repo: member_repo.as_ref(),
+        member_service: &member_service,
+        payment_repo: payment_repo.as_ref(),
+        membership_type_service: &membership_type_service,
+        stripe_client: stripe_client.as_deref(),
+        settings_service: &settings_service,
+        settings: &settings,
+        db_pool: &db_pool,
+        login_limiter: &login_limiter.0,
+        signup_mode,
+        ip,
+    };
+
+    if let Some(account) = member_repo.find_by_email(email).await? {
+        return answer_existing_account(&retry, &account, email, username, &request.password).await;
+    }
+
+    if member_repo.find_by_username(username).await?.is_some() {
+        AuthService::verify_dummy(&request.password).await;
+        retry.spend_failure(email);
+        return Err(username_taken());
+    }
+
     let create_request = CreateMemberRequest {
         email: email.to_string(),
         username: username.to_string(),
@@ -193,11 +266,8 @@ pub async fn signup(
         membership_type_id,
         ..Default::default()
     };
-
-    // Create the member. Use a generic error for UNIQUE violations to
-    // prevent attackers from enumerating valid emails/usernames.
     let member = match member_repo.create(create_request).await {
-        Ok(m) => m,
+        Ok(member) => member,
         Err(e) => {
             let is_unique_violation = matches!(
                 &e,
@@ -206,89 +276,126 @@ pub async fn signup(
             if !is_unique_violation {
                 return Err(e);
             }
-            // Payment-mode abandoned-checkout retry: an existing
-            // Pending member with no completed membership payment who
-            // proves the password gets a fresh checkout session instead
-            // of being stranded (Pending can't log in to pay, duplicate
-            // email can't re-signup). Every other duplicate — wrong
-            // password, already paid, non-Pending — falls through to
-            // the exact pre-existing generic outcome so this path
-            // discloses nothing duplicate detection doesn't already.
-            //
-            // The retry checks a password, so it draws on the same
-            // per-account failure budget as login. Out of budget, it
-            // is not attempted at all and the caller gets the generic
-            // outcome — the answer a wrong password gets.
-            if signup_mode == SignupMode::Payment
-                && login_limiter.0.check(ip, email, "public.signup_retry")
-            {
-                if let Some(response) = retry_pending_checkout(
-                    member_repo.as_ref(),
-                    payment_repo.as_ref(),
-                    &membership_type_service,
-                    stripe_client.as_deref(),
-                    &settings_service,
-                    &settings,
-                    email_sender.as_ref(),
-                    &db_pool,
-                    &login_limiter.0,
-                    ip,
-                    email,
-                    &request.password,
-                )
-                .await?
-                {
-                    return Ok(response);
+            // Another request took the email or the username between
+            // the lookups and the insert.
+            return match member_repo.find_by_email(email).await? {
+                Some(account) => {
+                    answer_existing_account(&retry, &account, email, username, &request.password)
+                        .await
                 }
-            }
-            return Err(AppError::Conflict(
-                "Registration failed: an account with this information already exists".to_string(),
-            ));
+                None => {
+                    retry.spend_failure(email);
+                    Err(username_taken())
+                }
+            };
         }
     };
 
-    // Send email verification. Soft-fail on send error: the account is
-    // already created and an admin can manually verify / resend later.
-    if let Err(e) = send_verification_email(
-        &db_pool,
-        &settings,
-        &settings_service,
-        email_sender.as_ref(),
-        &member,
-    )
-    .await
-    {
-        tracing::error!(
-            "Signup succeeded but verification email failed for member {}: {}",
-            member.id,
-            e
-        );
-    }
-
-    // Signup no longer reaches Stripe: a payment-mode signup creates the
+    // Signup does not reach Stripe: a payment-mode signup creates the
     // Pending member and queues the verification email, but the Stripe
     // customer + Checkout session are deferred until the member verifies
     // their email (see `initiate_checkout_on_verify`, called from the
     // verify handler). Gating the Stripe surface behind a verifiable
     // inbox is what stops automated card-testing signups from ever
-    // reaching checkout. Fresh signup therefore never carries a
-    // checkout URL; only the abandoned-checkout retry does.
-    let message = if signup_mode == SignupMode::Payment {
-        "Registration successful. Please check your email to verify your address and \
-         continue to payment."
-            .to_string()
+    // reaching checkout.
+    member_service.queue_verification_email(&member);
+    Ok(accepted(signup_mode))
+}
+
+/// What the existing-account path needs, bundled so the two places that
+/// reach it (the lookup, and the insert that lost a race) call it alike.
+struct RetryContext<'a> {
+    member_repo: &'a dyn MemberRepository,
+    member_service: &'a MemberService,
+    payment_repo: &'a dyn PaymentRepository,
+    membership_type_service: &'a MembershipTypeService,
+    stripe_client: Option<&'a StripeClient>,
+    settings_service: &'a SettingsService,
+    settings: &'a Settings,
+    db_pool: &'a SqlitePool,
+    login_limiter: &'a CredentialLimiter,
+    signup_mode: SignupMode,
+    ip: std::net::IpAddr,
+}
+
+impl RetryContext<'_> {
+    /// In payment mode a signup naming an existing account is a password
+    /// check (the retry), so one that does not verify spends that
+    /// account's login failure budget, like a failed login. Spent for an
+    /// address with no account too, so the budget cannot say which
+    /// addresses have one. Approval mode checks no password and spends
+    /// nothing.
+    fn spend_failure(&self, email: &str) {
+        if self.signup_mode == SignupMode::Payment {
+            self.login_limiter.record_failure(self.ip, email);
+        }
+    }
+}
+
+/// An account that somebody other than a passer-by has stood behind:
+/// its email was verified, or it has left `Pending`. Anyone can create
+/// the other kind for any address, by signing up.
+fn is_established(account: &Member) -> bool {
+    account.email_verified() || account.status != MemberStatus::Pending
+}
+
+/// Answer a signup whose email already has an account, as a new signup
+/// would be answered.
+///
+/// The one caller told anything different is the account's owner in
+/// payment mode: Pending, email verified, password correct. They get
+/// their checkout back (200). Everyone else gets [`accepted`], or the
+/// same 409 a new email with that username would get, and the account's
+/// address gets the notice.
+async fn answer_existing_account(
+    ctx: &RetryContext<'_>,
+    account: &Member,
+    email: &str,
+    username: &str,
+    password: &str,
+) -> Result<SignupAnswer> {
+    // The retry checks a password, so it draws on the same per-account
+    // failure budget as login. Out of budget it is not attempted, and
+    // the Argon2 work a new signup would have done is done anyway.
+    let retry = if ctx.signup_mode == SignupMode::Payment
+        && ctx
+            .login_limiter
+            .check(ctx.ip, email, "public.signup_retry")
+    {
+        retry_pending_checkout(ctx, account, email, password).await?
     } else {
-        "Registration successful. Please check your email to verify your account.".to_string()
+        AuthService::verify_dummy(password).await;
+        Retry::NotOwner
     };
 
-    let response = SignupResponse {
-        member_id: member.id,
-        status: member.status,
-        message,
-        checkout_url: None,
-    };
+    match retry {
+        Retry::Checkout(url) => {
+            return Ok((
+                StatusCode::OK,
+                Json(SignupResponse {
+                    status: account.status,
+                    message: "Welcome back — complete your membership payment at the checkout \
+                              link."
+                        .to_string(),
+                    checkout_url: Some(url),
+                }),
+            ));
+        }
+        // The owner of a signup that was never verified: send the link
+        // again, which is what a new signup gets.
+        Retry::Unverified => ctx.member_service.queue_verification_email(account),
+        Retry::NotOwner => ctx.member_service.notify_signup_attempt(account),
+    }
 
-    Ok((StatusCode::CREATED, Json(response)))
+    // The account's own username does not count against it while the
+    // account is one anybody could have made: a signup submitted twice
+    // must answer the second time as it did the first, whether or not
+    // the first created the account.
+    let holder = ctx.member_repo.find_by_username(username).await?;
+    if holder.is_some_and(|holder| holder.id != account.id || is_established(account)) {
+        return Err(username_taken());
+    }
+    Ok(accepted(ctx.signup_mode))
 }
 
 /// Success/cancel URLs for a signup checkout: the operator-set
@@ -427,116 +534,79 @@ pub(crate) async fn initiate_checkout_on_verify(
     Ok(Some(url))
 }
 
+/// What the payment-mode retry made of the caller.
+enum Retry {
+    /// The owner, verified and still unpaid: resume at this Checkout URL.
+    Checkout(String),
+    /// The owner (the password verified), but the email was never
+    /// verified. No checkout — the retry must not become an unverified
+    /// back door to Stripe. A bot sets, and so knows, its own password.
+    Unverified,
+    /// Anyone else, and an owner there is no checkout for.
+    NotOwner,
+}
+
 /// The payment-mode duplicate-signup retry (see the pay-at-signup
-/// spec): returns `Some(response)` with a fresh checkout URL only when
-/// ALL of these hold — the email belongs to a Pending member with no
-/// completed membership payment, the supplied password verifies against
-/// that member's hash, Stripe is configured, and their membership type
-/// has a fee. Any other case returns `None` and the caller emits the
-/// exact pre-existing generic duplicate outcome.
+/// spec): [`Retry::Checkout`] only when ALL of these hold — `account` is
+/// a Pending member with no completed membership payment, the supplied
+/// password verifies against its hash, its email is verified, Stripe is
+/// configured, and its membership type has a fee.
 ///
-/// The caller has already checked `login_limiter`; a password that does
-/// not verify is recorded against it here.
-#[allow(clippy::too_many_arguments)]
+/// Does exactly one Argon2 operation on every path. The caller has
+/// already checked `login_limiter`; a password that does not verify is
+/// recorded against it here.
 async fn retry_pending_checkout(
-    member_repo: &dyn MemberRepository,
-    payment_repo: &dyn PaymentRepository,
-    membership_type_service: &MembershipTypeService,
-    stripe_client: Option<&StripeClient>,
-    settings_service: &SettingsService,
-    settings: &Settings,
-    email_sender: &dyn EmailSender,
-    db_pool: &SqlitePool,
-    login_limiter: &CredentialLimiter,
-    ip: std::net::IpAddr,
+    ctx: &RetryContext<'_>,
+    account: &Member,
     email: &str,
     password: &str,
-) -> Result<Option<(StatusCode, Json<SignupResponse>)>> {
+) -> Result<Retry> {
     // Every branch that does not verify the password spends the account's
     // failure budget, real hash or dummy alike: spending it only on a
     // real mismatch would make the budget itself say which emails belong
     // to a Pending member.
-    let Some(member) = member_repo.find_by_email(email).await? else {
-        // Unique violation on username, not email — not a retry. Burn the
-        // same Argon2 time the verify branch does so the 409's latency
-        // can't distinguish a Pending-unpaid email from other outcomes.
+    if account.status != MemberStatus::Pending {
         AuthService::verify_dummy(password).await;
-        login_limiter.record_failure(ip, email);
-        return Ok(None);
-    };
-    if member.status != MemberStatus::Pending {
-        AuthService::verify_dummy(password).await;
-        login_limiter.record_failure(ip, email);
-        return Ok(None);
+        ctx.spend_failure(email);
+        return Ok(Retry::NotOwner);
     }
-    let Some((_, hash)) = crate::auth::get_password_hash(db_pool, email).await? else {
+    let Some((_, hash)) = crate::auth::get_password_hash(ctx.db_pool, email).await? else {
         AuthService::verify_dummy(password).await;
-        login_limiter.record_failure(ip, email);
-        return Ok(None);
+        ctx.spend_failure(email);
+        return Ok(Retry::NotOwner);
     };
     if !AuthService::verify_password(password, &hash)
         .await
         .unwrap_or(false)
     {
-        login_limiter.record_failure(ip, email);
-        return Ok(None);
+        ctx.spend_failure(email);
+        return Ok(Retry::NotOwner);
     }
-    let payments = payment_repo.find_by_member(member.id).await?;
+    let payments = ctx.payment_repo.find_by_member(account.id).await?;
     let has_completed_membership_payment = payments.iter().any(|p| {
         matches!(p.kind, crate::domain::PaymentKind::Membership)
             && p.status == PaymentStatus::Completed
     });
     if has_completed_membership_payment {
-        return Ok(None);
+        return Ok(Retry::NotOwner);
+    }
+    if !account.email_verified() {
+        return Ok(Retry::Unverified);
     }
 
-    // Email-verified gate — the retry path must not become an unverified
-    // back door to Stripe. A bot sets (and therefore knows) its own
-    // password, so proving the password alone can't be enough: only an
-    // email-verified member may reach checkout. An unverified Pending
-    // member with the correct password gets the verification email
-    // re-queued and NO checkout URL, mirroring what fresh signup now does.
-    // (Wrong password / paid / non-Pending already returned above, so
-    // this 200 only ever answers the member's own account.)
-    if !member.email_verified() {
-        if let Err(e) =
-            send_verification_email(db_pool, settings, settings_service, email_sender, &member)
-                .await
-        {
-            tracing::error!(
-                "Signup retry: re-queue verification email failed for member {}: {}",
-                member.id,
-                e,
-            );
-        }
-        return Ok(Some((
-            StatusCode::OK,
-            Json(SignupResponse {
-                member_id: member.id,
-                status: member.status,
-                message: "Please check your email to verify your address before continuing \
-                          to payment."
-                    .to_string(),
-                checkout_url: None,
-            }),
-        )));
-    }
-
-    let Some(stripe_client) = stripe_client else {
-        return Ok(None);
+    let Some(stripe_client) = ctx.stripe_client else {
+        return Ok(Retry::NotOwner);
     };
-    let Some(membership_type) = membership_type_service
-        .get(member.membership_type_id)
+    let Some(membership_type) = ctx
+        .membership_type_service
+        .get(account.membership_type_id)
         .await?
     else {
-        return Ok(None);
+        return Ok(Retry::NotOwner);
     };
     if membership_type.fee_cents <= 0 {
-        return Ok(None);
+        return Ok(Retry::NotOwner);
     }
-
-    let retry_message =
-        "Welcome back — complete your membership payment at the checkout link.".to_string();
 
     // Prefer resuming the existing OPEN session over minting another:
     // a retry must not accumulate duplicate pending payment rows or
@@ -563,27 +633,19 @@ async fn retry_pending_checkout(
         {
             Ok(session) if session.is_open => {
                 if let Some(url) = session.url {
-                    return Ok(Some((
-                        StatusCode::OK,
-                        Json(SignupResponse {
-                            member_id: member.id,
-                            status: member.status,
-                            message: retry_message,
-                            checkout_url: Some(url),
-                        }),
-                    )));
+                    return Ok(Retry::Checkout(url));
                 }
             }
             Ok(_) => {
                 // Expired or completed-without-our-webhook-yet: mark the
                 // stale pending row Failed before minting a replacement.
-                let _ = payment_repo.fail_pending_payment(*payment_id).await;
+                let _ = ctx.payment_repo.fail_pending_payment(*payment_id).await;
             }
             Err(e) => {
                 tracing::warn!(
                     "Signup retry: could not retrieve checkout session {} for member {}: {}",
                     session_id,
-                    member.id,
+                    account.id,
                     e,
                 );
             }
@@ -592,79 +654,11 @@ async fn retry_pending_checkout(
 
     let url = create_signup_checkout(
         stripe_client,
-        settings_service,
-        settings,
-        &member,
+        ctx.settings_service,
+        ctx.settings,
+        account,
         &membership_type,
     )
     .await?;
-
-    Ok(Some((
-        StatusCode::OK,
-        Json(SignupResponse {
-            member_id: member.id,
-            status: member.status,
-            message: retry_message,
-            checkout_url: Some(url),
-        }),
-    )))
-}
-
-/// Generate a verification token and email the link to the member.
-async fn send_verification_email(
-    db_pool: &SqlitePool,
-    settings: &Settings,
-    settings_service: &SettingsService,
-    email_sender: &dyn EmailSender,
-    member: &crate::domain::Member,
-) -> Result<()> {
-    use crate::{
-        auth,
-        email::{
-            self,
-            templates::{VerifyHtml, VerifyText},
-        },
-    };
-
-    let created = auth::email_tokens::create_verification_token(
-        db_pool,
-        member.id,
-        chrono::Duration::hours(24),
-    )
-    .await?;
-
-    let verify_url = format!(
-        "{}/verify?token={}",
-        settings.server.base_url.trim_end_matches('/'),
-        created.token,
-    );
-    let org_name = org_name(settings_service).await;
-    let html = VerifyHtml {
-        full_name: &member.full_name,
-        org_name: &org_name,
-        verify_url: &verify_url,
-    };
-    let text = VerifyText {
-        full_name: &member.full_name,
-        org_name: &org_name,
-        verify_url: &verify_url,
-    };
-    let message = email::message_from_templates(
-        member.email.clone(),
-        format!("Verify your email for {}", org_name),
-        &html,
-        &text,
-    )?;
-    email_sender.send(&message).await
-}
-
-/// Look up the configured organization name from settings, falling back
-/// to "Coterie" if unset.
-async fn org_name(settings_service: &SettingsService) -> String {
-    settings_service
-        .get_value("org.name")
-        .await
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Coterie".to_string())
+    Ok(Retry::Checkout(url))
 }

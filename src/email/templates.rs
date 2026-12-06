@@ -20,6 +20,27 @@ pub struct VerifyText<'a> {
     pub verify_url: &'a str,
 }
 
+/// Sent to the existing account's address when a signup names it.
+/// Carries nothing from the signup request: that text was typed by
+/// someone who has not shown they own the address.
+#[derive(Template)]
+#[template(path = "emails/signup_attempt.html")]
+pub struct SignupAttemptHtml<'a> {
+    pub full_name: &'a str,
+    pub org_name: &'a str,
+    pub login_url: &'a str,
+    pub reset_url: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "emails/signup_attempt.txt")]
+pub struct SignupAttemptText<'a> {
+    pub full_name: &'a str,
+    pub org_name: &'a str,
+    pub login_url: &'a str,
+    pub reset_url: &'a str,
+}
+
 #[derive(Template)]
 #[template(path = "emails/reset.html")]
 pub struct ResetHtml<'a> {
@@ -199,6 +220,29 @@ pub struct EventRegistrationText<'a> {
     pub event_location: Option<&'a str>,
     pub amount_paid: Option<&'a str>,
     pub receipt_id: &'a str,
+}
+
+/// Asks the holder of an address to confirm a guest registration made
+/// in its name. Deliberately carries nothing the requester typed (no
+/// name): the address is unverified, and the text would be a stranger's.
+#[derive(Template)]
+#[template(path = "emails/registration_confirm.html")]
+pub struct RegistrationConfirmHtml<'a> {
+    pub org_name: &'a str,
+    pub event_title: &'a str,
+    pub event_when: &'a str,
+    pub confirm_url: &'a str,
+    pub expires_minutes: i64,
+}
+
+#[derive(Template)]
+#[template(path = "emails/registration_confirm.txt")]
+pub struct RegistrationConfirmText<'a> {
+    pub org_name: &'a str,
+    pub event_title: &'a str,
+    pub event_when: &'a str,
+    pub confirm_url: &'a str,
+    pub expires_minutes: i64,
 }
 
 #[derive(Template)]

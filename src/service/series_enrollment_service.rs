@@ -36,7 +36,9 @@ use crate::{
     },
     error::{AppError, Result},
     payments::StripeHandle,
-    repository::{EventRepository, PaymentRepository, SeriesEnrollmentRepository},
+    repository::{
+        EventRepository, EventSeriesRepository, PaymentRepository, SeriesEnrollmentRepository,
+    },
     service::event_registration_service::{guest_attendee, RegistrationOutcome},
 };
 
@@ -104,8 +106,9 @@ impl SeriesEnrollmentService {
     /// directory, for the reason a42 records: matching it would let anyone
     /// write an enrollment and a payment into a named member's account by
     /// typing their address. Callers own the protections in front of this
-    /// (rate limit, then bot challenge) and the `publicly_enrollable`
-    /// check — this method is the money, not the door.
+    /// (proof that the caller holds `email`, see
+    /// `guest_registration_service`) and the `publicly_enrollable` check —
+    /// this method is the money, not the door.
     pub async fn enroll_guest(
         &self,
         series: &EventSeries,
@@ -123,6 +126,20 @@ impl SeriesEnrollmentService {
         }
         self.hold_and_charge(series, &enrollee, series.guest_price_cents, class_title)
             .await
+    }
+
+    /// The refusals [`Self::enroll_guest`] gives whichever address asks:
+    /// a class with no session left, or a guest price with no payment
+    /// processor to take it. Read-only; the class-scope twin of
+    /// `EventRegistrationService::check_guest_door`.
+    pub async fn check_guest_door(&self, series: &EventSeries) -> Result<()> {
+        self.require_remaining_session(series.id).await?;
+        if series.is_paid_for_guests() && self.stripe_handle.current().client.is_none() {
+            return Err(AppError::ServiceUnavailable(
+                "Payment processing is not configured".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// The floor under flat pricing: a pass is sellable only while at
@@ -448,6 +465,42 @@ pub async fn cancel_enrollment_for_payment(
             .await?;
     }
     Ok(())
+}
+
+/// The sessions a pass bought now would still cover: those that have
+/// not started. Tested on the derived UTC instant, for the reason
+/// [`seat_future_occurrences`] documents.
+pub fn sessions_remaining(occurrences: &[Event]) -> Vec<&Event> {
+    let now = chrono::Utc::now();
+    occurrences.iter().filter(|o| o.start_utc() > now).collect()
+}
+
+/// The series and its occurrences, but only when the public may enroll.
+///
+/// One rule, one home: [`crate::domain::EventSeries::publicly_enrollable`]
+/// read against an occurrence, since a series row carries no visibility of
+/// its own. A series with no occurrences at all is not enrollable —
+/// there'd be nothing to sell.
+pub async fn load_enrollable(
+    event_repo: &dyn EventRepository,
+    series_repo: &dyn EventSeriesRepository,
+    series_id: Uuid,
+) -> Option<(EventSeries, Vec<Event>)> {
+    let series = match series_repo.find_by_id(series_id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::error!("Class lookup failed for series {}: {}", series_id, e);
+            return None;
+        }
+    };
+    let occurrences = event_repo
+        .list_series_occurrences(series_id)
+        .await
+        .unwrap_or_default();
+    let first = occurrences.first()?;
+    series.publicly_enrollable(first).then_some(())?;
+    Some((series, occurrences))
 }
 
 /// The class's name. A series row carries no title of its own — the

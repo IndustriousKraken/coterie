@@ -1,0 +1,17 @@
+Hi {{ full_name }},
+
+Someone tried to sign up for {{ org_name }} with this email address, which
+already belongs to your account. No new account was created and nothing
+about yours has changed.
+
+If it was you, sign in instead:
+
+{{ login_url }}
+
+Forgotten your password? Reset it here:
+
+{{ reset_url }}
+
+If it wasn't you, you can ignore this message.
+
+— {{ org_name }}

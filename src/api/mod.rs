@@ -158,10 +158,12 @@ fn public_routes(_state: AppState) -> Router<AppState> {
             "/events/private-count",
             get(handlers::public::private_event_count),
         )
-        // Unauthenticated money endpoint: rate limit → bot challenge →
-        // registerability → seat + charge, in that order, inside the
-        // handler. CSRF-exempt (the caller has no session) and covered by
-        // the router's CORS allowlist like the other /public routes.
+        // Unauthenticated: rate limit → bot challenge → registerability →
+        // a confirmation email, in that order, inside the handler. No
+        // seat and no charge here; those follow from the emailed link
+        // (/register/confirm on the web surface). CSRF-exempt (the caller
+        // has no session) and covered by the router's CORS allowlist like
+        // the other /public routes.
         .route(
             "/events/:id/register",
             post(handlers::public::register_for_event),

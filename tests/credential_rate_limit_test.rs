@@ -36,9 +36,9 @@ const PASSWORD: &str = "p4ssword_long_enough";
 const WRONG: &str = "Wr0ngPassword!!";
 
 /// Failures allowed per account per 15 minutes.
-const ACCOUNT_BUDGET: usize = 5;
+const ACCOUNT_BUDGET: usize = coterie::api::state::LOGIN_MAX_FAILURES;
 /// Distinct accounts one address may fail against per 15 minutes.
-const ADDRESS_BREADTH: usize = 20;
+const ADDRESS_BREADTH: usize = coterie::api::state::LOGIN_MAX_ACCOUNTS;
 
 async fn harness() -> (AppState, Router) {
     let pool = fresh_pool().await;
@@ -437,3 +437,88 @@ async fn a_username_first_factor_and_its_second_factor_share_one_budget() {
 // Recovery keeping its own budget — a member locked out of login can
 // still request a reset — is asserted in tests/recovery_path_test.rs,
 // which owns that canon and still passes unchanged against the new key.
+
+// ---------------------------------------------------------------------
+// The lockout is intended, and documented where an operator will look
+// ---------------------------------------------------------------------
+
+/// The "Login lockout" section of the operations guide, up to the next
+/// top-level heading.
+fn lockout_section() -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/deploy/OPS.md");
+    let guide = std::fs::read_to_string(&path).expect("docs/deploy/OPS.md is readable");
+    let start = guide
+        .find("\n## Login lockout\n")
+        .expect("the operations guide has a \"Login lockout\" section");
+    let body = &guide[start + 1..];
+    let end = body[3..].find("\n## ").map_or(body.len(), |i| i + 3);
+    body[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The guide states the budgets the binary enforces, that the correct
+/// password is refused while over budget, why, and how to recover. The
+/// figures are read from the constants `AppState` builds the limiter
+/// from, so changing one without the other fails here.
+#[test]
+fn the_operations_guide_documents_the_lockout_as_shipped() {
+    use coterie::api::state::{LOGIN_MAX_ACCOUNTS, LOGIN_MAX_FAILURES, LOGIN_WINDOW};
+
+    let section = lockout_section();
+    let minutes = LOGIN_WINDOW.as_secs() / 60;
+    for expected in [
+        format!("{LOGIN_MAX_FAILURES} failed attempts in {minutes} minutes"),
+        format!("{LOGIN_MAX_ACCOUNTS} distinct accounts in {minutes} minutes"),
+        "intended behaviour".to_string(),
+        "the correct password is refused too".to_string(),
+        "guessing".to_string(),
+        "When an admin is locked out".to_string(),
+        format!("Wait {minutes} minutes"),
+        "other identifier".to_string(),
+        "systemctl restart coterie".to_string(),
+        "password reset does not lift a lockout".to_string(),
+    ] {
+        assert!(
+            section.contains(&expected),
+            "the Login lockout section should state: {expected:?}"
+        );
+    }
+}
+
+/// Recovery step 2 in the guide: the budget is keyed on the identifier
+/// as typed, so an account locked under its email is still reachable
+/// under its username.
+#[tokio::test]
+async fn a_locked_email_leaves_the_username_usable() {
+    let (state, app) = harness().await;
+    let (_id, email, username) = active_member(&state).await;
+
+    for _ in 0..ACCOUNT_BUDGET {
+        post_login(&app, &email, WRONG).await;
+    }
+    let (status, _) = post_login(&app, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    let (status, _) = post_login(&app, &username, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// Recovery step 3 in the guide: nothing about the lockout is stored,
+/// so a restarted process starts with every budget empty.
+#[tokio::test]
+async fn a_restart_empties_the_budgets() {
+    let (state, app) = harness().await;
+    let (_id, email, _username) = active_member(&state).await;
+
+    for _ in 0..ACCOUNT_BUDGET {
+        post_login(&app, &email, WRONG).await;
+    }
+    let (status, _) = post_login(&app, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    let restarted = build_app_state(state.service_context.db_pool.clone()).await;
+    restarted
+        .admin_exists_observed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (status, _) = post_login(&merged_router(restarted), &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+}

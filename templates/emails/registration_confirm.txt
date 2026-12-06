@@ -1,0 +1,15 @@
+Hello,
+
+Someone asked to register this email address for {{ event_title }}
+({{ event_when }}). If it was you, open the link below to finish
+registering:
+
+{{ confirm_url }}
+
+This link expires in {{ expires_minutes }} minutes and can only be used once.
+Your place is not held until you confirm.
+
+If you didn't ask to register, you can ignore this message — nothing
+happens unless the link is used.
+
+— {{ org_name }}

@@ -1,6 +1,7 @@
 //! Registration for an event — the seat/charge/release state machine
-//! behind `POST /portal/api/events/:id/rsvp` (members) and
-//! `POST /public/events/:id/register` (guests).
+//! behind `POST /portal/api/events/:id/rsvp` (members) and, for guests,
+//! the confirmation of a request made at
+//! `POST /public/events/:id/register` (see `guest_registration_service`).
 //!
 //! The one invariant: **never hold money for a seat that does not
 //! exist, and never hold a seat nobody paid for.** Everything here
@@ -154,7 +155,8 @@ impl EventRegistrationService {
     /// matches a member exactly.
     ///
     /// Callers are responsible for the protections in front of this
-    /// (rate limit, then bot challenge) and for the `publicly_registerable`
+    /// (proof that the caller holds `email`, see
+    /// `guest_registration_service`) and for the `publicly_registerable`
     /// check — this method is the money, not the door.
     pub async fn register_guest(
         &self,
@@ -181,6 +183,28 @@ impl EventRegistrationService {
 
         self.hold_and_charge(event, &attendee, event.guest_price_cents)
             .await
+    }
+
+    /// The refusals [`Self::register_guest`] gives whichever address
+    /// asks: a session sold only by class pass, or a guest price with no
+    /// payment processor to take it. Read-only. Lets a request be turned
+    /// away before a confirmation email goes out for something that could
+    /// never be confirmed; capacity is not part of it, because whether a
+    /// full event has room for a given address is that address's business.
+    pub async fn check_guest_door(&self, event: &Event) -> Result<()> {
+        if self
+            .series_of(event)
+            .await?
+            .is_some_and(|series| series.is_paid_for_guests())
+        {
+            return Err(pass_required());
+        }
+        if event.is_paid_for_guests() && self.stripe_handle.current().client.is_none() {
+            return Err(AppError::ServiceUnavailable(
+                "Payment processing is not configured".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// The class `event` is a session of, if any. A class sold by pass is

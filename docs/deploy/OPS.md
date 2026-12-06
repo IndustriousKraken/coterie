@@ -189,6 +189,80 @@ Key log lines to watch for:
 
 ---
 
+## Login lockout
+
+Too many failed sign-ins lock an account out of login for a while. This
+is intended behaviour, not a fault to be worked around: it is what stops
+someone guessing a member's password over the network.
+
+| Budget | Limit | Counted against |
+| --- | --- | --- |
+| Account | 5 failed attempts in 15 minutes | the email or username as typed (case and surrounding spaces ignored) |
+| Address | failures against 20 distinct accounts in 15 minutes | the client address (for IPv6, its /64) |
+| Second factor | 5 failed codes in 15 minutes | the member, on top of the account budget |
+
+How it behaves:
+
+- **Only failures count.** A successful sign-in spends nothing, and it
+  clears nothing either.
+- **While a budget is spent, the correct password is refused too.** The
+  attempt is answered `429 Too many login attempts` before the password
+  is looked at. That is the point of the limit: the submitted password
+  *is* the guess, so a limiter that still checked it "in case it is
+  right" would allow unlimited guessing. Refusing first caps an attacker
+  at 5 passwords per account per 15 minutes however many addresses they
+  use.
+- **The window slides.** Each failure stops counting 15 minutes after it
+  happened; nothing needs to be reset by hand.
+- **Budgets live in memory.** They are not in the database and do not
+  survive a restart.
+- The same budgets cover the portal form (`/login`), the JSON API
+  (`/auth/login`) and both second-factor steps, so switching surface buys
+  no extra attempts.
+
+The accepted cost: anyone who knows an account's email or username can
+keep that account locked by failing five times every 15 minutes. The
+account stays safe; its owner is inconvenienced. That trade was made on
+purpose — see the doc comment on `CredentialLimiter` in
+`src/api/state.rs`.
+
+### When an admin is locked out
+
+1. **Wait 15 minutes** after the last failed attempt, then sign in. If
+   the failures were your own typos, this is all there is to it.
+2. **Sign in with your other identifier.** The account budget is keyed
+   on what was typed, so if your email is locked your username usually is
+   not, and the reverse. This works from the portal login form, which
+   accepts either.
+3. **If someone is holding the account locked** (it relocks as soon as
+   the window passes), restart the service from a shell on the host and
+   sign in straight away:
+
+   ```bash
+   sudo systemctl restart coterie      # Alpine: rc-service coterie restart
+   ```
+
+   A restart empties every budget for everyone, attackers included, so
+   follow it by finding the source and blocking it at the firewall or
+   reverse proxy:
+
+   ```bash
+   sudo journalctl -u coterie --since "1 hour ago" | grep 'reason=rate_limited'
+   sudo journalctl -u coterie --since "1 hour ago" | grep 'event=auth.login' | grep denied
+   ```
+
+   Each line carries the caller's `ip`.
+
+A **password reset does not lift a lockout.** The reset itself works
+while the account is locked (it has its own budget), but the new
+password is refused until the window has passed. Reset only if you have
+actually forgotten the password.
+
+There is nothing to edit in the database, and no setting that turns the
+limit off.
+
+---
+
 ## Upgrading
 
 Migrations are embedded in the binary (via `sqlx::migrate!`). Templates
