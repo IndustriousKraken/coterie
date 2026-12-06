@@ -34,6 +34,8 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 ### Fixed
 
+## [v1.0.26] — 2026-12-05
+
 ### Security
 
 - Fulfils a Stripe Checkout only once the session reports it paid. Coterie credited dues, event seats and class passes on `checkout.session.completed` alone; with a delayed-notification payment method enabled on the Stripe account (ACH Direct Debit, SEPA, bank transfer) that event arrives days before the money does, and a debit that later failed left the benefit in place. Checkout sessions are now created for cards only, as saved-card setup already was, a completed-but-unpaid session grants nothing, and the two settlement events (`checkout.session.async_payment_succeeded` / `async_payment_failed`) are handled. Instances whose Stripe account accepts only cards were not affected.
