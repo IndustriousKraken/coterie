@@ -23,7 +23,10 @@ use crate::{
         EventRepository, MemberRepository, PaymentRepository, SavedCardRepository,
         ScheduledPaymentRepository,
     },
-    service::{membership_type_service::MembershipTypeService, settings_service::SettingsService},
+    service::{
+        audit_service::AuditService, membership_type_service::MembershipTypeService,
+        settings_service::SettingsService,
+    },
 };
 
 pub struct BillingService {
@@ -55,6 +58,7 @@ impl BillingService {
             member_repo.clone(),
             membership_type_service.clone(),
             settings_service.clone(),
+            Arc::new(AuditService::new(db_pool.clone())),
             integration_manager.clone(),
             email_sender.clone(),
             stripe_handle,

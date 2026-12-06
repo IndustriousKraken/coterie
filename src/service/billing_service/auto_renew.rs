@@ -27,7 +27,7 @@ use crate::{
         MemberRepository, PaymentRepository, SavedCardRepository, ScheduledPaymentRepository,
     },
     service::{
-        billing_service::notifications::dispatch_payment_receipt,
+        audit_service::AuditService, billing_service::notifications::dispatch_payment_receipt,
         membership_type_service::MembershipTypeService, settings_service::SettingsService,
     },
 };
@@ -48,6 +48,7 @@ pub struct AutoRenew {
     member_repo: Arc<dyn MemberRepository>,
     membership_type_service: Arc<MembershipTypeService>,
     settings_service: Arc<SettingsService>,
+    audit_service: Arc<AuditService>,
     integration_manager: Arc<IntegrationManager>,
     /// Sends the member a receipt after a successful Coterie-initiated
     /// charge — gated on a configured email provider. Shared with the
@@ -74,6 +75,7 @@ impl AutoRenew {
         member_repo: Arc<dyn MemberRepository>,
         membership_type_service: Arc<MembershipTypeService>,
         settings_service: Arc<SettingsService>,
+        audit_service: Arc<AuditService>,
         integration_manager: Arc<IntegrationManager>,
         email_sender: Arc<dyn EmailSender>,
         stripe_handle: Arc<StripeHandle>,
@@ -86,6 +88,7 @@ impl AutoRenew {
             member_repo,
             membership_type_service,
             settings_service,
+            audit_service,
             integration_manager,
             email_sender,
             stripe_handle,
@@ -642,6 +645,53 @@ impl AutoRenew {
         // after it was made still produced a renewal charge on the day
         // its (already-returned) coverage would have ended.
         let member = self.member_repo.find_by_id(sp.member_id).await?;
+
+        // Suspended is an admin cutting the member off and Pending is an
+        // account nobody has approved or paid for: charging either renews
+        // a membership the org has not granted. Expired stays chargeable,
+        // because a lapsed member paying is how dues are restored.
+        //
+        // Cancelled, as for retracted coverage below: Failed would list
+        // it on the billing dashboard as a card problem to chase, and
+        // Pending would be picked up again by every cycle. Nothing
+        // re-queues the renewal on reinstatement; the audit row says so.
+        if let Some(member) = member
+            .as_ref()
+            .filter(|m| matches!(m.status, MemberStatus::Suspended | MemberStatus::Pending))
+        {
+            let reason = format!("Member is {} — not charged", member.status.as_str());
+            tracing::info!(
+                "Cancelling scheduled payment {} for member {}: {}",
+                id,
+                sp.member_id,
+                reason,
+            );
+            self.scheduled_payment_repo
+                .update_status(id, ScheduledPaymentStatus::Cancelled, Some(reason))
+                .await?;
+            self.audit_service
+                .log(
+                    None,
+                    "cancel_scheduled_renewal",
+                    "member",
+                    &sp.member_id.to_string(),
+                    Some(&format!(
+                        "scheduled payment {} pending: ${:.2} due {}",
+                        id,
+                        sp.amount_cents as f64 / 100.0,
+                        sp.due_date,
+                    )),
+                    Some(&format!(
+                        "cancelled, card not charged: member is {}. Auto-renew is not \
+                         re-queued when the member is reinstated",
+                        member.status.as_str(),
+                    )),
+                    None,
+                )
+                .await;
+            return Ok(());
+        }
+
         if let Some(dues_paid_until) = member.and_then(|m| m.dues_paid_until) {
             if dues_paid_until.date_naive() < sp.due_date {
                 tracing::info!(

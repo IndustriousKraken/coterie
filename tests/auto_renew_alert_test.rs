@@ -195,9 +195,10 @@ async fn build_harness() -> Harness {
 // Seed helpers
 // ---------------------------------------------------------------------
 
-/// Insert a coterie_managed member with the seeded 'member' membership
-/// type, a stripe_customer_id (so charge_saved_card can find it), and
-/// a relative `dues_paid_until` 30 days out (per a14/a15 anchor rule).
+/// Insert an Active coterie_managed member with the seeded 'member'
+/// membership type, a stripe_customer_id (so charge_saved_card can find
+/// it), and a relative `dues_paid_until` 30 days out (per a14/a15 anchor
+/// rule).
 async fn seed_coterie_managed_member(pool: &SqlitePool) -> (Uuid, Uuid) {
     let repo = SqliteMemberRepository::new(pool.clone());
     let member = repo
@@ -224,7 +225,7 @@ async fn seed_coterie_managed_member(pool: &SqlitePool) -> (Uuid, Uuid) {
     sqlx::query(
         "UPDATE members \
          SET stripe_customer_id = ?, billing_mode = 'coterie_managed', \
-             membership_type_id = ?, dues_paid_until = ? \
+             membership_type_id = ?, dues_paid_until = ?, status = 'Active' \
          WHERE id = ?",
     )
     .bind(format!("cus_test_{}", member.id))
@@ -495,6 +496,112 @@ async fn a_refunded_membership_payment_does_not_renew() {
         !charged_the_card(&h.fake),
         "the member's card was never touched",
     );
+}
+
+async fn set_member_status(pool: &SqlitePool, member_id: Uuid, status: &str) {
+    sqlx::query("UPDATE members SET status = ? WHERE id = ?")
+        .bind(status)
+        .bind(member_id.to_string())
+        .execute(pool)
+        .await
+        .expect("set member status");
+}
+
+async fn scheduled_failure_reason(pool: &SqlitePool, id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT failure_reason FROM scheduled_payments WHERE id = ?")
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await
+        .expect("query scheduled_payments failure_reason")
+}
+
+/// (old_value, new_value) of each audit row recording a renewal the
+/// runner cancelled for this member.
+async fn cancelled_renewal_audits(pool: &SqlitePool, member_id: Uuid) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT old_value, new_value FROM audit_logs \
+         WHERE action = 'cancel_scheduled_renewal' AND entity_type = 'member' AND entity_id = ?",
+    )
+    .bind(member_id.to_string())
+    .fetch_all(pool)
+    .await
+    .expect("query audit_logs")
+}
+
+/// A member an admin has suspended, or whose account was never approved
+/// or paid for, is not charged a renewal. The renewal is cancelled, so
+/// later cycles leave it alone, and an audit row records why.
+#[tokio::test]
+async fn a_suspended_or_pending_member_is_not_charged_a_renewal() {
+    for status in ["Suspended", "Pending"] {
+        let h = build_harness().await;
+        let (member_id, _payment_id, scheduled_id) = seed_paid_member_due_for_renewal(&h).await;
+        set_member_status(&h.pool, member_id, status).await;
+
+        for cycle in 1..=2 {
+            let (succeeded, due) = h
+                .billing
+                .auto_renew
+                .run_billing_cycle()
+                .await
+                .expect("billing cycle");
+            assert_eq!(succeeded, 0, "{status}, cycle {cycle}");
+            assert_eq!(
+                due,
+                if cycle == 1 { 1 } else { 0 },
+                "{status}: the renewal is not picked up again after cycle 1"
+            );
+        }
+
+        assert!(!charged_the_card(&h.fake), "{status}: card untouched");
+        assert_eq!(
+            payments_count(&h.pool).await,
+            1,
+            "{status}: no renewal payment row"
+        );
+        assert_eq!(scheduled_status(&h.pool, scheduled_id).await, "cancelled");
+        assert_eq!(
+            scheduled_failure_reason(&h.pool, scheduled_id).await,
+            Some(format!("Member is {status} — not charged")),
+        );
+
+        let audits = cancelled_renewal_audits(&h.pool, member_id).await;
+        assert_eq!(
+            audits.len(),
+            1,
+            "{status}: one audit row, not one per cycle"
+        );
+        let (old_value, new_value) = &audits[0];
+        assert!(old_value.contains(&scheduled_id.to_string()), "{old_value}");
+        assert!(
+            new_value.contains(&format!("member is {status}")),
+            "{new_value}"
+        );
+        assert!(
+            admin_alerts(&h.recorded_events).is_empty(),
+            "{status}: not reported as a failed payment"
+        );
+    }
+}
+
+/// A lapsed member stays chargeable: paying is how dues are restored.
+#[tokio::test]
+async fn an_expired_member_is_still_charged_a_renewal() {
+    let h = build_harness().await;
+    let (member_id, _payment_id, scheduled_id) = seed_paid_member_due_for_renewal(&h).await;
+    set_member_status(&h.pool, member_id, "Expired").await;
+
+    h.billing
+        .auto_renew
+        .run_billing_cycle()
+        .await
+        .expect("billing cycle");
+
+    assert_eq!(scheduled_status(&h.pool, scheduled_id).await, "completed");
+    assert!(charged_the_card(&h.fake), "the saved card was charged");
+    assert!(cancelled_renewal_audits(&h.pool, member_id)
+        .await
+        .is_empty());
 }
 
 #[tokio::test]
