@@ -30,6 +30,8 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 ### Added
 
+- `coterie-provision install` and `update` now end with a warning when the server's certificate store trusts an emSign root, and print the commands that remove it. Private keys for emSign intermediate certificates are public, and the TLS library behind Coterie's Stripe client (rustls-webpki 0.101, through `async-stripe`) cannot reject them (RUSTSEC-2026-0382), so on a server that still trusts those roots, someone able to intercept its traffic to Stripe could impersonate Stripe. Debian 13 trusts them today. The tool changes nothing itself, because the certificate store is system-wide. On Debian and Ubuntu: `sudo sed -i 's|^mozilla/emSign|!mozilla/emSign|' /etc/ca-certificates.conf && sudo update-ca-certificates && sudo systemctl restart coterie`.
+
 ### Changed
 
 ### Fixed

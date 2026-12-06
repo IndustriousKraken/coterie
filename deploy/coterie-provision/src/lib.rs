@@ -3,6 +3,7 @@ pub mod checklist;
 pub mod env_template;
 pub mod fs_ops;
 pub mod github_api;
+pub mod host_trust;
 pub mod install;
 pub mod install_tree;
 pub mod output;

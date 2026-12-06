@@ -1207,3 +1207,23 @@ fn conformant_host_gets_no_conformance_section_and_exits_zero() {
         out.joined()
     );
 }
+
+#[test]
+fn a_host_that_trusts_an_emsign_root_is_told_how_to_stop() {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    let snap = FakeSnapshotter::new();
+    let fetch = FakeReleaseFetcher::new(releases_fixture());
+    let out = CaptureOutput::new();
+    stage_world(&fs);
+    checksum_matches(&sys);
+    fs.put(Path::new("/etc/ssl/certs/emSign_Root_CA_-_G1.pem"), b"");
+
+    let code = update::run_with_paths(base_args(), &sys, &fs, &snap, &fetch, &out, &paths(), NOW)
+        .expect("the warning does not fail the update");
+
+    assert_eq!(code, 0);
+    assert!(out.contains(CONFORMANCE_HEADER), "{}", out.joined());
+    assert!(out.contains("trusts 1 emSign root"), "{}", out.joined());
+    assert!(out.contains("update-ca-certificates"), "{}", out.joined());
+}

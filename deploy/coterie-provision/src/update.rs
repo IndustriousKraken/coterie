@@ -797,7 +797,25 @@ struct Finding {
 /// [`CHECKS`]; the reporting below does not change.
 type Check = fn(&dyn SystemCommand, &dyn FileSystem, &Path) -> Vec<Finding>;
 
-const CHECKS: &[Check] = &[shipped_units_are_enabled, install_tree_is_roots];
+const CHECKS: &[Check] = &[
+    shipped_units_are_enabled,
+    install_tree_is_roots,
+    no_distrusted_roots,
+];
+
+fn no_distrusted_roots(
+    _sys: &dyn SystemCommand,
+    fs: &dyn FileSystem,
+    _install_dir: &Path,
+) -> Vec<Finding> {
+    crate::host_trust::distrusted_roots(fs)
+        .into_iter()
+        .map(|(message, command)| Finding {
+            message,
+            command: command.to_string(),
+        })
+        .collect()
+}
 
 /// Can the account the server runs as write to anything root runs?
 ///

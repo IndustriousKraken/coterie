@@ -90,6 +90,11 @@ jobs:
       - name: Test
         run: cargo test --features test-utils
 
+      # The workspace root is a package, so the step above runs only its
+      # tests; the provisioning tool's flow tests sit behind a feature.
+      - name: Test coterie-provision
+        run: cargo test -p coterie-provision --features test-support
+
       # Warm the exact artifacts the Release build needs (musl-static, release
       # profile). Only on the default branch, for the same reason the cache
       # saves there: a cache written from any other ref is one tag builds
@@ -239,30 +244,31 @@ jobs:
           # is the routine cargo cadence keeping those lines current, not these
           # waivers.
           #
-          # NOT waived, and this job fails on it until that changes:
-          # RUSTSEC-2026-0382 — rustls-webpki 0.101.7 accepts a certificate path
-          # through the distrusted emSign intermediates, whose private keys are
-          # public. The fix is a list of those keys compiled into 0.103.16.
-          # 0.101.7 has no such list, so all that stands between it and a forged
-          # api.stripe.com certificate is whether an emSign root is still a
-          # trust anchor — and this client's anchors are the host's CA bundle.
-          # Distributions have been withdrawing those roots (Ubuntu's
-          # ca-certificates 20260816 and 20261130 blacklist or drop them), so on
-          # a host that has taken its updates the path does not verify. On one
-          # that has not, anyone on the network path to Stripe can present a
-          # certificate this client accepts and read the secret key off the
-          # request.
-          #
-          # "Unreachable provided the host is patched" is a risk somebody
-          # accepts, not a property of this application, so it is not recorded
-          # as a waiver in passing. The exits are async-stripe 1.x, or a waiver
-          # added on purpose that names the host condition it depends on.
+          # RUSTSEC-2026-0382 (rustls-webpki 0.101.7) — waived ON A CONDITION
+          # THE HOST HAS TO MEET, which is different in kind from the waivers
+          # above and is recorded separately for that reason.
+          #     The advisory: 0.101.7 accepts a certificate path through the
+          #     distrusted emSign intermediates, whose private keys are public.
+          #     The fix is a list of those keys compiled into 0.103.16; 0.101.7
+          #     has no such list and no release that adds one.
+          #     Reachability: the Stripe client's trust anchors are the host's
+          #     CA bundle (`with_native_roots()`), so a forged api.stripe.com
+          #     certificate verifies exactly when the host still trusts an
+          #     emSign root. Debian 13's ca-certificates 20250419+deb13u1 does.
+          #     The condition: the host trusts no emSign root. Nothing in the
+          #     application can enforce that, so `coterie-provision` checks it
+          #     at the end of every install and update and prints the commands
+          #     that remove the roots (deploy/coterie-provision/src/host_trust.rs).
+          #     It changes nothing itself: the trust store is system-wide.
+          #     Exit: async-stripe 1.x, still a release candidate on 2026-12-05.
+          #     Revisit with the other async-stripe waivers, 2027-03-05.
           cargo audit \
             --ignore RUSTSEC-2026-0104 \
             --ignore RUSTSEC-2026-0098 \
             --ignore RUSTSEC-2026-0099 \
             --ignore RUSTSEC-2026-0349 \
             --ignore RUSTSEC-2026-0346 \
+            --ignore RUSTSEC-2026-0382 \
             --ignore RUSTSEC-2026-0258
 
   # The `# vX.Y.Z` beside every pinned SHA is decorative — GitHub resolves the

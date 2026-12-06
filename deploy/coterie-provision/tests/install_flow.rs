@@ -217,6 +217,41 @@ fn test_mode_emits_checklist_to_output() {
 }
 
 #[test]
+fn an_install_on_a_host_that_trusts_an_emsign_root_ends_with_a_warning() {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    stage_fake_install_state(&fs);
+    fs.put(
+        std::path::Path::new("/etc/ssl/certs/emSign_Root_CA_-_G1.pem"),
+        b"",
+    );
+    let out = CaptureOutput::new();
+
+    install::run(test_mode_args(), &sys, &fs, &MockPrompter::new(), &out)
+        .expect("the warning does not fail the install");
+
+    assert!(
+        out.contains("WARNING: This server trusts 1 emSign root"),
+        "{}",
+        out.joined()
+    );
+    assert!(out.contains("update-ca-certificates"), "{}", out.joined());
+}
+
+#[test]
+fn an_install_on_a_host_without_those_roots_prints_no_warning() {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    stage_fake_install_state(&fs);
+    let out = CaptureOutput::new();
+
+    install::run(test_mode_args(), &sys, &fs, &MockPrompter::new(), &out)
+        .expect("install succeeds");
+
+    assert!(!out.contains("emSign"), "{}", out.joined());
+}
+
+#[test]
 fn live_mode_does_not_emit_checklist() {
     let mut args = base_args();
     args.enable_stripe = Some(true);

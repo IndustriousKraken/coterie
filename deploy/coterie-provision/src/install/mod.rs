@@ -228,6 +228,11 @@ pub fn run<S: SystemCommand, F: FileSystem, P: Prompter, O: Output>(
     }
 
     print_exit_summary(&inputs);
+    if let Some((message, command)) = crate::host_trust::distrusted_roots(fs) {
+        output.println("");
+        output.println(&format!("WARNING: {message}"));
+        output.println(&format!("  To stop trusting them: {command}"));
+    }
     Ok(())
 }
 
