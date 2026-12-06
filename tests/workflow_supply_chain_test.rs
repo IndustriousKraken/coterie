@@ -354,20 +354,82 @@ fn no_workflow_token_carries_write_scope_except_release() {
             .collect();
 
         if name == "release.yml" {
-            // The model the others were brought up to: one scope, the narrowest
-            // that works, with a comment saying why.
+            // The model the others were brought up to: the narrowest scopes
+            // that work, each with a comment saying why. `contents` creates the
+            // release; `id-token` and `attestations` are what signing and
+            // recording a build-provenance attestation take, and nothing else
+            // in the workflow may use them.
+            let mut granted: Vec<&str> = writes
+                .iter()
+                .map(|(scope, value)| {
+                    assert_eq!(value, "write", "release.yml: {scope}: {value}");
+                    scope.as_str()
+                })
+                .collect();
+            granted.sort_unstable();
             assert_eq!(
-                writes.len(),
-                1,
-                "release.yml should need exactly one write scope, found {writes:?}"
+                granted,
+                ["attestations", "contents", "id-token"],
+                "release.yml should need exactly these write scopes"
             );
-            assert_eq!(writes[0], &("contents".to_string(), "write".to_string()));
         } else {
             assert!(
                 writes.is_empty(),
                 "{name} grants {writes:?}; it reads the repository and nothing else"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release attestations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_release_tarball_is_attested_before_it_is_published() {
+    let text = fs::read_to_string(workflows_dir().join("release.yml")).expect("readable");
+    let blocks = steps(&text);
+    let position = |needle: &str| {
+        blocks
+            .iter()
+            .position(|block| block.contains(needle))
+            .unwrap_or_else(|| panic!("release.yml has no step containing `{needle}`"))
+    };
+    let staged = position("name: Stage release artifacts");
+    let attested = position("uses: actions/attest-build-provenance@");
+    let published = position("uses: softprops/action-gh-release@");
+    assert!(
+        staged < attested && attested < published,
+        "attest what was staged, and before it can be downloaded"
+    );
+
+    // The subject is a glob over dist/, so it has to match every tarball
+    // the publish step uploads — and only tarballs.
+    let attest = &blocks[attested];
+    assert!(
+        attest.contains("subject-path: dist/*.tar.gz"),
+        "the attestation covers the tarballs in dist/:\n{attest}"
+    );
+    let uploaded: Vec<&str> = blocks[published]
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("dist/"))
+        .collect();
+    let tarballs: Vec<&&str> = uploaded.iter().filter(|l| l.ends_with(".tar.gz")).collect();
+    assert_eq!(
+        tarballs.len(),
+        2,
+        "the app and the provisioner: {uploaded:?}"
+    );
+    for file in &uploaded {
+        assert!(
+            file.ends_with(".tar.gz") || file.ends_with(".tar.gz.sha256"),
+            "an uploaded file that is neither attested nor a checksum: {file}"
+        );
+        assert!(
+            !file["dist/".len()..].contains('/'),
+            "an uploaded file the dist/*.tar.gz glob would not reach: {file}"
+        );
     }
 }
 

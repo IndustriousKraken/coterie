@@ -35,6 +35,7 @@ fn base_args() -> UpdateArgs {
     UpdateArgs {
         tag: None,
         install_dir: Some(PathBuf::from(INSTALL)),
+        allow_unattested: false,
         skip_root_check: true,
         // Keep the smoke-test poll loop fast in tests.
         smoke_test_interval: Some(Duration::from_millis(1)),
@@ -49,6 +50,7 @@ fn stage_world(fs: &FakeFs) {
     fs.put(Path::new("/opt/coterie/VERSION"), b"v1.0.0\noldsha\n");
     fs.put(Path::new("/opt/coterie/coterie"), b"old-coterie");
     fs.put(Path::new("/opt/coterie/seed"), b"old-seed");
+    fs.put(Path::new("/opt/coterie/create_admin"), b"old-create-admin");
     fs.create_dir_all(Path::new("/opt/coterie/static")).unwrap();
     fs.put(Path::new("/opt/coterie/static/app.css"), b"old-css");
     fs.create_dir_all(Path::new("/opt/coterie/migrations"))
@@ -72,6 +74,10 @@ fn stage_world(fs: &FakeFs) {
     fs.put(
         Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/seed"),
         b"new-seed",
+    );
+    fs.put(
+        Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/create_admin"),
+        b"new-create-admin",
     );
     fs.put(
         Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/.env.example"),
@@ -108,6 +114,10 @@ fn stage_world(fs: &FakeFs) {
     fs.put(
         Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/deploy/restore.sh"),
         b"new-restore",
+    );
+    fs.put(
+        Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/deploy/set-ownership.sh"),
+        b"new-set-ownership",
     );
     fs.put(
         Path::new("/work/coterie-v1.1.0-x86_64-linux-musl/deploy/coterie-backup.timer"),
@@ -266,7 +276,10 @@ fn success_path_never_writes_env_or_database() {
         "live database file must be untouched"
     );
 
-    // And no fs op ever targeted .env or the DB file.
+    // And no fs op ever targeted .env or the DB file. (The update does
+    // set .env's owner and mode — see
+    // `update_takes_the_install_tree_from_the_service_account` — but
+    // never opens it for writing.)
     use coterie_provision::test_support::FsOp;
     let touched_protected = fs.ops.borrow().iter().any(|op| {
         let p = match op {
@@ -702,6 +715,408 @@ fn update_never_activates_a_unit_or_writes_outside_the_install_dir() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// The seed binary
+// ---------------------------------------------------------------------
+
+/// `seed` creates accounts with fixed, published passwords. The staged
+/// world has one installed by an earlier release AND one in the tarball
+/// (what rolling back to such a release looks like): the update removes
+/// the first and never places the second.
+#[test]
+fn update_removes_an_installed_seed_binary_and_never_places_one() {
+    let (_sys, fs, out) = updated_world();
+
+    assert!(
+        fs.get(Path::new("/opt/coterie/seed")).is_none(),
+        "the seed binary must not survive an update"
+    );
+    assert!(fs.get(Path::new("/opt/coterie/seed.new")).is_none());
+    assert!(
+        out.contains("Removed /opt/coterie/seed"),
+        "the operator is told; got:\n{}",
+        out.joined()
+    );
+    use coterie_provision::test_support::FsOp;
+    for op in fs.ops.borrow().iter() {
+        if let FsOp::CopyFile(_, to) | FsOp::Rename(_, to) | FsOp::Write(to, _) = op {
+            assert!(
+                !to.to_string_lossy().contains("seed"),
+                "the update placed {}",
+                to.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_host_with_no_seed_binary_is_told_nothing_about_one() {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    let snap = FakeSnapshotter::new();
+    let fetch = FakeReleaseFetcher::new(releases_fixture());
+    let out = CaptureOutput::new();
+    stage_world(&fs);
+    checksum_matches(&sys);
+    fs.remove_file(Path::new("/opt/coterie/seed")).unwrap();
+
+    update::run_with_paths(base_args(), &sys, &fs, &snap, &fetch, &out, &paths(), NOW)
+        .expect("update should succeed");
+
+    assert!(!out.contains("seed"), "{}", out.joined());
+}
+
+// ---------------------------------------------------------------------
+// Release authenticity: the attestation, when gh can check it
+// ---------------------------------------------------------------------
+
+const TARBALL: &str = "/work/coterie-v1.1.0-x86_64-linux-musl.tar.gz";
+const GH_VERIFY: &[&str] = &[
+    "attestation",
+    "verify",
+    TARBALL,
+    "--repo",
+    "IndustriousKraken/coterie",
+];
+
+fn exit(status: i32, stderr: &str) -> CommandOutput {
+    CommandOutput {
+        status,
+        stdout: String::new(),
+        stderr: stderr.to_string(),
+    }
+}
+
+/// Run an update over the standard world with `prepare` applied to the
+/// fake system first.
+fn update_with_gh(
+    args: UpdateArgs,
+    prepare: impl FnOnce(&FakeSystem),
+) -> (
+    anyhow::Result<i32>,
+    FakeSystem,
+    FakeSnapshotter,
+    CaptureOutput,
+) {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    let snap = FakeSnapshotter::new();
+    let fetch = FakeReleaseFetcher::new(releases_fixture());
+    let out = CaptureOutput::new();
+    stage_world(&fs);
+    checksum_matches(&sys);
+    prepare(&sys);
+    let result = update::run_with_paths(args, &sys, &fs, &snap, &fetch, &out, &paths(), NOW);
+    (result, sys, snap, out)
+}
+
+fn notices(out: &CaptureOutput) -> Vec<String> {
+    out.lines
+        .borrow()
+        .iter()
+        .filter(|l| l.contains("NOT verified"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_verified_attestation_is_reported_and_checked_before_anything_changes() {
+    // FakeSystem answers every gh call with exit 0: installed, logged
+    // in, attestation good.
+    let (result, sys, _snap, out) = update_with_gh(base_args(), |_| {});
+
+    assert_eq!(result.expect("update succeeds"), 0);
+    assert!(
+        sys.called_with("gh", GH_VERIFY),
+        "gh was asked about the tarball"
+    );
+    assert!(
+        out.contains("Attestation verified: coterie-v1.1.0-x86_64-linux-musl.tar.gz"),
+        "{}",
+        out.joined()
+    );
+    assert!(notices(&out).is_empty(), "{}", out.joined());
+
+    let i_sha = first_call_index(&sys, "sha256sum", None);
+    let i_gh = first_call_index(&sys, "gh", Some("--repo"));
+    let i_tar = first_call_index(&sys, "tar", None);
+    let i_stop = first_call_index(&sys, "systemctl", Some("stop"));
+    assert!(i_sha < i_gh, "the checksum is still checked, and first");
+    assert!(
+        i_gh < i_tar,
+        "nothing is unpacked from a tarball that has not been verified"
+    );
+    assert!(i_gh < i_stop);
+}
+
+#[test]
+fn a_failed_attestation_stops_the_update_before_anything_changes() {
+    let (result, sys, snap, _out) = update_with_gh(base_args(), |sys| {
+        sys.respond_to("gh", GH_VERIFY, exit(1, "Error: no attestations found"));
+    });
+
+    let err = result.expect_err("an unattested tarball must not be installed");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("not attested") && msg.contains("no attestations found"),
+        "the error says why, with gh's own words: {msg}"
+    );
+    assert!(
+        msg.contains("COTERIE_ALLOW_UNATTESTED=1"),
+        "and how to install a pre-attestation release on purpose: {msg}"
+    );
+    assert_eq!(snap.call_count(), 0, "no snapshot");
+    assert_eq!(sys.call_count("tar"), 0, "nothing unpacked");
+    assert!(!sys.called_with("systemctl", &["stop", "coterie"]));
+}
+
+#[test]
+fn an_operator_can_install_an_unattested_release_on_purpose() {
+    let mut args = base_args();
+    args.allow_unattested = true;
+    let (result, _sys, _snap, out) = update_with_gh(args, |sys| {
+        sys.respond_to("gh", GH_VERIFY, exit(1, "Error: no attestations found"));
+    });
+
+    assert_eq!(result.expect("the override lets the update through"), 0);
+    assert!(
+        out.contains("WARNING: coterie-v1.1.0-x86_64-linux-musl.tar.gz has NO valid attestation"),
+        "{}",
+        out.joined()
+    );
+}
+
+/// gh is not a requirement. Each way of not having a usable one leaves
+/// the checksum check in force and says, in one line, that authenticity
+/// was not verified and how to enable it.
+#[test]
+fn without_a_usable_gh_the_update_proceeds_and_says_what_was_not_verified() {
+    type Prepare = fn(&FakeSystem);
+    let cases: [(&str, Prepare); 3] = [
+        ("gh is not installed", |sys| sys.fail_cmd("gh")),
+        ("this gh has no 'attestation' command", |sys| {
+            // Debian 13's packaged gh (2.46) predates `gh attestation`.
+            sys.respond_to(
+                "gh",
+                &["attestation", "verify", "--help"],
+                exit(1, "unknown command \"attestation\" for \"gh\""),
+            )
+        }),
+        ("gh is not logged in to github.com", |sys| {
+            sys.respond_to(
+                "gh",
+                &["auth", "status", "--hostname", "github.com"],
+                exit(1, "You are not logged into any GitHub hosts."),
+            )
+        }),
+    ];
+    for (why, prepare) in cases {
+        let (result, sys, snap, out) = update_with_gh(base_args(), prepare);
+
+        assert_eq!(result.expect(why), 0, "{why}");
+        let said = notices(&out);
+        assert_eq!(said.len(), 1, "{why}: exactly one notice line: {said:?}");
+        assert!(
+            said[0].starts_with("NOTICE: authenticity of coterie-v1.1.0-x86_64-linux-musl.tar.gz NOT verified (checksum only)")
+                && said[0].contains(why)
+                && said[0].contains("gh auth login")
+                && !said[0].contains('\n'),
+            "{why}: {}",
+            said[0]
+        );
+        assert!(
+            !sys.called_with("gh", GH_VERIFY),
+            "{why}: a gh that cannot check is not asked to"
+        );
+        // The checksum check is not what was skipped.
+        assert_eq!(sys.call_count("sha256sum"), 1, "{why}");
+        assert_eq!(snap.call_count(), 1, "{why}: the update went ahead");
+    }
+}
+
+#[test]
+fn a_bad_checksum_is_refused_whatever_gh_would_have_said() {
+    let (result, sys, _snap, _out) = update_with_gh(base_args(), |sys| {
+        sys.respond_to_cmd(
+            "sha256sum",
+            CommandOutput {
+                status: 0,
+                stdout: format!("00000000ffff  {TARBALL}\n"),
+                stderr: String::new(),
+            },
+        );
+    });
+
+    assert!(format!("{:#}", result.unwrap_err()).contains("checksum"));
+    assert_eq!(sys.call_count("gh"), 0);
+}
+
+// ---------------------------------------------------------------------
+// Ownership of the install tree
+// ---------------------------------------------------------------------
+
+/// Every recorded command, as one line each.
+fn command_lines(sys: &FakeSystem) -> Vec<String> {
+    sys.calls
+        .borrow()
+        .iter()
+        .map(|c| format!("{} {}", c.cmd, c.args.join(" ")))
+        .collect()
+}
+
+/// An install made by an earlier release has a tree the `coterie`
+/// account owns. Root runs the scripts in that tree, so the update takes
+/// it back: everything root:root, `.env` root:coterie 0640.
+#[test]
+fn update_takes_the_install_tree_from_the_service_account() {
+    let (sys, fs, _out) = updated_world();
+    let lines = command_lines(&sys);
+
+    assert!(
+        lines.iter().any(|l| l == "chown root:root /opt/coterie"),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("find -H /opt/coterie ")
+            && l.ends_with("-exec chown -h root:root {} +")),
+        "everything in the tree becomes root's: {lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("find /opt/coterie/.env ")
+                && l.contains("-type f")
+                && l.contains("chown root:coterie {} +")
+                && l.contains("chmod 0640 {} +")),
+        ".env becomes root:coterie 0640, and only if it is a regular file: {lines:#?}"
+    );
+
+    // Nothing is given to the service account, by either seam.
+    use coterie_provision::test_support::FsOp;
+    assert!(
+        !fs.ops
+            .borrow()
+            .iter()
+            .any(|op| matches!(op, FsOp::Chown(..))),
+        "the update chowns through the walk above and nothing else"
+    );
+    for line in &lines {
+        if line.contains("coterie:coterie") || line.contains("chown coterie") {
+            panic!("the update gave something to the service account: {line}");
+        }
+    }
+
+    // The ownership is in place before the service comes back up, so the
+    // health check covers it.
+    let walk = lines
+        .iter()
+        .position(|l| l.contains("chown -h root:root"))
+        .unwrap();
+    let start = lines
+        .iter()
+        .position(|l| l == "systemctl start coterie")
+        .unwrap();
+    assert!(walk < start);
+}
+
+#[test]
+fn update_leaves_a_data_directory_inside_the_tree_to_the_service() {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    let snap = FakeSnapshotter::new();
+    let fetch = FakeReleaseFetcher::new(releases_fixture());
+    let out = CaptureOutput::new();
+    stage_world(&fs);
+    checksum_matches(&sys);
+    // The older staging layout: the database lives in /opt/coterie/data.
+    fs.create_dir_all(Path::new("/opt/coterie/data")).unwrap();
+    fs.put(Path::new("/opt/coterie/data/coterie.db"), b"DBDATA");
+
+    update::run_with_paths(base_args(), &sys, &fs, &snap, &fetch, &out, &paths(), NOW)
+        .expect("update should succeed");
+
+    for line in command_lines(&sys) {
+        if line.starts_with("find -H /opt/coterie ") {
+            assert!(
+                line.contains("-o -path /opt/coterie/data ) -prune"),
+                "every walk stops at the data directory: {line}"
+            );
+        }
+        assert!(
+            !line.contains("chown") || !line.ends_with("/opt/coterie/data"),
+            "{line}"
+        );
+    }
+    assert!(
+        out.contains("Left to the coterie account") && out.contains("/opt/coterie/data"),
+        "the operator is told what the service account keeps; got:\n{}",
+        out.joined()
+    );
+}
+
+#[test]
+fn update_replaces_create_admin_with_the_releases() {
+    let (_sys, fs, _out) = updated_world();
+
+    assert_eq!(
+        fs.get(Path::new("/opt/coterie/create_admin")).as_deref(),
+        Some(&b"new-create-admin"[..]),
+        "root runs create_admin; it comes from the release, not from the old tree"
+    );
+    assert!(fs.get(Path::new("/opt/coterie/create_admin.new")).is_none());
+}
+
+#[test]
+fn a_tree_the_service_account_still_owns_is_named_and_the_update_still_succeeds() {
+    let sys = FakeSystem::new();
+    let fs = FakeFs::new();
+    let snap = FakeSnapshotter::new();
+    let fetch = FakeReleaseFetcher::new(releases_fixture());
+    let out = CaptureOutput::new();
+    stage_world(&fs);
+    checksum_matches(&sys);
+    // The ownership could not be changed (say the filesystem refused),
+    // so the query after the update still finds the old owner.
+    sys.respond_to_cmd(
+        "find",
+        CommandOutput {
+            status: 0,
+            stdout: "/opt/coterie/deploy\n/opt/coterie/deploy/update.sh\n".to_string(),
+            stderr: String::new(),
+        },
+    );
+    sys.respond_to_cmd(
+        "stat",
+        CommandOutput {
+            status: 0,
+            stdout: "coterie:coterie 640 regular file\n".to_string(),
+            stderr: String::new(),
+        },
+    );
+
+    let code = update::run_with_paths(base_args(), &sys, &fs, &snap, &fetch, &out, &paths(), NOW)
+        .expect("a discrepancy must not fail the update");
+
+    assert_eq!(code, 0, "an advisory finding still exits 0");
+    assert!(out.contains(CONFORMANCE_HEADER), "{}", out.joined());
+    assert!(
+        out.contains("/opt/coterie/deploy and 1 more under /opt/coterie not owned by root:root"),
+        "the finding names what is wrong; got:\n{}",
+        out.joined()
+    );
+    assert!(
+        out.contains("sudo /opt/coterie/deploy/set-ownership.sh"),
+        "and the command that fixes it; got:\n{}",
+        out.joined()
+    );
+    assert!(
+        out.contains("/opt/coterie/.env is coterie:coterie 640")
+            && out.contains("sudo chown root:coterie /opt/coterie/.env"),
+        "the .env finding too; got:\n{}",
+        out.joined()
+    );
 }
 
 // ---------------------------------------------------------------------

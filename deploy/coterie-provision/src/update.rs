@@ -11,21 +11,27 @@
 //!    service.
 //! 3. Download the prebuilt release tarball + its `.sha256`, verify the
 //!    checksum, and abort before any change on mismatch. Never compiles
-//!    on the host.
+//!    on the host. When `gh` can check it, the tarball's build
+//!    attestation must verify too; when it cannot, one NOTICE line says
+//!    the release's authenticity was not verified.
 //! 4. Take a pre-update `VACUUM INTO` database snapshot BEFORE stopping
 //!    the service or swapping any file. Abort on snapshot failure.
 //! 5. Stop the service, place the new binaries (retaining the previous
 //!    `coterie` as `coterie.prev`), replace `static`/`migrations`
 //!    wholesale, refresh `.env.example` and the bundled `deploy/` ops
 //!    scripts (each replaced file retained as `<name>.prev`), and write
-//!    the new `VERSION`. Never writes `.env` or the live database, and
-//!    never installs, enables, or reloads a systemd unit.
+//!    the new `VERSION`. Then make the install tree root's
+//!    ([`crate::install_tree`]): everything in it `root:root`, `.env`
+//!    `root:coterie 0640`. Never writes the contents of `.env` or the
+//!    live database, and never installs, enables, or reloads a systemd
+//!    unit.
 //! 6. Start the service and run the `/health` smoke test. On failure,
 //!    restore `coterie.prev`, restart, and exit non-zero with guidance
 //!    that the pre-update snapshot may need restoring if a migration
 //!    already ran.
 //! 7. Report — never resolve — host state the release expects but does
-//!    not find, chiefly a shipped unit the host has never enabled. The
+//!    not find: a shipped unit the host has never enabled, or an install
+//!    tree the service account can still write to. The
 //!    report is advisory: it exits zero, and a conformant host sees
 //!    nothing at all.
 //!
@@ -40,6 +46,7 @@ use std::time::Duration;
 
 use crate::fs_ops::FileSystem;
 use crate::install::{self, SMOKE_TEST_BUDGET, SMOKE_TEST_INTERVAL};
+use crate::install_tree;
 use crate::output::Output;
 use crate::system::SystemCommand;
 use crate::version_selector;
@@ -138,6 +145,9 @@ pub struct UpdateArgs {
     /// Override the install dir (default `/opt/coterie`). Tests point
     /// this at a temp dir.
     pub install_dir: Option<PathBuf>,
+    /// Proceed on the checksum alone when `gh` checked the release's
+    /// attestation and it did not verify.
+    pub allow_unattested: bool,
     /// Test-only escape hatch. The CLI never sets this. Production always
     /// enforces the root check.
     #[doc(hidden)]
@@ -282,6 +292,7 @@ where
     // --- 4. Verify checksum (abort before any service/file change) ---
     verify_checksum(sys, fs, &tarball_path, &sha_path).context("verifying release checksum")?;
     output.println("Checksum verified.");
+    verify_attestation(sys, &tarball_path, args.allow_unattested, output)?;
 
     // --- 5. Extract --------------------------------------------------
     extract(sys, &tarball_path, &paths.work_dir, output)?;
@@ -311,7 +322,17 @@ where
     )?;
 
     // --- 8. Swap binaries, retaining the previous one ----------------
+    // The tree becomes root's BEFORE anything is written into it: an
+    // install made by an earlier release left it writable by the
+    // service account, and root does not write into a directory someone
+    // else can rearrange.
+    install_tree::take_ownership(sys, fs, &paths.install_dir, output);
+
     swap_binaries(fs, &stage_dir, &paths.install_dir, &target_tag, output)?;
+
+    // Before the restart, so the health check below runs against the
+    // modes the instance will keep.
+    install_tree::set_modes(sys, fs, &paths.install_dir, output);
 
     // --- 9. Restart, smoke test, rollback on failure -----------------
     let interval = args.smoke_test_interval.unwrap_or(SMOKE_TEST_INTERVAL);
@@ -439,6 +460,85 @@ where
     Ok(())
 }
 
+/// Check the tarball's build-provenance attestation with `gh`, when
+/// there is a `gh` that can.
+///
+/// The `.sha256` comes from the same release as the tarball, so it
+/// catches a corrupted download and nothing else: whoever can replace
+/// the asset can replace its checksum. The attestation is signed by the
+/// release workflow's identity and recorded outside the release.
+///
+/// `gh` is not required. Not installed, too old to have `gh
+/// attestation`, or not logged in: the checksum stands alone and one
+/// NOTICE line says so. Able to check and the check fails: the update
+/// stops here, before anything on the host has changed — including for
+/// a release cut before attestations existed, which is
+/// indistinguishable from a replaced asset. `allow_unattested` is the
+/// operator saying they mean to install one of those.
+fn verify_attestation<S: SystemCommand, O: Output>(
+    sys: &S,
+    tarball: &Path,
+    allow_unattested: bool,
+    output: &O,
+) -> Result<()> {
+    let name = tarball
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let unverified = |why: &str| {
+        output.println(&format!(
+            "NOTICE: authenticity of {name} NOT verified (checksum only): {why}. \
+             To verify release attestations: install GitHub CLI 2.49+ from \
+             https://cli.github.com (Debian's own gh package is older) and run \
+             'gh auth login' as root."
+        ));
+        Ok(())
+    };
+    match sys.run("gh", &["attestation", "verify", "--help"]) {
+        Err(_) => return unverified("gh is not installed"),
+        Ok(out) if !out.success() => return unverified("this gh has no 'attestation' command"),
+        Ok(_) => {}
+    }
+    let logged_in = sys
+        .run("gh", &["auth", "status", "--hostname", "github.com"])
+        .is_ok_and(|out| out.success());
+    if !logged_in {
+        return unverified("gh is not logged in to github.com");
+    }
+
+    let tarball_str = tarball.to_string_lossy();
+    let out = sys.run(
+        "gh",
+        &[
+            "attestation",
+            "verify",
+            tarball_str.as_ref(),
+            "--repo",
+            REPO,
+        ],
+    )?;
+    if out.success() {
+        output.println(&format!(
+            "Attestation verified: {name} was built by the {REPO} release workflow."
+        ));
+        return Ok(());
+    }
+    if allow_unattested {
+        output.println(&format!(
+            "WARNING: {name} has NO valid attestation; continuing on its checksum alone \
+             because COTERIE_ALLOW_UNATTESTED / --allow-unattested is set."
+        ));
+        return Ok(());
+    }
+    Err(anyhow!(
+        "{name} is not attested as built by {REPO} — refusing to install it.\n{}{}\n\
+         A release cut before attestations were introduced has none. To install one \
+         anyway, re-run with COTERIE_ALLOW_UNATTESTED=1.",
+        out.stdout,
+        out.stderr
+    ))
+}
+
 fn extract<S: SystemCommand, O: Output>(
     sys: &S,
     tarball: &Path,
@@ -476,7 +576,9 @@ fn run_checked<S: SystemCommand>(sys: &S, cmd: &str, args: &[&str], desc: &str) 
 /// Place the new binaries (retaining the prior `coterie` as
 /// `coterie.prev`), replace `static`/`migrations` wholesale, refresh
 /// `.env.example` and `deploy/`, and record the new `VERSION`. Never
-/// writes `.env` or the live database file.
+/// writes `.env` or the live database file. Everything placed here is
+/// created by root and stays root's; nothing is handed to the service
+/// account.
 fn swap_binaries<F: FileSystem, O: Output>(
     fs: &F,
     stage_dir: &Path,
@@ -487,18 +589,32 @@ fn swap_binaries<F: FileSystem, O: Output>(
     let coterie = install_dir.join("coterie");
     let coterie_new = install_dir.join("coterie.new");
     let coterie_prev = install_dir.join("coterie.prev");
-    let seed = install_dir.join("seed");
-    let seed_new = install_dir.join("seed.new");
 
     // Place the new binaries alongside first. copy_file (not rename) is
     // cross-device-safe — the work dir may be on a different mount.
     fs.copy_file(&stage_dir.join("coterie"), &coterie_new)
         .context("staging the new coterie binary")?;
     fs.chmod(&coterie_new, 0o755)?;
-    if fs.is_file(&stage_dir.join("seed")) {
-        fs.copy_file(&stage_dir.join("seed"), &seed_new)
-            .context("staging the new seed binary")?;
-        fs.chmod(&seed_new, 0o755)?;
+
+    // `seed` creates accounts with fixed, published passwords. Earlier
+    // releases shipped and installed it; it is never placed now — not
+    // even when the tarball carries one, as a rollback target will —
+    // and a copy an earlier release left behind is removed.
+    for name in ["seed", "seed.new"] {
+        let path = install_dir.join(name);
+        if !fs.exists(&path) && !fs.is_symlink(&path) {
+            continue;
+        }
+        match fs.remove_file(&path) {
+            Ok(()) => output.println(&format!(
+                "Removed {} (the sample-data seeder does not belong on a production host).",
+                path.display()
+            )),
+            Err(e) => output.println(&format!(
+                "WARNING: could not remove {}: {e:#}",
+                path.display()
+            )),
+        }
     }
 
     // Retain the currently-installed coterie binary for instant,
@@ -512,13 +628,22 @@ fn swap_binaries<F: FileSystem, O: Output>(
         ));
     }
 
+    // create_admin is what an operator runs as root to recover admin
+    // access, long after the install that placed it. Keep it the
+    // release's own, in step with the schema the release migrates to.
+    let create_admin_src = stage_dir.join("create_admin");
+    if fs.is_file(&create_admin_src) {
+        let create_admin_new = install_dir.join("create_admin.new");
+        fs.copy_file(&create_admin_src, &create_admin_new)
+            .context("staging the new create_admin binary")?;
+        fs.chmod(&create_admin_new, 0o755)?;
+        fs.rename(&create_admin_new, &install_dir.join("create_admin"))
+            .context("promoting the new create_admin binary")?;
+    }
+
     // Promote the staged binaries (same-dir renames are atomic).
     fs.rename(&coterie_new, &coterie)
         .context("promoting the new coterie binary")?;
-    if fs.is_file(&seed_new) {
-        fs.rename(&seed_new, &seed)
-            .context("promoting the new seed binary")?;
-    }
 
     // Replace static + migrations wholesale.
     for sub in ["static", "migrations"] {
@@ -559,23 +684,6 @@ fn swap_binaries<F: FileSystem, O: Output>(
             .context("writing the new VERSION")?;
     }
 
-    // Re-assert ownership on the files we placed. Deliberately excludes
-    // .env and the database file — those are never touched.
-    for item in [
-        "coterie",
-        "seed",
-        "static",
-        "migrations",
-        "deploy",
-        ".env.example",
-        "VERSION",
-    ] {
-        let p = install_dir.join(item);
-        if fs.exists(&p) {
-            fs.chown(&p, "coterie", "coterie")
-                .with_context(|| format!("chown coterie:coterie {}", p.display()))?;
-        }
-    }
     Ok(())
 }
 
@@ -689,7 +797,24 @@ struct Finding {
 /// [`CHECKS`]; the reporting below does not change.
 type Check = fn(&dyn SystemCommand, &dyn FileSystem, &Path) -> Vec<Finding>;
 
-const CHECKS: &[Check] = &[shipped_units_are_enabled];
+const CHECKS: &[Check] = &[shipped_units_are_enabled, install_tree_is_roots];
+
+/// Can the account the server runs as write to anything root runs?
+///
+/// The update has just set this ownership itself, so on most hosts this
+/// finds nothing. It is here for what the update could not fix — a
+/// `coterie` group that does not exist, a filesystem that refused — and
+/// for the install whose data directory is the install directory.
+fn install_tree_is_roots(
+    sys: &dyn SystemCommand,
+    fs: &dyn FileSystem,
+    install_dir: &Path,
+) -> Vec<Finding> {
+    install_tree::nonconforming(sys, fs, install_dir)
+        .into_iter()
+        .map(|(message, command)| Finding { message, command })
+        .collect()
+}
 
 /// Is every systemd unit this release ships actually enabled on the host?
 ///

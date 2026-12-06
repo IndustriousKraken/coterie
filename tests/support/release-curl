@@ -1,0 +1,30 @@
+#!/bin/sh
+# Stand-in for curl, for running deploy/update.sh and deploy/provision.sh
+# offline: release downloads are served from $COTERIE_TEST_RELEASE_DIR,
+# and the "latest release" redirect resolves to the tag in its
+# `latest-tag` file. Anything else fails the way `curl -f` does.
+out=""
+url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        -w|-H) shift 2 ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+case "$url" in
+    https://github.com/*/releases/latest)
+        printf '%s/tag/%s' "${url%/latest}" "$(cat "$COTERIE_TEST_RELEASE_DIR/latest-tag")"
+        exit 0
+        ;;
+    https://github.com/*/releases/download/*)
+        src="$COTERIE_TEST_RELEASE_DIR/${url##*/}"
+        ;;
+    *)
+        echo "release-curl: no fixture for $url" >&2
+        exit 22
+        ;;
+esac
+[ -f "$src" ] || { echo "release-curl: no fixture for $url" >&2; exit 22; }
+cp "$src" "$out"

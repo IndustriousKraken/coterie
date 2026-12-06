@@ -157,7 +157,7 @@ if [ "$REMOVE_DATA" = "false" ] && [ -f "/tmp/coterie.env.saved.$$" ]; then
     mkdir -p "$INSTALL_DIR"
     mv "/tmp/coterie.env.saved.$$" "$INSTALL_DIR/.env"
     if id "$USER_NAME" >/dev/null 2>&1; then
-        chown "$USER_NAME:$USER_NAME" "$INSTALL_DIR/.env"
+        chown "root:$USER_NAME" "$INSTALL_DIR/.env"
     fi
     chmod 0640 "$INSTALL_DIR/.env"
     echo ""

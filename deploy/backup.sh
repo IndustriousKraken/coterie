@@ -151,6 +151,16 @@ if [[ "$BACKUP_DIR" == "$DATA_DIR"/* ]]; then
     TAR_ARGS+=("--exclude=${BACKUP_DIR#"$DATA_DIR"/}")
 fi
 
+# restore.sh refuses a bundle with a hard-link member. The server never
+# hard-links its uploads, but a deduplicating tool run over the data dir
+# does, and tar would then record the second name as a link to the
+# first. Archive every name as a file of its own instead. (GNU tar;
+# BusyBox tar has no such option and is left as it was.)
+TAR_HELP=$(tar --help 2>&1 || true)
+if [[ "$TAR_HELP" == *--hard-dereference* ]]; then
+    TAR_ARGS+=(--hard-dereference)
+fi
+
 # -h follows the upload-root symlinks staged above. Uploads are
 # server-generated files, so there are no symlinks inside them to
 # accidentally flatten.

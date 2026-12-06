@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use crate::env_template;
 use crate::fs_ops::FileSystem;
+use crate::install_tree::SERVICE_ACCOUNT;
 use crate::output::Output;
 use crate::prompts::{resolve, resolve_secret, Prompter};
 use crate::stripe_api::StripeApi;
@@ -238,6 +239,15 @@ where
     // --- 7. Copy admin row(s) via ATTACH DATABASE ---------------------
     copy_admin_rows(&paths.coterie_test_db, &paths.coterie_db)
         .context("copying admin rows from coterie-test.db to coterie.db")?;
+    // This ran as root, so the new database is root's; the service has
+    // to be able to write it.
+    fs.chown(&paths.coterie_db, SERVICE_ACCOUNT, SERVICE_ACCOUNT)
+        .with_context(|| {
+            format!(
+                "chown {SERVICE_ACCOUNT}:{SERVICE_ACCOUNT} {}",
+                paths.coterie_db.display()
+            )
+        })?;
 
     // --- 8. Archive or discard the test DB ----------------------------
     if args.discard_test_db {
@@ -254,8 +264,8 @@ where
     let new_env = rewrite_env(&current_env, &creds.pk, &creds.sk, &creds.whsec);
     fs.write(&paths.env_new, new_env.as_bytes())?;
     fs.chmod(&paths.env_new, 0o640)?;
-    fs.chown(&paths.env_new, "coterie", "coterie")
-        .with_context(|| format!("chown coterie:coterie {}", paths.env_new.display()))?;
+    fs.chown(&paths.env_new, "root", SERVICE_ACCOUNT)
+        .with_context(|| format!("chown root:{SERVICE_ACCOUNT} {}", paths.env_new.display()))?;
     fs.rename(&paths.env_new, &paths.env)?;
 
     // --- 10. Remove .env.live if it existed ---------------------------

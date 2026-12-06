@@ -111,12 +111,15 @@ make release        # builds tailwind CSS + cargo build --release
 
 # Back to root to install
 exit
-install -m 0755 -o coterie -g coterie \
+install -m 0755 -o root -g root \
     /home/builder/coterie-build/target/release/coterie \
     /opt/coterie/coterie
 cp -r /home/builder/coterie-build/static /opt/coterie/
 cp -r /home/builder/coterie-build/deploy /opt/coterie/
-chown -R coterie:coterie /opt/coterie/static /opt/coterie/deploy
+# /opt/coterie belongs to root, not to the coterie account: OpenRC has
+# no filesystem sandbox, so ownership is what keeps the server out of
+# its own binary and scripts. Re-run this whenever you place files here.
+/opt/coterie/deploy/set-ownership.sh
 
 # Optional cleanup — frees the build cache (~2 GB)
 deluser --remove-home builder
@@ -156,9 +159,8 @@ will say "statically linked") and runs on any musl host.
 ## 4. Configure `.env`
 
 ```sh
-cp /opt/coterie/.env.example /opt/coterie/.env
-chown coterie:coterie /opt/coterie/.env
-chmod 0640 /opt/coterie/.env
+# root owns it; the coterie group may read it (run.sh sources it)
+install -m 0640 -o root -g coterie /opt/coterie/.env.example /opt/coterie/.env
 
 # Generate a session secret
 openssl rand -hex 32
@@ -368,8 +370,9 @@ requirement, run Coterie inside a Docker container even on Alpine —
 the `Dockerfile` in the repo root works on any container host.
 
 For most member-management deployments, the OpenRC defaults plus
-`coterie:coterie` user isolation, the read-only `/opt/coterie`
-layout, and Caddy as a TLS-terminating front end are sufficient.
+`coterie:coterie` user isolation, a root-owned `/opt/coterie`
+(`deploy/set-ownership.sh`; the service warns at start if it is not),
+and Caddy as a TLS-terminating front end are sufficient.
 
 ---
 

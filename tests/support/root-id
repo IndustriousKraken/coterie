@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stand-in for `id`, for running the bootstrap scripts in a sandbox:
+# they refuse to start unless `id -u` says 0, and everything they do up
+# to the hand-off to coterie-provision happens in a temp directory.
+echo 0

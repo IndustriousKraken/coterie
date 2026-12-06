@@ -303,8 +303,9 @@ nothing places it there. That is expected, not a broken install.
 
 The update logic lives in the `coterie-provision update` binary, and
 `deploy/update.sh` bootstraps it: it downloads the **latest stable**
-`coterie-provision` release asset, verifies its SHA256, and execs it from
-a temp directory that is removed when the run ends. Fetching it per run is
+`coterie-provision` release asset, verifies it (see the next section),
+and execs it from a temp directory that is removed when the run ends.
+Fetching it per run is
 the point — the update logic is always current, even when you are pinning
 Coterie itself to an older tag with `--tag`.
 
@@ -320,6 +321,38 @@ So `release-deploy.sh` on an existing install resolves in this order:
 shebang. Running it under `sh` on Debian (where `/bin/sh` is dash) fails
 with `trap: bad trap` — `tests/deploy_script_interpreter_test.rs` keeps
 any caller in this repo from doing that.
+
+### Release authenticity: checksum, and attestation when `gh` can check
+
+Every download is checked against the `.sha256` published beside it.
+That shows the download is intact; it does not show who built it, since
+the checksum sits in the same release as the tarball.
+
+Each release tarball also has a signed build-provenance attestation,
+recorded by the release workflow. `update.sh`, `provision.sh`,
+`release-deploy.sh` and `coterie-provision update` verify it with
+`gh attestation verify <tarball> --repo IndustriousKraken/coterie` when
+the host has a `gh` that can:
+
+- **No usable `gh`** (not installed, older than 2.49, or not logged in):
+  the update proceeds on the checksum and prints one line —
+  `NOTICE: authenticity of <tarball> NOT verified (checksum only): …`.
+- **`gh` can check and the attestation verifies:** `attestation verified`.
+- **`gh` can check and it does not verify:** the update stops before
+  anything on the host changes.
+
+To turn verification on: install GitHub CLI 2.49 or later from
+<https://cli.github.com> — Debian 13's own `gh` package is 2.46 and has
+no `attestation` command — and run `sudo gh auth login` (the scripts
+run as root).
+
+A release cut before attestations were introduced has none, which is
+indistinguishable from a replaced asset. To install or roll back to one
+on a host where `gh` checks, say so explicitly:
+
+```bash
+sudo COTERIE_ALLOW_UNATTESTED=1 bash /opt/coterie/deploy/update.sh --tag v1.0.26
+```
 
 ### `deploy/` tracks the installed release
 
@@ -382,6 +415,35 @@ This exists because `coterie-backup.timer` shipped in a release, was
 never enabled on an instance provisioned before the wizard installed it,
 and no backup ran for months — while `VERSION` reported a current release
 and the scripts sat beside it looking installed.
+
+### The install tree belongs to root
+
+Root runs what is in `/opt/coterie` — `update.sh`, `restore.sh`, the
+binaries, the unit files it copies into `/etc/systemd/system` — so the
+`coterie` account must not be able to write any of it:
+
+| Path | Owner | Mode |
+|------|-------|------|
+| `/opt/coterie` and everything in it | `root:root` | not group/world-writable; binaries and `deploy/*.sh` 0755 |
+| `/opt/coterie/.env` | `root:coterie` | 0640 |
+| `/var/lib/coterie` (database, uploads, backups) | `coterie:coterie` | 0750 |
+
+Installs made before this rule had the whole tree owned by `coterie`.
+`coterie-provision update` moves it to root on the next update, before
+it writes anything into the tree, and says so only where it leaves
+something alone: a data, uploads or backup directory *inside* the tree
+(the older `/opt/coterie/data` layout) stays with `coterie` and is
+named in the output. If the ownership could not be set, the update
+still succeeds and the report above names it:
+
+```
+Host state this release expects but did not find:
+  - /opt/coterie/deploy and 12 more under /opt/coterie not owned by root:root, or group/world-writable. Root runs what is in this tree; the coterie account must not be able to change it.
+      sudo /opt/coterie/deploy/set-ownership.sh
+```
+
+`deploy/set-ownership.sh` applies the same rule by hand, and is what to
+run after copying anything into `/opt/coterie` yourself.
 
 Rollback isn't automated. If a release introduces problems:
 
@@ -447,8 +509,14 @@ anything).
 
 `deploy.yml` rsyncs over SSH in a `run:` step rather than handing the
 deploy key to a third-party action — the same key opens a host where
-the next commands run `sudo cp` into `/etc/systemd/system` and
-`systemctl restart`.
+the next commands run `sudo rsync` into `/opt/coterie`, `sudo install`
+into `/etc/systemd/system` and `systemctl restart`.
+
+The transfer lands in `~deploy/coterie-incoming/`; root copies it into
+`/opt/coterie` as `root:root` and runs `deploy/set-ownership.sh`. The
+deploy user owns nothing under `/opt/coterie` and needs the sudoers
+rules in `SETUP.md` §4 — a host set up before this change must have
+them replaced before its next deploy.
 
 **`SSH_KNOWN_HOSTS` must exist before the deploy can succeed.** The
 workflow pins the remote host key instead of accepting whatever host
@@ -468,15 +536,14 @@ will refuse to connect until the secret matches.
 
 ### Verifying a deploy after changing the deploy workflow
 
-The rewrite above preserves behaviour — same files, same host, same
-protocol, same remote commands — but nothing in CI reaches real
-infrastructure, so confirm it once by hand after a change to
-`deploy.yml` lands:
+Nothing in CI reaches real infrastructure, so confirm it once by hand
+after a change to `deploy.yml` lands:
 
 1. Actions → **Deploy to Staging** → **Run workflow** (`workflow_dispatch`).
-2. On the host, confirm the files arrived:
+2. On the host, confirm the files arrived and are root's (`.env` is
+   `root:coterie`, `data/` is `coterie`'s):
    ```bash
-   ls -l /opt/coterie
+   ls -la /opt/coterie
    ```
 3. Confirm the service came back up on the new binary:
    ```bash

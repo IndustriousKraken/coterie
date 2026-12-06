@@ -45,6 +45,12 @@ struct UpdateCli {
     /// for tests; production installs live at /opt/coterie.
     #[arg(long)]
     install_dir: Option<PathBuf>,
+
+    /// Install a release whose build attestation does not verify. Only
+    /// consulted when `gh` is able to check; needed for releases cut
+    /// before attestations were introduced.
+    #[arg(long, env = "COTERIE_ALLOW_UNATTESTED")]
+    allow_unattested: bool,
 }
 
 impl From<UpdateCli> for UpdateArgs {
@@ -52,6 +58,7 @@ impl From<UpdateCli> for UpdateArgs {
         Self {
             tag: c.tag,
             install_dir: c.install_dir,
+            allow_unattested: c.allow_unattested,
             skip_root_check: false,
             smoke_test_interval: None,
             smoke_test_budget: None,

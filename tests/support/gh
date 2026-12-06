@@ -1,0 +1,34 @@
+#!/bin/sh
+# Stand-in for the GitHub CLI, for the release-authenticity tests. Each
+# invocation is appended to $COTERIE_TEST_GH_LOG; $COTERIE_TEST_GH_MODE
+# picks which gh this is:
+#
+#   pass    logged in, and the attestation verifies
+#   fail    logged in, and it does not (what a replaced asset and a
+#           release cut before attestations both look like)
+#   noauth  installed, never logged in
+#   old     a gh from before `gh attestation` existed (Debian 13's 2.46)
+echo "$*" >> "$COTERIE_TEST_GH_LOG"
+mode="${COTERIE_TEST_GH_MODE:-pass}"
+case "$1 $2" in
+    "attestation verify")
+        if [ "$mode" = old ]; then
+            echo 'unknown command "attestation" for "gh"' >&2
+            exit 1
+        fi
+        [ "${3:-}" = "--help" ] && exit 0
+        if [ "$mode" = fail ]; then
+            echo "Error: no attestations found for subject" >&2
+            exit 1
+        fi
+        exit 0
+        ;;
+    "auth status")
+        if [ "$mode" = noauth ]; then
+            echo "You are not logged into any GitHub hosts. To log in, run: gh auth login" >&2
+            exit 1
+        fi
+        exit 0
+        ;;
+esac
+exit 0

@@ -22,22 +22,44 @@ sudo useradd --system --no-create-home --shell /usr/sbin/nologin coterie
 ### 2. Create deploy user
 ```bash
 sudo useradd -m -s /bin/bash deploy
-sudo usermod -aG coterie deploy
 ```
+
+The deploy user is not in the `coterie` group and owns nothing under
+`/opt/coterie`. Each deploy rsyncs the build to `~deploy/coterie-incoming/`
+and root copies it into place from there.
 
 ### 3. Create directories
 ```bash
-sudo mkdir -p /opt/coterie/data
-sudo chown -R coterie:coterie /opt/coterie
-sudo chmod -R g+w /opt/coterie
+# The install tree is root's. The coterie account owns its data
+# directory and nothing else.
+sudo install -d -m 0755 -o root -g root /opt/coterie
+sudo install -d -m 0750 -o coterie -g coterie /opt/coterie/data
 ```
 
 ### 4. Set up sudoers for deploy user
 ```bash
-# Replace 'deploy' with your actual SSH user if different
-echo "deploy ALL=(ALL) NOPASSWD: /bin/systemctl restart coterie, /bin/systemctl daemon-reload, /bin/cp /opt/coterie/deploy/coterie.service /etc/systemd/system/, /bin/chown -R coterie\:coterie /opt/coterie" | sudo tee /etc/sudoers.d/coterie
+# Replace 'deploy' (and /home/deploy) with your actual SSH user if different
+sudo tee /etc/sudoers.d/coterie <<'EOF'
+deploy ALL=(root) NOPASSWD: /usr/bin/rsync -rpt --chown\=root\:root --chmod\=u\=rwX\,go\=rX /home/deploy/coterie-incoming/ /opt/coterie/
+deploy ALL=(root) NOPASSWD: /opt/coterie/deploy/set-ownership.sh
+deploy ALL=(root) NOPASSWD: /usr/bin/install -m 0644 -o root -g root /opt/coterie/deploy/coterie.service /etc/systemd/system/coterie.service
+deploy ALL=(root) NOPASSWD: /usr/bin/systemctl daemon-reload, /usr/bin/systemctl restart coterie
+EOF
 sudo chmod 440 /etc/sudoers.d/coterie
+sudo visudo -c
 ```
+
+These are exactly the commands `.github/workflows/deploy.yml` runs. They
+are still root-equivalent — the deploy user supplies the unit file and
+the binary — which is why this flow is for staging only.
+
+**Upgrading a host set up before this change:** replace
+`/etc/sudoers.d/coterie` with the block above *before* the next deploy
+(the old rules do not allow the new commands, and the deploy will stop
+at a sudo password prompt), and take the deploy user out of the
+`coterie` group (`sudo gpasswd -d deploy coterie`). The first deploy
+then moves `/opt/coterie` to root itself; `/opt/coterie/data` stays
+with `coterie`.
 
 ### 5. Add Caddy config
 ```bash
@@ -68,17 +90,19 @@ Add these in your repo: Settings -> Secrets and variables -> Actions
 
 After pushing to `staging`, the GitHub Action will:
 1. Build the release binary
-2. Rsync files to `/opt/coterie/`
-3. Install the systemd service
-4. Restart coterie
+2. Rsync files to `~deploy/coterie-incoming/`
+3. As root: copy them into `/opt/coterie/` (root:root) and run
+   `deploy/set-ownership.sh`
+4. Install the systemd service
+5. Restart coterie
 
 ## Post-Deploy Configuration (one-time)
 
 After the first successful deploy:
 
 ```bash
-# 1. Copy and configure environment
-sudo cp /opt/coterie/deploy/.env.staging /opt/coterie/.env
+# 1. Copy and configure environment (root owns it; the coterie group reads it)
+sudo install -m 0640 -o root -g coterie /opt/coterie/deploy/.env.staging /opt/coterie/.env
 
 # 2. Generate a session secret
 openssl rand -hex 32
@@ -88,8 +112,8 @@ sudo nano /opt/coterie/.env
 # - Replace CHANGE_ME_GENERATE_A_RANDOM_STRING with the generated secret
 # - Update COTERIE_SERVER_BASE_URL to your domain (e.g., https://coterie.staging.example.com)
 
-# 4. Fix ownership
-sudo chown -R coterie:coterie /opt/coterie
+# 4. Check ownership (root:root tree, root:coterie .env, coterie's data/)
+sudo /opt/coterie/deploy/set-ownership.sh
 
 # 5. Enable and start the service
 sudo systemctl enable coterie

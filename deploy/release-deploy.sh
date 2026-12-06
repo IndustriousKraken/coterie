@@ -18,7 +18,7 @@
 #
 #     `coterie-provision` is normally NOT on the box: nothing installs
 #     it persistently, by design. update.sh downloads the LATEST STABLE
-#     one per run, verifies its SHA256, and execs it from a temp dir, so
+#     one per run, verifies it, and execs it from a temp dir, so
 #     the update logic is current even when pinning Coterie to an older
 #     tag. Bootstrapping is therefore the expected route, not a
 #     degraded one — but it is announced, because a local binary that
@@ -36,6 +36,56 @@ set -eu
 REPO="IndustriousKraken/coterie"
 INSTALL_DIR="/opt/coterie"
 TAG="${1:-}"
+AUTH_TAG="release-deploy.sh:"
+
+# --- release authenticity ---------------------------------------------
+# The .sha256 beside a release asset comes from the same release: it
+# catches a corrupted download and nothing else, because whoever can
+# replace the asset can replace its checksum. The release workflow also
+# records a signed build-provenance attestation for each tarball, and
+# `gh attestation verify` checks the file against it — that it was built
+# by this repository's workflow, per GitHub's attestation store and
+# Sigstore's transparency log.
+#
+# gh is not required. Without a gh that can do the check (not installed,
+# too old to have `gh attestation`, or not logged in) the checksum stands
+# alone and one NOTICE line says so. With one, a file that does not
+# verify is refused — including a release cut before attestations
+# existed, which looks exactly like a replaced asset. To install such a
+# release on purpose: COTERIE_ALLOW_UNATTESTED=1.
+#
+# This function is the same text in provision.sh, update.sh and
+# release-deploy.sh (tests/release_authenticity_test.rs holds them to
+# that), and POSIX sh because release-deploy.sh is.
+verify_release_authenticity() {
+    _asset="$1"
+    _name="$(basename "$_asset")"
+    _enable="To verify release attestations: install GitHub CLI 2.49+ from https://cli.github.com (Debian's own gh package is older) and run 'gh auth login' as root."
+    if ! command -v gh >/dev/null 2>&1; then
+        echo "$AUTH_TAG NOTICE: authenticity of $_name NOT verified (checksum only): gh is not installed. $_enable"
+        return 0
+    fi
+    if ! gh attestation verify --help >/dev/null 2>&1; then
+        echo "$AUTH_TAG NOTICE: authenticity of $_name NOT verified (checksum only): this gh has no 'attestation' command. $_enable"
+        return 0
+    fi
+    if ! gh auth status --hostname github.com >/dev/null 2>&1; then
+        echo "$AUTH_TAG NOTICE: authenticity of $_name NOT verified (checksum only): gh is not logged in to github.com. $_enable"
+        return 0
+    fi
+    if _detail="$(gh attestation verify "$_asset" --repo "$REPO" 2>&1)"; then
+        echo "$AUTH_TAG attestation verified: $_name was built by the $REPO release workflow"
+        return 0
+    fi
+    if [ "${COTERIE_ALLOW_UNATTESTED:-0}" = "1" ]; then
+        echo "$AUTH_TAG WARNING: $_name has NO valid attestation; continuing on its checksum alone because COTERIE_ALLOW_UNATTESTED=1"
+        return 0
+    fi
+    echo "$AUTH_TAG ERROR: $_name is not attested as built by $REPO — refusing to use it." >&2
+    echo "$_detail" >&2
+    echo "$AUTH_TAG A release cut before attestations were introduced has none. To use one anyway, re-run with COTERIE_ALLOW_UNATTESTED=1." >&2
+    return 1
+}
 
 # ---------------------------------------------------------------------
 # Update path: an install already exists → hand off to the hardened,
@@ -137,11 +187,13 @@ curl -sfL -O "$TARBALL_URL"
 echo "Downloading $CHECKSUM_URL"
 curl -sfL -O "$CHECKSUM_URL"
 
-# Verify checksum.
+# Verify checksum, then — when gh can — that the tarball is the one
+# this repository's release workflow built.
 sha256sum -c ./*.sha256
+TARBALL="$(ls coterie-*.tar.gz)"
+verify_release_authenticity "$TMP_DIR/$TARBALL"
 
 # Extract.
-TARBALL="$(ls coterie-*.tar.gz)"
 tar xzf "$TARBALL"
 STAGE_DIR="$(basename "$TARBALL" .tar.gz)"
 
@@ -152,12 +204,14 @@ echo "First install detected (no existing binary at $INSTALL_DIR/coterie)."
 mkdir -p "$INSTALL_DIR"
 # create_admin is required: `coterie-provision install` runs it to bootstrap
 # the first admin, and asserts it is present. Ships in the tarball alongside
-# coterie/seed, so place it the same way.
+# coterie, so place it the same way.
+#
+# The `seed` binary is deliberately NOT installed, whether or not the
+# tarball carries one (releases up to v1.0.26 did): it creates accounts
+# with fixed, published passwords.
 install -m 0755 "$STAGE_DIR/coterie"      "$INSTALL_DIR/coterie.new"
-install -m 0755 "$STAGE_DIR/seed"         "$INSTALL_DIR/seed.new"
 install -m 0755 "$STAGE_DIR/create_admin" "$INSTALL_DIR/create_admin.new"
 mv "$INSTALL_DIR/coterie.new"      "$INSTALL_DIR/coterie"
-mv "$INSTALL_DIR/seed.new"         "$INSTALL_DIR/seed"
 mv "$INSTALL_DIR/create_admin.new" "$INSTALL_DIR/create_admin"
 
 # Static, migrations: replace wholesale.
@@ -188,8 +242,10 @@ chmod 0755 "$INSTALL_DIR/deploy/"*.sh 2>/dev/null || true
 cp "$STAGE_DIR/VERSION" "$INSTALL_DIR/VERSION"
 
 # Run install.sh (creates coterie user, /var/lib/coterie, systemd unit).
-# install.sh chowns $INSTALL_DIR itself but doesn't recurse, so we chown
-# the contents afterwards.
+# It also runs set-ownership.sh over what was just placed: the tree is
+# root's, and the coterie account owns the data directory only. Root
+# runs the scripts in this tree at every update and restore, so the
+# account the server runs as must not be able to write them.
 if [ ! -f "$INSTALL_DIR/deploy/install.sh" ]; then
     echo "ERROR: $INSTALL_DIR/deploy/install.sh not found"
     echo "Cannot complete first-install bootstrap."
@@ -197,10 +253,10 @@ if [ ! -f "$INSTALL_DIR/deploy/install.sh" ]; then
 fi
 echo "Running install.sh to set up user, dirs, and systemd unit..."
 bash "$INSTALL_DIR/deploy/install.sh"
-
-if id coterie >/dev/null 2>&1; then
-    chown -R coterie:coterie "$INSTALL_DIR"
-fi
+# When this script is pointed at a release older than set-ownership.sh,
+# that release's install.sh gives the top of the tree to coterie. What
+# was placed above is already root's; keep the directory root's too.
+chown root:root "$INSTALL_DIR"
 
 cat <<EOF
 
@@ -211,9 +267,8 @@ First-install bootstrap complete. Next steps:
      required settings (database URL, session secret, Stripe
      keys, etc.). See docs/deploy/SETUP.md for the field reference.
 
-       cp /opt/coterie/.env.example /opt/coterie/.env
-       chown coterie:coterie /opt/coterie/.env
-       chmod 0640 /opt/coterie/.env
+       install -m 0640 -o root -g coterie \\
+           /opt/coterie/.env.example /opt/coterie/.env
 
   2. Configure Caddy (see deploy/Caddyfile.example) and DNS.
 

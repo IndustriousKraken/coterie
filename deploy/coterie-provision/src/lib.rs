@@ -4,6 +4,7 @@ pub mod env_template;
 pub mod fs_ops;
 pub mod github_api;
 pub mod install;
+pub mod install_tree;
 pub mod output;
 pub mod prompts;
 pub mod stripe_api;
@@ -220,6 +221,9 @@ pub mod test_support {
         /// Paths for which `chown` SHALL return Err. Tests use this to
         /// exercise the wizard's error-propagation paths.
         pub chown_failures: RefCell<HashSet<PathBuf>>,
+        /// Paths that are symbolic links. What a link points at is not
+        /// modelled: `is_symlink` is true and nothing else is.
+        pub symlinks: RefCell<HashSet<PathBuf>>,
     }
 
     impl FakeFs {
@@ -229,7 +233,12 @@ pub mod test_support {
                 dirs: RefCell::new(Vec::new()),
                 ops: RefCell::new(Vec::new()),
                 chown_failures: RefCell::new(HashSet::new()),
+                symlinks: RefCell::new(HashSet::new()),
             }
+        }
+
+        pub fn put_symlink(&self, path: &Path) {
+            self.symlinks.borrow_mut().insert(path.to_path_buf());
         }
 
         pub fn put(&self, path: &Path, contents: &[u8]) {
@@ -326,6 +335,10 @@ pub mod test_support {
             self.dirs.borrow().iter().any(|d| d == path)
         }
 
+        fn is_symlink(&self, path: &Path) -> bool {
+            self.symlinks.borrow().contains(path)
+        }
+
         fn rename(&self, from: &Path, to: &Path) -> Result<()> {
             self.ops
                 .borrow_mut()
@@ -344,6 +357,7 @@ pub mod test_support {
                 .borrow_mut()
                 .push(FsOp::RemoveFile(path.to_path_buf()));
             self.files.borrow_mut().remove(path);
+            self.symlinks.borrow_mut().remove(path);
             Ok(())
         }
 
