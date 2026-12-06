@@ -162,7 +162,10 @@ https://api.yourorg.com/public/feed/rss
 - Role-based access control (member vs admin), declared per-router
 - Rate limiting on login (5 **failed** attempts / 15min / account, plus 20
   distinct accounts / 15min / address for sustained abuse — successes cost
-  nothing) and money-moving endpoints (10/min/IP)
+  nothing) and money-moving endpoints (10/min/IP). While an account is over
+  its budget the correct password is refused too; that lockout is intended.
+  What it costs and how a locked-out admin recovers:
+  [`deploy/OPS.md`](deploy/OPS.md#login-lockout)
 
 ### CSRF — top-level, secure-by-default
 

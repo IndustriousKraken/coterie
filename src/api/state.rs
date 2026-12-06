@@ -193,6 +193,35 @@ impl RateLimiter {
 /// who roughly know their own passwords; credential stuffing spreads
 /// thin across many accounts, a large share of them names that match no
 /// member. A raw count cannot tell those apart.
+///
+/// # Lockout is intended
+///
+/// In production ([`LOGIN_MAX_FAILURES`], [`LOGIN_MAX_ACCOUNTS`],
+/// [`LOGIN_WINDOW`]) an account gets 5 failures per 15 minutes and an
+/// address may fail against 20 distinct accounts per 15 minutes. The
+/// window slides: a failure stops counting 15 minutes after it happened,
+/// and a success neither spends nor clears anything.
+///
+/// While either budget is spent, [`Self::check`] refuses the attempt
+/// before the password is looked at, so **the correct password is
+/// refused too**. That is the control, not a side effect of it: the
+/// submitted password is the guess, and a limiter that still verified it
+/// "in case it is right" would bound nothing. Refusing first caps online
+/// guessing at 5 passwords per account per window from any number of
+/// addresses, and keeps an over-budget caller from buying Argon2 work.
+///
+/// The accepted cost is that anyone who knows an account's email or
+/// username can keep it locked by failing five times every window
+/// (audit 2026-12, A3). Do not "fix" that by verifying before checking,
+/// or by clearing the budget on success or on a password reset — each of
+/// those hands the guesser a way around the cap.
+///
+/// A locked-out member waits out the window, or signs in with their
+/// other identifier: the key is the identifier as typed, so a locked
+/// email leaves the username usable and the reverse. An operator can
+/// restart the process, which empties every budget, because none of this
+/// is persisted. The operator-facing version is "Login lockout" in
+/// `docs/deploy/OPS.md`; keep the two in step.
 #[derive(Clone)]
 pub struct CredentialLimiter {
     /// Normalized identifier -> failure timestamps within the window.
@@ -371,6 +400,15 @@ impl CredentialLimiter {
     }
 }
 
+/// Failed attempts one account may collect within [`LOGIN_WINDOW`]
+/// before further attempts against it are refused unverified.
+pub const LOGIN_MAX_FAILURES: usize = 5;
+/// Distinct accounts one address may fail against within
+/// [`LOGIN_WINDOW`] before every attempt from it is refused.
+pub const LOGIN_MAX_ACCOUNTS: usize = 20;
+/// How long a failed attempt counts against both budgets.
+pub const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
+
 /// Which credential a member-keyed budget in [`CredentialLimiter`]
 /// counts. Separate budgets, so a mistyped authenticator code does not
 /// use up the allowance for the password prompt or the reverse.
@@ -459,7 +497,8 @@ impl AppState {
             billing_service,
             settings,
             // 5 failures per account, and 20 distinct accounts per
-            // address, both per 15 minutes.
+            // address, both per 15 minutes. Being locked out while over
+            // budget is intended — see `CredentialLimiter`.
             //
             // 20 is chosen against the venue case: ten members behind
             // one NAT address, several mistyping, produce breadth equal
@@ -470,7 +509,11 @@ impl AppState {
             // accounts, crosses it almost immediately.
             // ponytail: one global number; make it configurable only if
             // a deployment reports a legitimate address exceeding it.
-            login_limiter: CredentialLimiter::new(5, 20, Duration::from_secs(15 * 60)),
+            login_limiter: CredentialLimiter::new(
+                LOGIN_MAX_FAILURES,
+                LOGIN_MAX_ACCOUNTS,
+                LOGIN_WINDOW,
+            ),
             recovery_limiter: RateLimiter::new(5, Duration::from_secs(15 * 60)),
             money_limiter: money_limiter.0,
             webhook_failure_limiter: RateLimiter::new(10, Duration::from_secs(60)),
