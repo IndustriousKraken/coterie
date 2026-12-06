@@ -48,7 +48,7 @@ async fn insert_token(
         "INSERT INTO {} (id, member_id, token_hash, expires_at) VALUES (?, ?, ?, ?)",
         table
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&id)
         .bind(member_id.to_string())
         .bind(&token_hash)
@@ -79,7 +79,7 @@ async fn consume_token(
         table
     );
 
-    let row: Option<(String,)> = sqlx::query_as(&sql)
+    let row: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(now_naive)
         .bind(&token_hash)
         .bind(now_naive)
@@ -107,7 +107,7 @@ async fn invalidate_for_member_in_table(
          WHERE member_id = ? AND consumed_at IS NULL",
         table
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(member_id.to_string())
         .execute(pool)
         .await
@@ -117,7 +117,7 @@ async fn invalidate_for_member_in_table(
 
 async fn cleanup_expired_in_table(pool: &SqlitePool, table: &'static str) -> Result<u64> {
     let sql = format!("DELETE FROM {} WHERE expires_at <= ?", table);
-    let result = sqlx::query(&sql)
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(Utc::now().naive_utc())
         .execute(pool)
         .await
@@ -143,7 +143,7 @@ pub async fn prune_expired_tokens(pool: &SqlitePool) -> Result<(u64, u64)> {
         .enumerate()
     {
         let sql = format!("DELETE FROM {} WHERE expires_at <= ?", table);
-        removed[slot] = sqlx::query(&sql)
+        removed[slot] = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(cutoff)
             .execute(pool)
             .await

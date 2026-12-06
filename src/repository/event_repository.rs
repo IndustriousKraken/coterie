@@ -733,7 +733,7 @@ impl EventRepository for SqliteEventRepository {
             "UPDATE event_attendance SET status = 'Cancelled' \
              WHERE event_id = ? AND {ATTENDEE_MATCH}",
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(event_id.to_string())
             .bind(attendee.member_id().map(|id| id.to_string()))
             .bind(attendee.guest_email())
@@ -769,7 +769,7 @@ impl EventRepository for SqliteEventRepository {
     ) -> Result<Option<AttendanceStatus>> {
         let sql =
             format!("SELECT status FROM event_attendance WHERE event_id = ? AND {ATTENDEE_MATCH}",);
-        let row: Option<(String,)> = sqlx::query_as(&sql)
+        let row: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(event_id.to_string())
             .bind(attendee.member_id().map(|id| id.to_string()))
             .bind(attendee.guest_email())
@@ -789,7 +789,7 @@ impl EventRepository for SqliteEventRepository {
              LEFT JOIN payments p ON p.id = a.payment_id \
              WHERE a.event_id = ? AND {HELD_SEAT_PREDICATE}",
         );
-        let row: (i64,) = sqlx::query_as(&sql)
+        let row: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(event_id.to_string())
             .fetch_one(&self.pool)
             .await
@@ -827,7 +827,7 @@ impl EventRepository for SqliteEventRepository {
                  guest_name = excluded.guest_name \
              WHERE event_attendance.status <> 'Registered'",
         );
-        let res = sqlx::query(&sql)
+        let res = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(Uuid::new_v4().to_string())
             .bind(event_id.to_string())
             .bind(attendee.member_id().map(|id| id.to_string()))
@@ -855,7 +855,7 @@ impl EventRepository for SqliteEventRepository {
              WHERE event_id = ? AND {ATTENDEE_MATCH} \
                AND status = 'PendingPayment' AND payment_id IS NULL",
         );
-        let res = sqlx::query(&sql)
+        let res = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(event_id.to_string())
             .bind(attendee.member_id().map(|id| id.to_string()))
             .bind(attendee.guest_email())
@@ -875,7 +875,7 @@ impl EventRepository for SqliteEventRepository {
             "UPDATE event_attendance SET payment_id = ? \
              WHERE event_id = ? AND {ATTENDEE_MATCH}",
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(payment_id.to_string())
             .bind(event_id.to_string())
             .bind(attendee.member_id().map(|id| id.to_string()))
@@ -903,7 +903,7 @@ impl EventRepository for SqliteEventRepository {
             "DELETE FROM event_attendance \
              WHERE event_id = ? AND {ATTENDEE_MATCH} AND status = 'PendingPayment'",
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(event_id.to_string())
             .bind(attendee.member_id().map(|id| id.to_string()))
             .bind(attendee.guest_email())

@@ -35,13 +35,20 @@ tokio = { version = "1", features = ["full"] }
 # multiplexer) and `json`, which nothing here calls. `macros` + `migrate` are
 # load-bearing — they back `sqlx::migrate!("./migrations")`.
 #
-# This does not remove `sqlx-mysql`/`sqlx-postgres` (and so `rsa`,
-# RUSTSEC-2023-0071) from Cargo.lock, and never could: they are optional
-# dependencies of sqlx, which Cargo records in the lockfile whether or not a
-# feature enables them. They were not in the build graph before this either —
-# the driver features reach them through weak `sqlx-mysql?/...` references
-# that activate nothing. See the waiver in .github/workflows/ci.yml.
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "chrono", "uuid", "macros", "migrate"] }
+# `sqlite-bundled` + `sqlite-unlock-notify` rather than the `sqlite` umbrella:
+# the umbrella also enables extension loading and database (de)serialization,
+# which nothing here calls. `runtime-tokio` carries no TLS feature because a
+# SQLite connection never touches the network.
+#
+# `sqlx-mysql`/`sqlx-postgres` still appear in Cargo.lock — Cargo records a
+# package's optional dependencies whether or not a feature enables them — but
+# neither is built. `rsa` (RUSTSEC-2023-0071) no longer appears at all: since
+# sqlx 0.9 it sits behind the `mysql-rsa` feature, which is off.
+#
+# The bundled SQLite comes from `libsqlite3-sys`, which `rusqlite` in
+# deploy/coterie-provision links too. One lockfile, one copy: the two crates
+# have to agree on its version, so they are upgraded together.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "sqlite-unlock-notify", "chrono", "uuid", "macros", "migrate"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

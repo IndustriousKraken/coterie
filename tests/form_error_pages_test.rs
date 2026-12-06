@@ -147,10 +147,7 @@ impl Harness {
                 .method("POST")
                 .uri(uri)
                 .header(header::COOKIE, format!("session={}", self.session))
-                .header(
-                    header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                )
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::from(serde_urlencoded::to_string(fields).unwrap()))
                 .unwrap(),
         )
@@ -187,14 +184,14 @@ impl Harness {
     }
 
     async fn count(&self, table: &str) -> i64 {
-        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
             .fetch_one(&self.state.service_context.db_pool)
             .await
             .expect("count rows")
     }
 
     async fn scalar(&self, sql: &str) -> String {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .fetch_one(&self.state.service_context.db_pool)
             .await
             .expect("scalar query")
@@ -245,8 +242,14 @@ async fn body_string(resp: Response) -> String {
 /// The whole page in the site layout, answered 422, carrying `error`.
 async fn assert_page_with_error(resp: Response, heading: &str, error: &str) -> String {
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let content_type = resp.headers()[header::CONTENT_TYPE].to_str().unwrap().to_string();
-    assert!(content_type.starts_with("text/html"), "html, not {content_type}");
+    let content_type = resp.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        content_type.starts_with("text/html"),
+        "html, not {content_type}"
+    );
     let html = body_string(resp).await;
     assert!(html.starts_with("<!DOCTYPE html>"), "full document");
     assert!(html.contains("/static/style.css"), "site layout present");
@@ -260,7 +263,10 @@ async fn assert_page_with_error(resp: Response, heading: &str, error: &str) -> S
 /// that nothing was saved.
 async fn assert_form_with_error(resp: Response, heading: &str, error: &str) -> String {
     let html = assert_page_with_error(resp, heading, error).await;
-    assert!(html.contains("was not saved"), "banner states nothing was saved");
+    assert!(
+        html.contains("was not saved"),
+        "banner states nothing was saved"
+    );
     html
 }
 
@@ -277,7 +283,10 @@ async fn assert_not_found_page(resp: Response, what: &str) {
 
 fn assert_redirect(resp: &Response, to_prefix: &str) -> String {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let location = resp.headers()[header::LOCATION].to_str().unwrap().to_string();
+    let location = resp.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_string();
     assert!(location.starts_with(to_prefix), "redirected to {location}");
     location
 }
@@ -289,7 +298,11 @@ async fn basic_type_create_failure_keeps_the_form() {
     let h = harness().await;
     for (kind, table, heading) in [
         ("event", "event_types", "Create Event Type"),
-        ("announcement", "announcement_types", "Create Announcement Type"),
+        (
+            "announcement",
+            "announcement_types",
+            "Create Announcement Type",
+        ),
     ] {
         let before = h.count(table).await;
         let resp = h
@@ -305,7 +318,10 @@ async fn basic_type_create_failure_keeps_the_form() {
             )
             .await;
         let html = assert_form_with_error(resp, heading, "Name is required").await;
-        assert!(html.contains(HOSTILE_ESCAPED), "description echoed, escaped");
+        assert!(
+            html.contains(HOSTILE_ESCAPED),
+            "description echoed, escaped"
+        );
         assert!(!html.contains(HOSTILE), "description never echoed raw");
         assert!(html.contains(r##"value="#123456""##), "colour echoed");
         assert!(html.contains(r#"value="star""#), "icon echoed");
@@ -345,7 +361,10 @@ async fn basic_type_update_failure_keeps_the_form() {
         )
         .await;
     let html = assert_form_with_error(resp, "Edit Event Type", "Name is required").await;
-    assert!(html.contains(HOSTILE_ESCAPED), "description echoed, escaped");
+    assert!(
+        html.contains(HOSTILE_ESCAPED),
+        "description echoed, escaped"
+    );
     assert!(html.contains(r##"value="#abcdef""##), "colour echoed");
     assert_eq!(
         h.scalar(&format!("SELECT name FROM event_types WHERE id = '{id}'"))
@@ -392,7 +411,11 @@ async fn membership_type_failures_keep_the_form() {
         .await;
     let html = assert_form_with_error(resp, "Membership Type", "already exists").await;
     assert!(html.contains(r#"value="12.50""#), "fee echoed");
-    assert_eq!(h.count("membership_types").await, before, "nothing persisted");
+    assert_eq!(
+        h.count("membership_types").await,
+        before,
+        "nothing persisted"
+    );
 
     let id = h.scalar("SELECT id FROM membership_types LIMIT 1").await;
     let resp = h
@@ -443,7 +466,11 @@ async fn expense_account_failures_keep_the_form() {
         "Account name cannot be empty",
     )
     .await;
-    assert_eq!(h.count("expense_accounts").await, before, "nothing persisted");
+    assert_eq!(
+        h.count("expense_accounts").await,
+        before,
+        "nothing persisted"
+    );
 
     assert_redirect(
         &h.post(
@@ -467,12 +494,17 @@ async fn expense_account_failures_keep_the_form() {
         .scalar("SELECT id FROM expense_accounts WHERE name = 'Petty cash'")
         .await;
     let resp = h
-        .post(&format!("/portal/admin/finance/accounts/{id}"), &[("name", "")])
+        .post(
+            &format!("/portal/admin/finance/accounts/{id}"),
+            &[("name", "")],
+        )
         .await;
     assert_form_with_error(resp, "Edit account", "Account name cannot be empty").await;
     assert_eq!(
-        h.scalar(&format!("SELECT name FROM expense_accounts WHERE id = '{id}'"))
-            .await,
+        h.scalar(&format!(
+            "SELECT name FROM expense_accounts WHERE id = '{id}'"
+        ))
+        .await,
         "Petty cash"
     );
 }
@@ -490,7 +522,11 @@ async fn expense_category_failures_keep_the_form() {
     let html =
         assert_form_with_error(resp, "expense category", "Category name cannot be empty").await;
     assert!(html.contains(r#"value="typed-slug""#), "slug echoed");
-    assert_eq!(h.count("expense_categories").await, before, "nothing persisted");
+    assert_eq!(
+        h.count("expense_categories").await,
+        before,
+        "nothing persisted"
+    );
 }
 
 async fn seed_category_and_account(h: &Harness) -> (String, String) {
@@ -544,7 +580,10 @@ async fn expense_failures_keep_the_form_and_list_every_problem() {
     ] {
         assert!(html.contains(expected), "missing {expected:?}");
     }
-    assert!(!html.contains("Choose a category"), "the chosen category is fine");
+    assert!(
+        !html.contains("Choose a category"),
+        "the chosen category is fine"
+    );
     assert!(html.contains(r#"value="twelve""#), "amount echoed as typed");
     assert!(html.contains(HOSTILE_ESCAPED), "notes echoed, escaped");
     assert!(
@@ -581,10 +620,15 @@ async fn expense_failures_keep_the_form_and_list_every_problem() {
         )
         .await;
     let html = assert_form_with_error(resp, "Edit expense", "Amount: must not be negative").await;
-    assert!(html.contains(r#"value="Typed description""#), "description echoed");
+    assert!(
+        html.contains(r#"value="Typed description""#),
+        "description echoed"
+    );
     assert_eq!(
-        h.scalar(&format!("SELECT description FROM expenses WHERE id = '{id}'"))
-            .await,
+        h.scalar(&format!(
+            "SELECT description FROM expenses WHERE id = '{id}'"
+        ))
+        .await,
         "Chips",
         "row untouched"
     );
@@ -610,7 +654,10 @@ async fn refused_finance_delete_shows_the_list_with_the_reason() {
     );
 
     let resp = h
-        .post(&format!("/portal/admin/finance/accounts/{account}/delete"), &[])
+        .post(
+            &format!("/portal/admin/finance/accounts/{account}/delete"),
+            &[],
+        )
         .await;
     assert_page_with_error(resp, "Checking", "Cannot delete account").await;
     let resp = h
@@ -647,9 +694,19 @@ async fn member_field_failures_keep_what_was_typed() {
         assert_page_with_error(resp, "Member fields", "Sort order must be a whole number").await;
     assert!(html.contains(HOSTILE_ESCAPED), "name echoed, escaped");
     assert!(html.contains(r#"value="typed-key""#), "key echoed");
-    assert!(html.contains(r#"value="first""#), "sort order echoed as typed");
-    assert!(html.contains(r#"value="url" selected"#), "type still selected");
-    assert_eq!(h.count("member_field_definitions").await, 0, "nothing persisted");
+    assert!(
+        html.contains(r#"value="first""#),
+        "sort order echoed as typed"
+    );
+    assert!(
+        html.contains(r#"value="url" selected"#),
+        "type still selected"
+    );
+    assert_eq!(
+        h.count("member_field_definitions").await,
+        0,
+        "nothing persisted"
+    );
 
     let created = h
         .post(
@@ -694,7 +751,10 @@ async fn member_field_failures_keep_what_was_typed() {
         )
         .await;
     let html = assert_page_with_error(resp, "Member fields", "Update failed").await;
-    assert!(html.contains(r#"value="7""#), "typed sort order shown in the row");
+    assert!(
+        html.contains(r#"value="7""#),
+        "typed sort order shown in the row"
+    );
     assert_eq!(
         h.scalar("SELECT name FROM member_field_definitions").await,
         "Callsign",
@@ -709,7 +769,10 @@ async fn member_create_failure_keeps_the_form_but_never_the_password() {
     let h = harness().await;
     let type_id = h.scalar("SELECT id FROM membership_types LIMIT 1").await;
     let existing = h
-        .scalar(&format!("SELECT email FROM members WHERE id = '{}'", h.admin_id))
+        .scalar(&format!(
+            "SELECT email FROM members WHERE id = '{}'",
+            h.admin_id
+        ))
         .await;
     let before = h.count("members").await;
     const PASSWORD: &str = "Sup3r-secret-Passw0rd";
@@ -734,9 +797,18 @@ async fn member_create_failure_keeps_the_form_but_never_the_password() {
     assert!(html.contains("/static/style.css"), "site layout present");
     assert!(html.contains("Add New Member"), "the form page itself");
     assert!(html.contains("The member was not saved."), "banner present");
-    assert!(html.contains("Email or username already exists"), "says why");
-    assert!(html.contains(&format!(r#"value="{existing}""#)), "email echoed");
-    assert!(html.contains(r#"value="typed_username""#), "username echoed");
+    assert!(
+        html.contains("Email or username already exists"),
+        "says why"
+    );
+    assert!(
+        html.contains(&format!(r#"value="{existing}""#)),
+        "email echoed"
+    );
+    assert!(
+        html.contains(r#"value="typed_username""#),
+        "username echoed"
+    );
     assert!(html.contains(HOSTILE_ESCAPED), "full name echoed, escaped");
     assert!(html.contains("Typed notes"), "notes echoed");
     assert!(
@@ -796,7 +868,10 @@ async fn submission_create_failure_keeps_the_form_and_discards_the_upload() {
     let html = assert_form_with_error(resp, "New submission", "Title is required.").await;
     assert!(html.contains(HOSTILE_ESCAPED), "abstract echoed, escaped");
     assert!(!html.contains(HOSTILE), "abstract never echoed raw");
-    assert!(html.contains(r#"value="public" selected"#), "visibility kept");
+    assert!(
+        html.contains(r#"value="public" selected"#),
+        "visibility kept"
+    );
     assert!(html.contains(r#"value="2099-06-01T18:30""#), "start kept");
     assert!(html.contains(r#"value="45""#), "duration kept");
     assert!(
@@ -904,7 +979,10 @@ async fn submission_with_an_oversized_or_non_pdf_file_is_refused_on_the_page() {
         )
         .await;
     let html = assert_form_with_error(resp, "New submission", "interrupted or too large").await;
-    assert!(html.contains(r#"value="Way too big""#), "title kept:\n{html}");
+    assert!(
+        html.contains(r#"value="Way too big""#),
+        "title kept:\n{html}"
+    );
 
     assert_eq!(h.count("submissions").await, 0, "nothing persisted");
     assert_eq!(h.stored_attachments(), 0, "no file left behind");
@@ -928,8 +1006,14 @@ async fn submission_update_failure_keeps_what_was_typed() {
         .await;
     let html =
         assert_form_with_error(resp, "Stored title", "Duration must be at least 1 minute").await;
-    assert!(html.contains(HOSTILE_ESCAPED), "typed abstract shown, escaped");
-    assert!(html.contains(r#"value="public" selected"#), "visibility kept");
+    assert!(
+        html.contains(HOSTILE_ESCAPED),
+        "typed abstract shown, escaped"
+    );
+    assert!(
+        html.contains(r#"value="public" selected"#),
+        "visibility kept"
+    );
     assert!(html.contains("The file you attached was not kept."));
     assert_eq!(
         h.scalar("SELECT abstract_text FROM submissions").await,
@@ -994,8 +1078,10 @@ async fn refused_review_decision_shows_the_page_with_the_typed_note() {
         .await;
     assert_page_with_error(resp, "Stored title", "already been decided or withdrawn").await;
     assert_eq!(
-        h.scalar(&format!("SELECT status FROM submissions WHERE id = '{declined}'"))
-            .await,
+        h.scalar(&format!(
+            "SELECT status FROM submissions WHERE id = '{declined}'"
+        ))
+        .await,
         "declined"
     );
 
@@ -1010,8 +1096,10 @@ async fn refused_review_decision_shows_the_page_with_the_typed_note() {
     let html = assert_page_with_error(resp, "Stored title", "Reviewer note must be at most").await;
     assert!(html.contains(&long_note), "typed note kept");
     assert_eq!(
-        h.scalar(&format!("SELECT status FROM submissions WHERE id = '{open}'"))
-            .await,
+        h.scalar(&format!(
+            "SELECT status FROM submissions WHERE id = '{open}'"
+        ))
+        .await,
         "submitted",
         "nothing decided"
     );
@@ -1025,7 +1113,10 @@ async fn missing_records_get_the_not_found_page() {
     let nobody = Uuid::new_v4();
     for (uri, what) in [
         (format!("/portal/admin/types/event/{nobody}"), "event type"),
-        ("/portal/admin/types/event/not-a-uuid".to_string(), "event type"),
+        (
+            "/portal/admin/types/event/not-a-uuid".to_string(),
+            "event type",
+        ),
         (
             format!("/portal/admin/types/announcement/{nobody}"),
             "announcement type",
@@ -1064,7 +1155,10 @@ async fn missing_records_get_the_not_found_page() {
         let resp = h.post(&uri, &[("name", "x")]).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
         let html = body_string(resp).await;
-        assert!(html.contains("does not exist, or has been removed."), "{uri}");
+        assert!(
+            html.contains("does not exist, or has been removed."),
+            "{uri}"
+        );
     }
 }
 
@@ -1105,7 +1199,10 @@ async fn editing_a_submission_that_is_not_yours_is_not_found_and_keeps_no_upload
         )
         .await;
     assert_not_found_page(resp, "submission").await;
-    assert_eq!(h.scalar("SELECT title FROM submissions").await, "Stored title");
+    assert_eq!(
+        h.scalar("SELECT title FROM submissions").await,
+        "Stored title"
+    );
     assert_eq!(h.stored_attachments(), 0, "the uploaded file was discarded");
 }
 

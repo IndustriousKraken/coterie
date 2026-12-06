@@ -827,8 +827,8 @@ impl MemberRepository for SqliteMemberRepository {
         let count_sql = format!("SELECT COUNT(*) FROM members{}", where_sql);
 
         // Bind WHERE params first (used by both queries), then LIMIT/OFFSET.
-        let mut rows_q = sqlx::query_as::<_, MemberRow>(&select_sql);
-        let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
+        let mut rows_q = sqlx::query_as::<_, MemberRow>(sqlx::AssertSqlSafe(select_sql));
+        let mut count_q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql));
         for b in &binds {
             rows_q = rows_q.bind(b);
             count_q = count_q.bind(b);
@@ -866,7 +866,7 @@ impl MemberRepository for SqliteMemberRepository {
             where_sql, order_sql,
         );
 
-        let mut q = sqlx::query_as::<_, ExportRow>(&select_sql);
+        let mut q = sqlx::query_as::<_, ExportRow>(sqlx::AssertSqlSafe(select_sql));
         for b in &binds {
             q = q.bind(b);
         }

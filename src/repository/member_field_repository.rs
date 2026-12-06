@@ -13,8 +13,7 @@ use crate::{
 
 #[async_trait]
 pub trait MemberFieldRepository: Send + Sync {
-    async fn list_definitions(&self, include_inactive: bool)
-        -> Result<Vec<MemberFieldDefinition>>;
+    async fn list_definitions(&self, include_inactive: bool) -> Result<Vec<MemberFieldDefinition>>;
     async fn find_definition(&self, id: Uuid) -> Result<Option<MemberFieldDefinition>>;
     async fn find_definition_by_key(&self, key: &str) -> Result<Option<MemberFieldDefinition>>;
     async fn create_definition(&self, def: MemberFieldDefinition) -> Result<()>;
@@ -71,10 +70,7 @@ const DEFINITION_COLUMNS: &str = "id, name, field_key, field_type, member_editab
 
 #[async_trait]
 impl MemberFieldRepository for SqliteMemberFieldRepository {
-    async fn list_definitions(
-        &self,
-        include_inactive: bool,
-    ) -> Result<Vec<MemberFieldDefinition>> {
+    async fn list_definitions(&self, include_inactive: bool) -> Result<Vec<MemberFieldDefinition>> {
         let sql = if include_inactive {
             format!(
                 "SELECT {DEFINITION_COLUMNS} FROM member_field_definitions \
@@ -86,7 +82,7 @@ impl MemberFieldRepository for SqliteMemberFieldRepository {
                  WHERE is_active = 1 ORDER BY sort_order ASC, name ASC"
             )
         };
-        let rows = sqlx::query_as::<_, DefinitionRow>(&sql)
+        let rows = sqlx::query_as::<_, DefinitionRow>(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)
             .await
             .map_err(AppError::Database)?;
@@ -94,9 +90,8 @@ impl MemberFieldRepository for SqliteMemberFieldRepository {
     }
 
     async fn find_definition(&self, id: Uuid) -> Result<Option<MemberFieldDefinition>> {
-        let sql =
-            format!("SELECT {DEFINITION_COLUMNS} FROM member_field_definitions WHERE id = ?");
-        let row = sqlx::query_as::<_, DefinitionRow>(&sql)
+        let sql = format!("SELECT {DEFINITION_COLUMNS} FROM member_field_definitions WHERE id = ?");
+        let row = sqlx::query_as::<_, DefinitionRow>(sqlx::AssertSqlSafe(sql))
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await
@@ -108,7 +103,7 @@ impl MemberFieldRepository for SqliteMemberFieldRepository {
         let sql = format!(
             "SELECT {DEFINITION_COLUMNS} FROM member_field_definitions WHERE field_key = ?"
         );
-        let row = sqlx::query_as::<_, DefinitionRow>(&sql)
+        let row = sqlx::query_as::<_, DefinitionRow>(sqlx::AssertSqlSafe(sql))
             .bind(key)
             .fetch_optional(&self.pool)
             .await
@@ -174,15 +169,13 @@ impl MemberFieldRepository for SqliteMemberFieldRepository {
     }
 
     async fn fields_with_values(&self, member_id: Uuid) -> Result<Vec<FieldWithValue>> {
-        let sql = format!(
-            "SELECT d.id, d.name, d.field_key, d.field_type, d.member_editable, \
+        let sql = "SELECT d.id, d.name, d.field_key, d.field_type, d.member_editable, \
                     d.sort_order, d.is_active, d.created_at, d.updated_at, v.value \
              FROM member_field_definitions d \
              LEFT JOIN member_field_values v \
                     ON v.field_id = d.id AND v.member_id = ? \
              WHERE d.is_active = 1 \
-             ORDER BY d.sort_order ASC, d.name ASC"
-        );
+             ORDER BY d.sort_order ASC, d.name ASC";
         // Suppress the unused interpolation warning shape — the SELECT
         // list is explicit here because of the joined `v.value`.
         let _ = DEFINITION_COLUMNS;
@@ -201,7 +194,7 @@ impl MemberFieldRepository for SqliteMemberFieldRepository {
             value: Option<String>,
         }
 
-        let rows = sqlx::query_as::<_, JoinedRow>(&sql)
+        let rows = sqlx::query_as::<_, JoinedRow>(sql)
             .bind(member_id.to_string())
             .fetch_all(&self.pool)
             .await

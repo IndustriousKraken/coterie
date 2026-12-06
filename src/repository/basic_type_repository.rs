@@ -99,7 +99,7 @@ impl BasicTypeRepository for SqliteBasicTypeRepository {
             kind.table()
         );
 
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&id_str)
             .bind(&request.name)
             .bind(&slug)
@@ -130,7 +130,7 @@ impl BasicTypeRepository for SqliteBasicTypeRepository {
              WHERE id = ?",
             kind.table()
         );
-        let row = sqlx::query_as::<_, BasicTypeRow>(&sql)
+        let row = sqlx::query_as::<_, BasicTypeRow>(sqlx::AssertSqlSafe(sql))
             .bind(&id_str)
             .fetch_optional(&self.pool)
             .await
@@ -150,7 +150,7 @@ impl BasicTypeRepository for SqliteBasicTypeRepository {
              WHERE slug = ?",
             kind.table()
         );
-        let row = sqlx::query_as::<_, BasicTypeRow>(&sql)
+        let row = sqlx::query_as::<_, BasicTypeRow>(sqlx::AssertSqlSafe(sql))
             .bind(slug)
             .fetch_optional(&self.pool)
             .await
@@ -182,7 +182,7 @@ impl BasicTypeRepository for SqliteBasicTypeRepository {
             )
         };
 
-        let rows = sqlx::query_as::<_, BasicTypeRow>(&sql)
+        let rows = sqlx::query_as::<_, BasicTypeRow>(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)
             .await
             .map_err(AppError::Database)?;
@@ -221,7 +221,7 @@ impl BasicTypeRepository for SqliteBasicTypeRepository {
             kind.table()
         );
 
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&name)
             .bind(&description)
             .bind(&color)
@@ -246,7 +246,7 @@ impl BasicTypeRepository for SqliteBasicTypeRepository {
         let id_str = id.to_string();
         let sql = format!("DELETE FROM {} WHERE id = ?", kind.table());
 
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&id_str)
             .execute(&self.pool)
             .await
@@ -263,7 +263,7 @@ impl BasicTypeRepository for SqliteBasicTypeRepository {
             kind.usage_fk()
         );
 
-        let row: (i64,) = sqlx::query_as(&sql)
+        let row: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(&id_str)
             .fetch_one(&self.pool)
             .await
@@ -274,7 +274,7 @@ impl BasicTypeRepository for SqliteBasicTypeRepository {
 
     async fn get_next_sort_order(&self, kind: BasicTypeKind) -> Result<i32> {
         let sql = format!("SELECT MAX(sort_order) FROM {}", kind.table());
-        let row: (Option<i32>,) = sqlx::query_as(&sql)
+        let row: (Option<i32>,) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_one(&self.pool)
             .await
             .map_err(AppError::Database)?;

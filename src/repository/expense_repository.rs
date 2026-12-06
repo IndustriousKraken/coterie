@@ -100,9 +100,9 @@ impl SqliteExpenseRepository {
         })
     }
 
-    fn apply_filter_where<'a>(builder: &mut QueryBuilder<'a, Sqlite>, filter: &'a ExpenseFilter) {
+    fn apply_filter_where<'a>(builder: &mut QueryBuilder<Sqlite>, filter: &'a ExpenseFilter) {
         let mut first = true;
-        let mut push_clause = |b: &mut QueryBuilder<'a, Sqlite>| {
+        let mut push_clause = |b: &mut QueryBuilder<Sqlite>| {
             if first {
                 b.push(" WHERE ");
                 first = false;

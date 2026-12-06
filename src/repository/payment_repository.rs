@@ -343,7 +343,7 @@ impl SqlitePaymentRepository {
         target_id: Uuid,
         payer: &crate::domain::Payer,
     ) -> Result<Option<Payment>> {
-        let row = sqlx::query_as::<_, PaymentRow>(&format!(
+        let row = sqlx::query_as::<_, PaymentRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {PAYMENT_COLUMNS} FROM payments \
              WHERE {} = ? \
                AND member_id IS ? \
@@ -358,7 +358,7 @@ impl SqlitePaymentRepository {
                       created_at DESC \
              LIMIT 1",
             target.id_column, target.payment_type,
-        ))
+        )))
         .bind(target_id.to_string())
         .bind(payer.member_id().map(|id| id.to_string()))
         .bind(match payer {
@@ -384,12 +384,12 @@ impl SqlitePaymentRepository {
         target: PaidTarget,
         target_id: Uuid,
     ) -> Result<Vec<Payment>> {
-        let rows = sqlx::query_as::<_, PaymentRow>(&format!(
+        let rows = sqlx::query_as::<_, PaymentRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {PAYMENT_COLUMNS} FROM payments \
              WHERE {} = ? AND payment_type = '{}' AND status = 'Completed' \
              ORDER BY created_at ASC",
             target.id_column, target.payment_type,
-        ))
+        )))
         .bind(target_id.to_string())
         .fetch_all(&self.pool)
         .await
