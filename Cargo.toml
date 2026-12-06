@@ -126,9 +126,13 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 # OpenAPI generation + Swagger UI for the public API surface
 # (/api/docs). `utoipa` handlers/DTOs are annotated with macros;
-# `utoipa-swagger-ui` exposes the assets via axum routes.
-utoipa = { version = "5", features = ["uuid", "chrono", "axum_extras"] }
-utoipa-swagger-ui = { version = "8", features = ["axum"] }
+# `utoipa-swagger-ui` supplies the bundled assets.
+#
+# No `axum` feature on `utoipa-swagger-ui`: from 9.0 that integration is built
+# against axum 0.8 and this application is on 0.7. The routes it would have
+# mounted are in `src/api/docs.rs`, on the crate's framework-neutral `serve`.
+utoipa = { version = "6", features = ["uuid", "chrono", "axum_extras"] }
+utoipa-swagger-ui = "10"
 
 # HTTP client for outbound integrations (Discord, future Unifi)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

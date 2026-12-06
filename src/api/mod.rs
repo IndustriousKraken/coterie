@@ -12,8 +12,6 @@ use tower_http::{
     compression::CompressionLayer,
     cors::{AllowOrigin, CorsLayer},
 };
-use utoipa::OpenApi;
-use utoipa_swagger_ui::SwaggerUi;
 
 use crate::config::Settings;
 use state::AppState;
@@ -39,7 +37,7 @@ pub fn create_app(app_state: AppState) -> Router {
         // OpenAPI / Swagger UI for the public API. The UI is served at
         // /api/docs and the raw spec at /api/docs/openapi.json so frontend
         // developers can either browse interactively or codegen a client.
-        .merge(SwaggerUi::new("/api/docs").url("/api/docs/openapi.json", docs::ApiDoc::openapi()))
+        .merge(docs::routes())
         // Auth routes
         .route("/auth/login", post(handlers::auth::login))
         .route("/auth/login/totp", post(handlers::auth::login_totp))
