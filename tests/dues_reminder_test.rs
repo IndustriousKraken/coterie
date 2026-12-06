@@ -344,6 +344,34 @@ async fn autorenew_expired_card_gets_reminder_with_card_invalid_callout() {
 }
 
 // ---------------------------------------------------------------------
+// Stripe-managed subscriptions — Stripe holds the card and does the charging
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn stripe_subscription_member_is_not_told_their_card_is_invalid() {
+    let h = build_harness().await;
+    let monthly = mt_id_for_slug(&h.pool, "member").await;
+    let yearly = seed_yearly_type(&h.pool).await;
+    let mut members = Vec::new();
+    for mt in [&monthly, &yearly] {
+        let member_id = seed_member(&h.pool, "stripe_subscription", mt).await;
+        set_dues_window(&h.pool, member_id, 3).await;
+        members.push(member_id);
+    }
+
+    let sent = h.notifications.send_dues_reminders().await.expect("run");
+
+    assert_eq!(sent, 0, "Stripe renews these; nothing is lapsing");
+    assert!(recorded(&h.messages).is_empty());
+    for member_id in members {
+        assert!(
+            reminder_flag(&h.pool, member_id).await.is_none(),
+            "stays eligible if the member leaves the Stripe subscription mid-window"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
 // Lifetime members are skipped
 // ---------------------------------------------------------------------
 

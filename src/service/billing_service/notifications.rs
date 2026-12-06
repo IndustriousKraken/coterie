@@ -466,10 +466,7 @@ impl Notifications {
                 None => BillingPeriod::Yearly,
             };
 
-            let is_auto_renew = matches!(
-                billing_mode,
-                BillingMode::CoterieManaged | BillingMode::StripeSubscription
-            );
+            let is_auto_renew = billing_mode == BillingMode::CoterieManaged;
 
             let due_formatted = due.format("%B %d, %Y").to_string();
             let days_remaining = (due - now).num_days().max(0);
@@ -479,6 +476,16 @@ impl Notifications {
             // but if one slips through, there's nothing to remind them
             // about. Skip.
             if matches!(billing_period, BillingPeriod::Lifetime) {
+                skipped += 1;
+                continue;
+            }
+
+            // Stripe renews a Stripe-managed subscription from a card
+            // it holds, at a price it holds. Coterie has no saved card
+            // for these members, so the branches below would tell them
+            // their card is invalid; Stripe's own dunning covers a
+            // failed charge.
+            if billing_mode == BillingMode::StripeSubscription {
                 skipped += 1;
                 continue;
             }
