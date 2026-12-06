@@ -28,6 +28,10 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 ## [Unreleased]
 
+### Changed
+
+- `SECURITY.md`: an issue that is already fixed or already public in this repository when a report arrives is not eligible for a reward.
+
 ### Added
 
 ### Changed

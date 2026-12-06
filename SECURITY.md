@@ -79,6 +79,11 @@ is off and the data should not be reachable.
 Not rewarded: access to data you are authorized to see, dependency CVEs without
 a working PoC against our deployment, and anything in the *Out of scope* lists.
 
+Also not rewarded: an issue that, when your report arrives, is already fixed or
+already public in this repository — described or visibly being fixed in a commit,
+branch, pull request, changelog entry or advisory — even if no release contains
+the fix yet.
+
 ## Rules of engagement
 
 - **Test in your own lab first.** Prefer a self-hosted instance for anything
