@@ -127,7 +127,7 @@ impl SubmissionRepository for SqliteSubmissionRepository {
 
     async fn find_by_id(&self, id: Uuid) -> Result<Option<Submission>> {
         let query = format!("SELECT {} FROM submissions WHERE id = ?", Self::SELECT_COLS);
-        let row = sqlx::query_as::<_, SubmissionRow>(&query)
+        let row = sqlx::query_as::<_, SubmissionRow>(sqlx::AssertSqlSafe(query))
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await
@@ -140,7 +140,7 @@ impl SubmissionRepository for SqliteSubmissionRepository {
             "SELECT {} FROM submissions WHERE submitter_member_id = ? ORDER BY created_at DESC",
             Self::SELECT_COLS
         );
-        let rows = sqlx::query_as::<_, SubmissionRow>(&query)
+        let rows = sqlx::query_as::<_, SubmissionRow>(sqlx::AssertSqlSafe(query))
             .bind(member_id.to_string())
             .fetch_all(&self.pool)
             .await
@@ -153,7 +153,7 @@ impl SubmissionRepository for SqliteSubmissionRepository {
             "SELECT {} FROM submissions ORDER BY created_at DESC",
             Self::SELECT_COLS
         );
-        let rows = sqlx::query_as::<_, SubmissionRow>(&query)
+        let rows = sqlx::query_as::<_, SubmissionRow>(sqlx::AssertSqlSafe(query))
             .fetch_all(&self.pool)
             .await
             .map_err(AppError::Database)?;

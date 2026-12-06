@@ -152,7 +152,7 @@ impl PendingRegistrationRepository for SqlitePendingRegistrationRepository {
             "SELECT {COLUMNS} FROM pending_guest_registrations \
              WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?"
         );
-        sqlx::query_as::<_, PendingRegistrationRow>(&sql)
+        sqlx::query_as::<_, PendingRegistrationRow>(sqlx::AssertSqlSafe(sql))
             .bind(token_hash)
             .bind(Utc::now().naive_utc())
             .fetch_optional(&self.pool)
@@ -169,7 +169,7 @@ impl PendingRegistrationRepository for SqlitePendingRegistrationRepository {
              WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ? \
              RETURNING {COLUMNS}"
         );
-        sqlx::query_as::<_, PendingRegistrationRow>(&sql)
+        sqlx::query_as::<_, PendingRegistrationRow>(sqlx::AssertSqlSafe(sql))
             .bind(now)
             .bind(token_hash)
             .bind(now)

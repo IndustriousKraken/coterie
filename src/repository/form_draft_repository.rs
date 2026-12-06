@@ -138,20 +138,21 @@ impl FormDraftRepository for SqliteFormDraftRepository {
     }
 
     async fn find(&self, kind: FormDraftKind, id: Uuid) -> Result<Option<FormDraft>> {
-        let row =
-            sqlx::query_as::<_, FormDraftRow>(&format!("{SELECT} WHERE d.kind = ? AND d.id = ?"))
-                .bind(kind.as_str())
-                .bind(id.to_string())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(AppError::Database)?;
+        let row = sqlx::query_as::<_, FormDraftRow>(sqlx::AssertSqlSafe(format!(
+            "{SELECT} WHERE d.kind = ? AND d.id = ?"
+        )))
+        .bind(kind.as_str())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(AppError::Database)?;
         row.map(row_to_draft).transpose()
     }
 
     async fn list(&self, kind: FormDraftKind) -> Result<Vec<FormDraft>> {
-        let rows = sqlx::query_as::<_, FormDraftRow>(&format!(
+        let rows = sqlx::query_as::<_, FormDraftRow>(sqlx::AssertSqlSafe(format!(
             "{SELECT} WHERE d.kind = ? ORDER BY d.updated_at DESC, d.id"
-        ))
+        )))
         .bind(kind.as_str())
         .fetch_all(&self.pool)
         .await

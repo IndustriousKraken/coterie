@@ -5,7 +5,17 @@
 //! RSS/iCal feeds, plus root/health metadata). Authenticated portal
 //! routes are deliberately excluded.
 
+use std::sync::Arc;
+
+use axum::{
+    extract::Path,
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Redirect, Response},
+    routing::get,
+    Json, Router,
+};
 use utoipa::OpenApi;
+use utoipa_swagger_ui::Config;
 
 use crate::api::handlers;
 use crate::domain;
@@ -75,3 +85,58 @@ use crate::domain;
     ),
 )]
 pub struct ApiDoc;
+
+const UI_PATH: &str = "/api/docs";
+const SPEC_PATH: &str = "/api/docs/openapi.json";
+
+/// Swagger UI at `/api/docs` and the raw spec at `/api/docs/openapi.json`.
+///
+/// Public and unauthenticated on purpose: the spec describes only endpoints
+/// that are themselves unauthenticated, and every route here is a GET of
+/// content fixed at build time.
+pub fn routes<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let spec = Arc::new(ApiDoc::openapi());
+    let config = Arc::new(Config::from(SPEC_PATH));
+    let ui = get(move |tail: Option<Path<String>>| {
+        let config = config.clone();
+        async move { swagger_file(tail.as_ref().map_or("", |Path(tail)| tail), config) }
+    });
+
+    Router::new()
+        .route(
+            SPEC_PATH,
+            get(move || {
+                let spec = spec.clone();
+                async move { Json(spec.as_ref()).into_response() }
+            }),
+        )
+        .route(
+            UI_PATH,
+            get(|| async { Redirect::to(&format!("{UI_PATH}/")) }),
+        )
+        .route(&format!("{UI_PATH}/"), ui.clone())
+        .route(&format!("{UI_PATH}/*tail"), ui)
+}
+
+fn swagger_file(tail: &str, config: Arc<Config<'static>>) -> Response {
+    match utoipa_swagger_ui::serve(tail, config) {
+        Ok(Some(file)) => {
+            let mut response = (
+                [(header::CONTENT_TYPE, file.content_type)],
+                file.bytes.into_owned(),
+            )
+                .into_response();
+            if file.gzpipped {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
+            response
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}

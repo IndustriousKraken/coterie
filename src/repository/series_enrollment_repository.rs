@@ -167,7 +167,7 @@ impl SeriesEnrollmentRepository for SqliteSeriesEnrollmentRepository {
              LEFT JOIN payments p ON p.id = e.payment_id \
              WHERE e.series_id = ? AND {HELD_ENROLLMENT_PREDICATE}",
         );
-        let row: (i64,) = sqlx::query_as(&sql)
+        let row: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(series_id.to_string())
             .fetch_one(&self.pool)
             .await
@@ -197,7 +197,7 @@ impl SeriesEnrollmentRepository for SqliteSeriesEnrollmentRepository {
              ON CONFLICT DO UPDATE \
              SET status = 'PendingPayment', enrolled_at = CURRENT_TIMESTAMP, payment_id = NULL",
         );
-        let res = sqlx::query(&sql)
+        let res = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(Uuid::new_v4().to_string())
             .bind(series_id.to_string())
             .bind(enrollee.member_id().map(|id| id.to_string()))
@@ -226,7 +226,7 @@ impl SeriesEnrollmentRepository for SqliteSeriesEnrollmentRepository {
             "UPDATE series_enrollment SET payment_id = ? \
              WHERE series_id = ? AND {ENROLLEE_MATCH}",
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(payment_id.to_string())
             .bind(series_id.to_string())
             .bind(enrollee.member_id().map(|id| id.to_string()))
@@ -275,7 +275,7 @@ impl SeriesEnrollmentRepository for SqliteSeriesEnrollmentRepository {
             "DELETE FROM series_enrollment \
              WHERE series_id = ? AND {ENROLLEE_MATCH} AND status = 'PendingPayment'",
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(series_id.to_string())
             .bind(enrollee.member_id().map(|id| id.to_string()))
             .bind(enrollee.guest_email())
@@ -295,9 +295,9 @@ impl SeriesEnrollmentRepository for SqliteSeriesEnrollmentRepository {
     }
 
     async fn find_by_payment(&self, payment_id: Uuid) -> Result<Option<SeriesEnrollment>> {
-        let row = sqlx::query_as::<_, EnrollmentRow>(&format!(
+        let row = sqlx::query_as::<_, EnrollmentRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {ENROLLMENT_COLUMNS} FROM series_enrollment WHERE payment_id = ?",
-        ))
+        )))
         .bind(payment_id.to_string())
         .fetch_optional(&self.pool)
         .await
@@ -306,10 +306,10 @@ impl SeriesEnrollmentRepository for SqliteSeriesEnrollmentRepository {
     }
 
     async fn find(&self, series_id: Uuid, enrollee: &Attendee) -> Result<Option<SeriesEnrollment>> {
-        let row = sqlx::query_as::<_, EnrollmentRow>(&format!(
+        let row = sqlx::query_as::<_, EnrollmentRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {ENROLLMENT_COLUMNS} FROM series_enrollment \
              WHERE series_id = ? AND {ENROLLEE_MATCH}",
-        ))
+        )))
         .bind(series_id.to_string())
         .bind(enrollee.member_id().map(|id| id.to_string()))
         .bind(enrollee.guest_email())
@@ -320,11 +320,11 @@ impl SeriesEnrollmentRepository for SqliteSeriesEnrollmentRepository {
     }
 
     async fn list_confirmed(&self, series_id: Uuid) -> Result<Vec<SeriesEnrollment>> {
-        let rows = sqlx::query_as::<_, EnrollmentRow>(&format!(
+        let rows = sqlx::query_as::<_, EnrollmentRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {ENROLLMENT_COLUMNS} FROM series_enrollment \
              WHERE series_id = ? AND status = 'Registered' \
              ORDER BY enrolled_at ASC",
-        ))
+        )))
         .bind(series_id.to_string())
         .fetch_all(&self.pool)
         .await

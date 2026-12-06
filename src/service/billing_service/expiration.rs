@@ -78,7 +78,7 @@ impl Expiration {
         if !expired_ids.is_empty() {
             let placeholders = vec!["?"; expired_ids.len()].join(",");
             let sql = format!("DELETE FROM sessions WHERE member_id IN ({})", placeholders);
-            let mut q = sqlx::query(&sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
             for (id,) in &expired_ids {
                 q = q.bind(id);
             }

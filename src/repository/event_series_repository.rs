@@ -153,9 +153,9 @@ impl EventSeriesRepository for SqliteEventSeriesRepository {
     }
 
     async fn find_by_id(&self, id: Uuid) -> Result<Option<EventSeries>> {
-        let row = sqlx::query_as::<_, SeriesRow>(&format!(
+        let row = sqlx::query_as::<_, SeriesRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {SERIES_COLUMNS} FROM event_series WHERE id = ?",
-        ))
+        )))
         .bind(id.to_string())
         .fetch_optional(&self.pool)
         .await
@@ -165,11 +165,11 @@ impl EventSeriesRepository for SqliteEventSeriesRepository {
     }
 
     async fn list_active(&self, now: DateTime<Utc>) -> Result<Vec<EventSeries>> {
-        let rows = sqlx::query_as::<_, SeriesRow>(&format!(
+        let rows = sqlx::query_as::<_, SeriesRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {SERIES_COLUMNS} FROM event_series \
              WHERE until_date IS NULL OR until_date > ? \
              ORDER BY created_at ASC",
-        ))
+        )))
         .bind(now.naive_utc())
         .fetch_all(&self.pool)
         .await
