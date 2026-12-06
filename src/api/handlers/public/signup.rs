@@ -252,7 +252,11 @@ pub async fn signup(
         return answer_existing_account(&retry, &account, email, username, &request.password).await;
     }
 
-    if member_repo.find_by_username(username).await?.is_some() {
+    let held_for_another = member_repo
+        .username_held_for(username)
+        .await?
+        .is_some_and(|held| !held.eq_ignore_ascii_case(email));
+    if held_for_another || member_repo.find_by_username(username).await?.is_some() {
         AuthService::verify_dummy(&request.password).await;
         retry.spend_failure(email);
         return Err(username_taken());
@@ -392,8 +396,28 @@ async fn answer_existing_account(
     // must answer the second time as it did the first, whether or not
     // the first created the account.
     let holder = ctx.member_repo.find_by_username(username).await?;
-    if holder.is_some_and(|holder| holder.id != account.id || is_established(account)) {
+    if holder
+        .as_ref()
+        .is_some_and(|holder| holder.id != account.id || is_established(account))
+    {
         return Err(username_taken());
+    }
+    // A new email would have taken this username by creating an account.
+    // Nothing is created here, so the username is held instead: the next
+    // signup asking for it is refused either way, and so cannot tell
+    // which of the two happened.
+    let held_for_another = ctx
+        .member_repo
+        .username_held_for(username)
+        .await?
+        .is_some_and(|held| !held.eq_ignore_ascii_case(&account.email));
+    if held_for_another {
+        return Err(username_taken());
+    }
+    if holder.is_none() {
+        ctx.member_repo
+            .hold_username(username, &account.email)
+            .await?;
     }
     Ok(accepted(ctx.signup_mode))
 }

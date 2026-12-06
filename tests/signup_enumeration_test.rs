@@ -302,3 +302,30 @@ async fn a_signup_sent_twice_is_answered_the_same_both_times() {
     assert_eq!(second_registered, first_new);
     assert_eq!(h.member_count().await, 2, "the member, and grace once");
 }
+
+/// Reusing a username in a second signup must not say whether the first
+/// signup's email was new (it took the username) or registered (it did not).
+#[tokio::test]
+async fn reusing_a_username_does_not_reveal_whether_the_first_email_was_registered() {
+    let h = Harness::new().await;
+    h.member(MEMBER_EMAIL, MEMBER_USERNAME, MEMBER_NAME).await;
+
+    let registered_first = h.signup(MEMBER_EMAIL, "probe_one").await;
+    let registered_probe = h.signup("mallory1@example.com", "probe_one").await;
+
+    let new_first = h.signup("fresh@example.com", "probe_two").await;
+    let new_probe = h.signup("mallory2@example.com", "probe_two").await;
+
+    assert_eq!(registered_first.0, StatusCode::CREATED);
+    assert_eq!(registered_first, new_first);
+    assert_eq!(new_probe.0, StatusCode::CONFLICT, "{}", new_probe.1);
+    assert_eq!(registered_probe, new_probe);
+
+    // The registered address asking again, with the same or another
+    // username, is still answered as a new signup would be.
+    assert_eq!(h.signup(MEMBER_EMAIL, "probe_one").await, registered_first);
+    assert_eq!(
+        h.signup(MEMBER_EMAIL, "probe_three").await,
+        registered_first
+    );
+}

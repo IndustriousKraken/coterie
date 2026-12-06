@@ -79,6 +79,14 @@ pub trait MemberRepository: Send + Sync {
     async fn find_by_id(&self, id: Uuid) -> Result<Option<Member>>;
     async fn find_by_email(&self, email: &str) -> Result<Option<Member>>;
     async fn find_by_username(&self, username: &str) -> Result<Option<Member>>;
+    /// Record that a signup for the already-registered `email` asked for
+    /// `username`, so later signups see the username as taken exactly as
+    /// they would had an account been created. Idempotent: the first hold
+    /// on a username stands and later calls change nothing. Holds are
+    /// never released; a member row with that username supersedes one.
+    async fn hold_username(&self, username: &str, email: &str) -> Result<()>;
+    /// The email a username is held for, if any. Read-only.
+    async fn username_held_for(&self, username: &str) -> Result<Option<String>>;
     /// Every member with a non-empty `discord_id`, regardless of
     /// status. Used by the Discord reconcile sweep so we can catch
     /// drift on Active / Honorary / Expired / Suspended members in
@@ -435,6 +443,24 @@ impl MemberRepository for SqliteMemberRepository {
             Some(r) => Ok(Some(Self::row_to_member(r)?)),
             None => Ok(None),
         }
+    }
+
+    async fn hold_username(&self, username: &str, email: &str) -> Result<()> {
+        sqlx::query("INSERT OR IGNORE INTO signup_username_holds (username, email) VALUES (?, ?)")
+            .bind(username)
+            .bind(email)
+            .execute(&self.pool)
+            .await
+            .map_err(AppError::Database)?;
+        Ok(())
+    }
+
+    async fn username_held_for(&self, username: &str) -> Result<Option<String>> {
+        sqlx::query_scalar("SELECT email FROM signup_username_holds WHERE username = ?")
+            .bind(username)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(AppError::Database)
     }
 
     async fn find_by_username(&self, username: &str) -> Result<Option<Member>> {
