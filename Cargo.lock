@@ -788,7 +788,7 @@ dependencies = [
  "fake",
  "futures-util",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "hyper 1.13.0",
  "jsonwebtoken",
  "lettre",
