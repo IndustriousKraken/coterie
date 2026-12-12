@@ -26,7 +26,7 @@ use crate::{
         },
     },
     error::{AppError, Result},
-    service::notification_service::policy::parse_address,
+    service::notification_service::policy::{is_placeholder, parse_address},
 };
 
 use super::MemberService;
@@ -128,6 +128,11 @@ impl MemberService {
             None,
         );
         if !self.email_change_address_budget.admit(&new_email) {
+            tracing::warn!(
+                "Email change link for member {} not mailed: the address has had {} in the last hour",
+                member.id,
+                LINKS_PER_ADDRESS
+            );
             return Ok(());
         }
         let confirm_url = format!(
@@ -199,25 +204,39 @@ impl MemberService {
     /// once; the new address starts unverified and is mailed a link to
     /// verify it. A change of letter case alone keeps the address's
     /// verification and sends no mail.
+    ///
+    /// `shown` is the address the administrator was looking at when they
+    /// typed the new one. If the account has moved since — the member
+    /// confirmed their own change, or another administrator saved — the
+    /// edit is refused with `Conflict` rather than applied over it.
     pub async fn admin_change_email(
         &self,
         actor_id: Uuid,
         member_id: Uuid,
+        shown: &str,
         new_email: &str,
+        ip: Option<IpAddr>,
     ) -> Result<AdminEmailChange> {
-        let new_email = normalized(new_email)?;
         let member = self
             .member_repo
             .find_by_id(member_id)
             .await?
             .ok_or_else(|| AppError::NotFound("Member not found".to_string()))?;
-        if new_email == member.email {
+        if new_email.trim() == member.email {
             return Ok(AdminEmailChange::Unchanged);
         }
+        if shown != member.email {
+            return Err(AppError::Conflict(format!(
+                "This member's address has changed to {} since this page was loaded. \
+                 Reload the page before changing it",
+                member.email
+            )));
+        }
+        let new_email = normalized(new_email)?;
         let same_mailbox = new_email.eq_ignore_ascii_case(&member.email);
         let verified = same_mailbox && member.email_verified();
         let changed = self
-            .apply_email_change(&member, &new_email, verified, actor_id, None)
+            .apply_email_change(&member, &new_email, verified, actor_id, ip)
             .await?;
         if same_mailbox {
             return Ok(AdminEmailChange::Recased);
@@ -283,12 +302,25 @@ impl MemberService {
             .await;
         crate::util::auth_log::ok("auth.email_changed", Some(old.id), ip, None, None);
 
-        let new = self.dispatch_member_updated(old.id, old.clone()).await?;
+        // The change is committed. Nothing after this point may report
+        // it as failed, and the notice to the old address must not hang
+        // on a later step succeeding.
+        let mut new = old.clone();
+        new.email = new_email.to_string();
         if !new.email.eq_ignore_ascii_case(&old.email) {
+            self.queue_email_changed_notice(old, actor_id != old.id);
             self.queue_stripe_email_update(&new);
-            self.queue_email_changed_notice(old, &new.email, actor_id != old.id);
         }
-        Ok(new)
+        match self.dispatch_member_updated(old.id, old.clone()).await {
+            Ok(fresh) => Ok(fresh),
+            Err(e) => {
+                tracing::error!(
+                    "Email changed for member {} but the update event was not sent: {e}",
+                    old.id
+                );
+                Ok(new)
+            }
+        }
     }
 
     fn queue_stripe_email_update(&self, member: &Member) {
@@ -353,11 +385,13 @@ impl MemberService {
             });
     }
 
-    fn queue_email_changed_notice(&self, old: &Member, new_email: &str, by_admin: bool) {
+    /// Tells the old address. The notice does not name the new one: the
+    /// old mailbox may by now be read by someone else, which is often
+    /// why the address is being changed.
+    fn queue_email_changed_notice(&self, old: &Member, by_admin: bool) {
         let settings_service = self.settings_service.clone();
         let email_sender = self.email_sender.clone();
         let old = old.clone();
-        let new_email = new_email.to_string();
         self.integration_manager
             .run_in_background("email changed notice", async move {
                 let org_name = settings_service.org_name().await;
@@ -365,18 +399,17 @@ impl MemberService {
                     .get_value(notification_keys::ORG_CONTACT_EMAIL)
                     .await
                     .ok()
-                    .and_then(|raw| parse_address(&raw).ok());
+                    .and_then(|raw| parse_address(&raw).ok())
+                    .filter(|address| !is_placeholder(address));
                 let html = EmailChangedHtml {
                     full_name: &old.full_name,
                     org_name: &org_name,
-                    new_email: &new_email,
                     contact_email: contact_email.as_deref(),
                     by_admin,
                 };
                 let text = EmailChangedText {
                     full_name: &old.full_name,
                     org_name: &org_name,
-                    new_email: &new_email,
                     contact_email: contact_email.as_deref(),
                     by_admin,
                 };

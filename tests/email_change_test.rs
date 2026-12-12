@@ -248,8 +248,10 @@ impl Harness {
             ("membership_type_id", type_id.as_str()),
             ("notes", ""),
         ];
+        // `member` is the member as the admin's page showed them.
         if let Some(email) = email {
             form.push(("email", email));
+            form.push(("email_was", member.email.as_str()));
         }
         let (status, body) = self
             .post(
@@ -383,8 +385,18 @@ async fn opening_the_link_asks_and_confirming_makes_the_change() {
         "{}",
         notice[0].subject
     );
-    assert!(notice[0].text_body.contains(NEW_EMAIL));
-    assert!(!notice[0].text_body.contains("by an administrator"));
+    for part in [&notice[0].text_body, &notice[0].html_body] {
+        assert!(
+            !part.contains(NEW_EMAIL),
+            "whoever reads the old mailbox now is not told the new address"
+        );
+        assert!(
+            !part.contains("admin@example.com"),
+            "the placeholder contact address is not offered as where to turn"
+        );
+        assert!(part.contains("contact an administrator"), "{part}");
+    }
+    assert!(!notice[0].html_body.contains("by an administrator"));
 
     assert!(
         email_tokens::consume_password_reset_token(&h.pool, &reset.token)
@@ -658,8 +670,8 @@ async fn an_admin_change_takes_effect_and_the_new_address_is_left_to_verify() {
 
     let notice = h.mail_to(OLD_EMAIL).await;
     assert_eq!(notice.len(), 1);
-    assert!(notice[0].text_body.contains("by an administrator"));
-    assert!(notice[0].text_body.contains(NEW_EMAIL));
+    assert!(notice[0].html_body.contains("by an administrator."));
+    assert!(!notice[0].text_body.contains(NEW_EMAIL));
 
     let to_new = h.mail_to(NEW_EMAIL).await;
     assert_eq!(to_new.len(), 1);
@@ -742,6 +754,69 @@ async fn saving_the_form_without_touching_the_address_sends_nothing() {
 
     assert!(h.mail().await.is_empty());
     assert_eq!(h.audit_rows("change_email", member.id).await.len(), 1);
+}
+
+/// An admin's page can be older than the address: the member confirmed
+/// their own change, or another admin saved, while it was open.
+#[tokio::test]
+async fn a_stale_admin_page_cannot_put_an_old_address_back() {
+    let h = Harness::new().await;
+    let (_, admin_session) = h.member("admin@example.com", "admin", true).await;
+    let (as_shown, session) = h.member(OLD_EMAIL, "ada", false).await;
+    h.request_change(&session, NEW_EMAIL).await;
+    let token = h.mailed_token(NEW_EMAIL, PROFILE_LINK).await;
+    h.confirm(&session, &token).await;
+    let mail_before = h.mail().await.len();
+
+    // Saving something else from the stale page leaves the address alone.
+    let body = h
+        .admin_update(&admin_session, &as_shown, Some(OLD_EMAIL), "Ada King")
+        .await;
+    assert!(body.contains("Member updated successfully!"), "{body}");
+    let saved = h.reload(as_shown.id).await;
+    assert_eq!(saved.full_name, "Ada King");
+    assert_eq!(saved.email, NEW_EMAIL);
+    assert!(saved.email_verified());
+
+    // Editing the address on the stale page is refused, and says why.
+    let body = h
+        .admin_update(
+            &admin_session,
+            &as_shown,
+            Some("ada@elsewhere.example"),
+            "Ada Byron",
+        )
+        .await;
+    assert!(body.contains("since this page was loaded"), "{body}");
+    let saved = h.reload(as_shown.id).await;
+    assert_eq!(saved.email, NEW_EMAIL);
+    assert_eq!(saved.full_name, "Ada King", "nothing else was saved either");
+
+    assert_eq!(h.mail().await.len(), mail_before, "and nobody was mailed");
+    assert_eq!(h.audit_rows("change_email", as_shown.id).await.len(), 1);
+}
+
+/// Asking for a change proves the password of the time. Once the
+/// password is changed, a link from before no longer counts.
+#[tokio::test]
+async fn a_password_change_retires_a_link_asked_for_before_it() {
+    let h = Harness::new().await;
+    let (member, session) = h.member(OLD_EMAIL, "ada", false).await;
+    h.request_change(&session, NEW_EMAIL).await;
+    let token = h.mailed_token(NEW_EMAIL, PROFILE_LINK).await;
+
+    h.state
+        .service_context
+        .member_repo
+        .update_password_hash(member.id, "$argon2id$replaced")
+        .await
+        .unwrap();
+
+    let (_, body) = h.confirm(&session, &token).await;
+    assert!(body.contains("has not changed"), "{body}");
+    assert_eq!(h.reload(member.id).await.email, OLD_EMAIL);
+    let (_, page) = h.get("/portal/profile", Some(&session)).await;
+    assert!(!page.contains("Waiting for you to open the link"), "{page}");
 }
 
 #[tokio::test]

@@ -187,6 +187,9 @@ pub struct AdminUpdateMemberForm {
     /// Absent from a form that does not carry the field; the address is
     /// then left alone.
     pub email: Option<String>,
+    /// The address the form was rendered with, so a save from a page
+    /// that has gone stale cannot put an old address back.
+    pub email_was: Option<String>,
     pub membership_type_id: String,
     pub notes: Option<String>,
     pub bypass_dues: Option<String>,
@@ -197,8 +200,10 @@ pub struct AdminUpdateMemberForm {
 
 pub async fn admin_update_member(
     State(member_service): State<Arc<MemberService>>,
+    State(settings): State<Arc<crate::config::Settings>>,
     Extension(current_user): Extension<CurrentUser>,
     Path(member_id): Path<String>,
+    headers: axum::http::HeaderMap,
     axum::Form(form): axum::Form<AdminUpdateMemberForm>,
 ) -> impl IntoResponse {
     use crate::domain::UpdateMemberRequest;
@@ -225,9 +230,14 @@ pub async fn admin_update_member(
     // The address first: it is the one field here that can be refused
     // for a reason outside the form (another member holds it), and a
     // refusal should leave the rest of the form unsaved too.
-    let email_change = match form.email.as_deref() {
-        Some(email) => match member_service
-            .admin_change_email(current_user.member.id, id, email)
+    let edited_email = match (form.email.as_deref(), form.email_was.as_deref()) {
+        (Some(email), Some(was)) if email.trim() != was => Some((was, email)),
+        _ => None,
+    };
+    let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
+    let email_change = match edited_email {
+        Some((was, email)) => match member_service
+            .admin_change_email(current_user.member.id, id, was, email, Some(ip))
             .await
         {
             Ok(change) => change,
@@ -253,6 +263,15 @@ pub async fn admin_update_member(
                 partials::admin_alert("success", "Member updated successfully!", false)
             }
         },
-        Err(e) => partials::admin_alert("error", &format!("Error: {}", e), false),
+        Err(e) => match email_change {
+            AdminEmailChange::Unchanged => {
+                partials::admin_alert("error", &format!("Error: {}", e), false)
+            }
+            AdminEmailChange::Recased | AdminEmailChange::Moved => partials::admin_alert(
+                "error",
+                &format!("The email address was changed, but nothing else was saved: {e}"),
+                false,
+            ),
+        },
     }
 }

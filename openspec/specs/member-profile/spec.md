@@ -90,7 +90,7 @@ the service SHALL, in one transaction, set the new address, mark it verified,
 and retire every unused password-reset token, email-verification token and
 email-change request of that member; it SHALL then write a `change_email` audit
 entry (old and new address), dispatch `MemberUpdated`, mail a notice to the old
-address, and update the email on the member's Stripe customer when they have
+address that does not name the new one, and update the email on the member's Stripe customer when they have
 one. A failed Stripe update or notice SHALL be logged and SHALL NOT undo the
 change.
 
@@ -123,3 +123,13 @@ change.
 
 - **WHEN** a member makes more than 5 requests in an hour, or more than 3 links in an hour would go to one address
 - **THEN** the sixth request SHALL be refused, and a link beyond the third to one address SHALL NOT be mailed while the response stays the same
+
+#### Scenario: A password change retires a pending request
+
+- **WHEN** the member's password is changed or reset after a request was made and before it was confirmed
+- **THEN** the mailed link SHALL no longer be usable, because the request proved a password that is no longer the account's
+
+#### Scenario: Once the change is saved it is not reported as failed
+
+- **WHEN** a step after the address is saved fails (the update event, the notice, the Stripe update)
+- **THEN** the failure SHALL be logged and the member SHALL be told the change was made

@@ -68,7 +68,6 @@ pub struct EmailChangeConfirmText<'a> {
 pub struct EmailChangedHtml<'a> {
     pub full_name: &'a str,
     pub org_name: &'a str,
-    pub new_email: &'a str,
     pub contact_email: Option<&'a str>,
     pub by_admin: bool,
 }
@@ -78,7 +77,6 @@ pub struct EmailChangedHtml<'a> {
 pub struct EmailChangedText<'a> {
     pub full_name: &'a str,
     pub org_name: &'a str,
-    pub new_email: &'a str,
     pub contact_email: Option<&'a str>,
     pub by_admin: bool,
 }

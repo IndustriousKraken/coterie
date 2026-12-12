@@ -208,3 +208,8 @@ the Stripe customer's email.
 
 - **WHEN** the member opens the verification link mailed after an admin's change
 - **THEN** the address SHALL be marked verified and the page SHALL say so without mentioning account review, which applies only to a pending signup
+
+#### Scenario: The page is older than the address
+
+- **WHEN** an admin saves the form from a page rendered before the member's address last changed
+- **THEN** a form whose email field was not edited SHALL leave the address alone, and one whose email field was edited SHALL be refused with a message to reload, saving nothing. The form carries the address it was rendered with (`email_was`) for this comparison.

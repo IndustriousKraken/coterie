@@ -654,6 +654,14 @@ impl MemberRepository for SqliteMemberRepository {
             .execute(&mut *tx)
             .await
             .map_err(AppError::Database)?;
+        sqlx::query(
+            "UPDATE email_change_requests SET consumed_at = CURRENT_TIMESTAMP \
+             WHERE member_id = ? AND consumed_at IS NULL",
+        )
+        .bind(&id_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::Database)?;
         tx.commit().await.map_err(AppError::Database)?;
         Ok(())
     }
