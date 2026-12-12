@@ -28,6 +28,8 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 ## [Unreleased]
 
+## [v1.0.28] — 2026-12-12
+
 ### Added
 
 - **Email addresses can be changed.** A member changes their own from the profile page: they enter the new address and their current password, a link is mailed to the new address, and the change takes effect when they open it while signed in and press Confirm. An administrator can edit the address on the member's page; that takes effect on save, the new address is marked unverified and mailed a link to verify it. Either way the old address is told, links already mailed to it (password reset, verification) stop working, the change is written to the audit log, and the member's Stripe customer is updated with the new address. Previously the field was read-only everywhere and a change needed direct database access.
@@ -46,6 +48,7 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 ### Security
 
 - **Classes.** A class is offered, listed and seated by each session's own visibility. The public class page, the confirmation email and the Checkout line item describe a class from its public sessions only, and a class is publicly enrollable when at least one session is public. A visitor or member is shown, and enrolled in, only the sessions they are allowed to see: a guest the public ones, a member everything except admin-only ones, an admin all of them. The same holds when a pass is paid for, when an admin records or comps an enrollment, and when new sessions are added to a running class. Seats already held are left as they are, and a refund still releases every seat the enrollee holds.
+- Dependencies: `lettre` 0.11.26 and `serde_json` 1.0.157, which fix published advisories (RUSTSEC-2026-0665 to 0669 for `lettre`; RUSTSEC-2026-0649, 0650 and 0659 for `serde_json`).
 
 ## [v1.0.27] — 2026-12-06
 
