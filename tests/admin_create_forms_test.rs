@@ -1297,7 +1297,7 @@ async fn a_series_sessions_visibility_is_shown_but_cannot_be_changed() {
 
     let html = body_string(h.get(&detail).await).await;
     assert!(html.contains("<select disabled"));
-    assert!(html.contains("Set for the whole series when it was created."));
+    assert!(html.contains("Cannot be changed on a recurring event."));
     assert!(!html.contains(r#"name="visibility""#));
 
     // What the page submits: every field but the disabled one.
@@ -1365,7 +1365,7 @@ async fn a_series_sessions_visibility_is_shown_but_cannot_be_changed() {
         assert!(
             body_string(refused)
                 .await
-                .contains("Visibility is set for the whole series"),
+                .contains("Visibility cannot be changed on a recurring event"),
             "{scope}"
         );
         let sessions = visibilities().await;
@@ -1387,7 +1387,7 @@ async fn a_one_off_events_visibility_is_still_editable() {
 
     let html = body_string(h.get(&detail).await).await;
     assert!(html.contains(r#"<select name="visibility""#));
-    assert!(!html.contains("Set for the whole series"));
+    assert!(!html.contains("Cannot be changed on a recurring event"));
 
     let saved = h
         .hx_post(

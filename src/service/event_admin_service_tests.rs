@@ -1719,7 +1719,7 @@ async fn a_series_sessions_visibility_cannot_be_changed() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, AppError::BadRequest(m) if m.contains("whole series")),
+        matches!(&err, AppError::BadRequest(m) if m.contains("cannot be changed on a recurring event")),
         "got {err:?}",
     );
     let unchanged = session(&svc, series_id, 3).await;

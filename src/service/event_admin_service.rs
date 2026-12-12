@@ -268,8 +268,8 @@ impl EventAdminService {
 
         if existing.series_id.is_some() && input.visibility != existing.visibility {
             return Err(AppError::BadRequest(
-                "Visibility is set for the whole series when it is created. \
-                 To change it, end the series and create a new one."
+                "Visibility cannot be changed on a recurring event. \
+                 To use another, end the series and create a new one."
                     .to_string(),
             ));
         }

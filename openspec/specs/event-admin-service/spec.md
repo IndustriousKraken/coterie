@@ -123,7 +123,7 @@ This guarantees that:
 
 The visibility chosen when a series is created applies to every occurrence of it and SHALL NOT be changed afterwards. `update_one` SHALL refuse, with `AppError::BadRequest` and before any write or audit row, an input whose `visibility` differs from the stored visibility of an occurrence that belongs to a series. `update_series_from` SHALL NOT write `visibility` to any occurrence. A standalone event's visibility remains editable.
 
-The admin event form SHALL show the visibility of a series occurrence as a disabled field with a note that it is set for the whole series, and SHALL treat the field's absence from the submitted form as "unchanged". An operator who wants a different visibility ends the series and creates a new one.
+The admin event form SHALL show the visibility of a series occurrence as a disabled field with a note that it cannot be changed on a recurring event, and SHALL treat the field's absence from the submitted form as "unchanged". An operator who wants a different visibility ends the series and creates a new one.
 
 A series saved by an earlier version MAY hold occurrences with different visibilities. Those are left as they are, and every rule that reads visibility per occurrence continues to apply to them.
 
