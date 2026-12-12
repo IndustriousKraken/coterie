@@ -30,11 +30,16 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 ### Added
 
+- **Email addresses can be changed.** A member changes their own from the profile page: they enter the new address and their current password, a link is mailed to the new address, and the change takes effect when they open it while signed in and press Confirm. An administrator can edit the address on the member's page; that takes effect on save, the new address is marked unverified and mailed a link to verify it. Either way the old address is told, links already mailed to it (password reset, verification) stop working, the change is written to the audit log, and the member's Stripe customer is updated with the new address. Previously the field was read-only everywhere and a change needed direct database access.
+
 ### Changed
 
-- `SECURITY.md`: an issue that is already fixed or already public in this repository when a report arrives is not eligible for a reward.
+- `SECURITY.md`: an issue that is already fixed or already public in this repository when a report arrives is not eligible for a reward. The acknowledgments section now names the people who have reported issues.
+- Opening a verification link for an account that is not waiting on approval now says "Your email address has been verified." It said an administrator would review the account.
 
 ### Fixed
+
+- A submission's preferred date/time must be in the future. A time that had already passed was accepted; it is now refused on create and on edit, and the date picker no longer offers earlier times (#174).
 
 ### Security
 

@@ -115,6 +115,7 @@ impl SubmissionService {
     ) -> Result<Submission> {
         validate_title(&input.title)?;
         validate_abstract(&input.abstract_text)?;
+        validate_preferred_start(input.preferred_start, &input.timezone)?;
 
         let open = self
             .submission_repo
@@ -209,6 +210,7 @@ impl SubmissionService {
         }
         validate_title(&input.title)?;
         validate_abstract(&input.abstract_text)?;
+        validate_preferred_start(input.preferred_start, &input.timezone)?;
 
         submission.title = input.title;
         submission.abstract_text = input.abstract_text;
@@ -527,6 +529,22 @@ fn validate_abstract(abstract_text: &str) -> Result<()> {
             "Abstract must be at most {} characters.",
             ABSTRACT_MAX_CHARS
         )));
+    }
+    Ok(())
+}
+
+/// A preferred time asks for a slot that can still be scheduled, so it
+/// has to lie ahead. `preferred_start` is a wall-clock in a UTC
+/// container; `timezone` names the zone it was entered in.
+fn validate_preferred_start(preferred_start: Option<DateTime<Utc>>, timezone: &str) -> Result<()> {
+    let Some(preferred_start) = preferred_start else {
+        return Ok(());
+    };
+    let tz = timezone.parse().unwrap_or(chrono_tz::Tz::UTC);
+    if crate::domain::wall_clock_to_utc(preferred_start.naive_utc(), tz) <= Utc::now() {
+        return Err(AppError::Validation(
+            "Preferred date/time must be in the future.".to_string(),
+        ));
     }
     Ok(())
 }

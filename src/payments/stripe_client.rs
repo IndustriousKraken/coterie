@@ -492,6 +492,11 @@ impl StripeClient {
         Ok(customer_id)
     }
 
+    /// Point the member's Stripe customer at a new email address.
+    pub async fn update_customer_email(&self, customer_id: &str, email: &str) -> Result<()> {
+        self.gateway.update_customer_email(customer_id, email).await
+    }
+
     /// Create a SetupIntent for adding a payment method
     /// Returns the client_secret needed by Stripe.js
     pub async fn create_setup_intent(

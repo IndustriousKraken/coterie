@@ -151,6 +151,87 @@ async fn oversized_title_and_abstract_are_rejected() {
 }
 
 #[tokio::test]
+async fn a_preferred_time_that_has_passed_is_refused() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let member = make_member(&pool).await;
+    let at = |offset: chrono::Duration| Some(Utc::now() + offset);
+
+    let past = CreateSubmissionInput {
+        preferred_start: at(-chrono::Duration::days(1)),
+        ..create_input()
+    };
+    match svc.create(member, past).await {
+        Err(AppError::Validation(message)) => {
+            assert_eq!(message, "Preferred date/time must be in the future.")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+
+    let created = svc
+        .create(
+            member,
+            CreateSubmissionInput {
+                preferred_start: at(chrono::Duration::days(30)),
+                ..create_input()
+            },
+        )
+        .await
+        .expect("a time ahead is accepted");
+    let edit = |preferred_start| UpdateSubmissionInput {
+        title: "My Talk".to_string(),
+        abstract_text: "A talk about things".to_string(),
+        visibility_requested: SubmissionVisibility::Public,
+        preferred_start,
+        timezone: "UTC".to_string(),
+        duration_minutes: None,
+        new_attachment_path: None,
+    };
+    assert!(matches!(
+        svc.update_owned(
+            member,
+            created.id,
+            edit(at(-chrono::Duration::hours(1))),
+            ""
+        )
+        .await,
+        Err(AppError::Validation(_))
+    ));
+    let cleared = svc
+        .update_owned(member, created.id, edit(None), "")
+        .await
+        .expect("no preferred time is always acceptable");
+    assert_eq!(cleared.preferred_start, None);
+}
+
+/// The time is a wall-clock in the submission's zone, so "passed" is
+/// judged there: 30 minutes ahead by UTC's clock is already hours past
+/// in a zone ahead of UTC.
+#[tokio::test]
+async fn a_preferred_time_is_judged_in_its_own_zone() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let member = make_member(&pool).await;
+    let half_an_hour_ahead_on_utcs_clock = Some(Utc::now() + chrono::Duration::minutes(30));
+
+    let in_tokyo = CreateSubmissionInput {
+        preferred_start: half_an_hour_ahead_on_utcs_clock,
+        timezone: "Asia/Tokyo".to_string(),
+        ..create_input()
+    };
+    assert!(matches!(
+        svc.create(member, in_tokyo).await,
+        Err(AppError::Validation(_))
+    ));
+
+    let in_utc = CreateSubmissionInput {
+        preferred_start: half_an_hour_ahead_on_utcs_clock,
+        ..create_input()
+    };
+    assert!(svc.create(member, in_utc).await.is_ok());
+}
+
+#[tokio::test]
 async fn cross_member_read_is_denied_without_disclosure() {
     let pool = fresh_pool().await;
     let svc = make_service(pool.clone());

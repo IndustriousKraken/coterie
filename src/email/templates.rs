@@ -41,6 +41,48 @@ pub struct SignupAttemptText<'a> {
     pub reset_url: &'a str,
 }
 
+/// Sent to the address a member is moving to. `by_admin` says who made
+/// the change: a member's own request takes effect only when the link
+/// is opened, an administrator's already has.
+#[derive(Template)]
+#[template(path = "emails/email_change_confirm.html")]
+pub struct EmailChangeConfirmHtml<'a> {
+    pub full_name: &'a str,
+    pub org_name: &'a str,
+    pub confirm_url: &'a str,
+    pub by_admin: bool,
+}
+
+#[derive(Template)]
+#[template(path = "emails/email_change_confirm.txt")]
+pub struct EmailChangeConfirmText<'a> {
+    pub full_name: &'a str,
+    pub org_name: &'a str,
+    pub confirm_url: &'a str,
+    pub by_admin: bool,
+}
+
+/// Sent to the address a member has just moved away from.
+#[derive(Template)]
+#[template(path = "emails/email_changed.html")]
+pub struct EmailChangedHtml<'a> {
+    pub full_name: &'a str,
+    pub org_name: &'a str,
+    pub new_email: &'a str,
+    pub contact_email: Option<&'a str>,
+    pub by_admin: bool,
+}
+
+#[derive(Template)]
+#[template(path = "emails/email_changed.txt")]
+pub struct EmailChangedText<'a> {
+    pub full_name: &'a str,
+    pub org_name: &'a str,
+    pub new_email: &'a str,
+    pub contact_email: Option<&'a str>,
+    pub by_admin: bool,
+}
+
 #[derive(Template)]
 #[template(path = "emails/reset.html")]
 pub struct ResetHtml<'a> {

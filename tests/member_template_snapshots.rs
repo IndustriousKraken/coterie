@@ -155,6 +155,9 @@ fn render_profile(status: MemberStatus) -> String {
         base: fixture_base(),
         custom_fields: vec![],
         member: member_info(status),
+        pending_email_change: None,
+        email_change_prompt: None,
+        email_change_link_unusable: false,
     };
     tmpl.render().expect("render profile")
 }

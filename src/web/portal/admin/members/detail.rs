@@ -11,8 +11,12 @@ use serde::Deserialize;
 use crate::{
     api::middleware::auth::{CurrentUser, SessionInfo},
     auth::CsrfService,
+    error::AppError,
     repository::{MemberRepository, SavedCardRepository},
-    service::{member_service::MemberService, membership_type_service::MembershipTypeService},
+    service::{
+        member_service::{AdminEmailChange, MemberService},
+        membership_type_service::MembershipTypeService,
+    },
     web::{
         portal::admin::partials,
         templates::{filters, BaseContext, HtmlTemplate},
@@ -67,7 +71,9 @@ pub async fn admin_member_detail_page(
     State(member_repo): State<Arc<dyn MemberRepository>>,
     State(saved_card_repo): State<Arc<dyn SavedCardRepository>>,
     State(membership_type_service): State<Arc<MembershipTypeService>>,
-    State(member_field_service): State<Arc<crate::service::member_field_service::MemberFieldService>>,
+    State(member_field_service): State<
+        Arc<crate::service::member_field_service::MemberFieldService>,
+    >,
     State(csrf_service): State<Arc<CsrfService>>,
     Extension(current_user): Extension<CurrentUser>,
     Extension(session_info): Extension<SessionInfo>,
@@ -178,6 +184,9 @@ pub async fn admin_member_detail_page(
 #[derive(Debug, Deserialize)]
 pub struct AdminUpdateMemberForm {
     pub full_name: String,
+    /// Absent from a form that does not carry the field; the address is
+    /// then left alone.
+    pub email: Option<String>,
     pub membership_type_id: String,
     pub notes: Option<String>,
     pub bypass_dues: Option<String>,
@@ -213,11 +222,37 @@ pub async fn admin_update_member(
         ..Default::default()
     };
 
+    // The address first: it is the one field here that can be refused
+    // for a reason outside the form (another member holds it), and a
+    // refusal should leave the rest of the form unsaved too.
+    let email_change = match form.email.as_deref() {
+        Some(email) => match member_service
+            .admin_change_email(current_user.member.id, id, email)
+            .await
+        {
+            Ok(change) => change,
+            Err(AppError::BadRequest(message) | AppError::Conflict(message)) => {
+                return partials::admin_alert("error", &format!("Email: {message}"), false)
+            }
+            Err(e) => return partials::admin_alert("error", &format!("Error: {}", e), false),
+        },
+        None => AdminEmailChange::Unchanged,
+    };
+
     match member_service
         .update(current_user.member.id, id, update)
         .await
     {
-        Ok(_) => partials::admin_alert("success", "Member updated successfully!", false),
+        Ok(_) => match email_change {
+            AdminEmailChange::Moved => partials::admin_alert(
+                "success",
+                "Member updated. A verification link was sent to the new email address.",
+                true,
+            ),
+            AdminEmailChange::Unchanged | AdminEmailChange::Recased => {
+                partials::admin_alert("success", "Member updated successfully!", false)
+            }
+        },
         Err(e) => partials::admin_alert("error", &format!("Error: {}", e), false),
     }
 }

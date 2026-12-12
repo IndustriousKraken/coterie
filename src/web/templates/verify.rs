@@ -108,7 +108,14 @@ pub async fn verify_handler(
                                 if newly_verified {
                                     member_service.notify_signup_awaiting_approval(&member);
                                 }
-                                (true, "Your email has been verified. An administrator will review your account shortly.".to_string())
+                                // Only a signup is waiting on review; an
+                                // established member verifies an address
+                                // an administrator changed.
+                                if member.status == crate::domain::MemberStatus::Pending {
+                                    (true, "Your email has been verified. An administrator will review your account shortly.".to_string())
+                                } else {
+                                    (true, "Your email address has been verified.".to_string())
+                                }
                             }
                             Err(e) => {
                                 tracing::error!(

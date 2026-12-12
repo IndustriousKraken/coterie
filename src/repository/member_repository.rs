@@ -130,6 +130,19 @@ pub trait MemberRepository: Send + Sync {
     /// caller's to end (`AuthService::invalidate_all_sessions`). An
     /// unknown id is `Ok` and changes nothing.
     async fn update_password_hash(&self, id: Uuid, password_hash: &str) -> Result<()>;
+    /// Move the member to `new_email`, in one transaction with the
+    /// retirement of everything that was issued for the old address: the
+    /// member's unused password-reset tokens, email-verification tokens
+    /// and email-change requests. `verified` says whether the member has
+    /// shown they can read mail at the new address; it stamps or clears
+    /// `email_verified_at`.
+    ///
+    /// `Conflict` when another member holds the address (compared
+    /// without regard to case), decided by the unique index so two
+    /// concurrent changes to one address cannot both succeed. `NotFound`
+    /// for an unknown id. Either way nothing is changed. Sessions are
+    /// left alone.
+    async fn change_email(&self, id: Uuid, new_email: &str, verified: bool) -> Result<()>;
     /// Set or clear the member's Discord snowflake ID. `None` clears it.
     /// Validation is the caller's responsibility (see
     /// `integrations::discord::is_valid_snowflake`).
@@ -641,6 +654,47 @@ impl MemberRepository for SqliteMemberRepository {
             .execute(&mut *tx)
             .await
             .map_err(AppError::Database)?;
+        tx.commit().await.map_err(AppError::Database)?;
+        Ok(())
+    }
+
+    async fn change_email(&self, id: Uuid, new_email: &str, verified: bool) -> Result<()> {
+        let id_str = id.to_string();
+        let now_naive = Utc::now().naive_utc();
+        let mut tx = self.pool.begin().await.map_err(AppError::Database)?;
+        let updated = sqlx::query(
+            "UPDATE members SET email = ?, email_verified_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(new_email)
+        .bind(verified.then_some(now_naive))
+        .bind(now_naive)
+        .bind(&id_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match e.as_database_error() {
+            Some(db) if db.is_unique_violation() => {
+                AppError::Conflict("That email address is already in use".to_string())
+            }
+            _ => AppError::Database(e),
+        })?;
+        if updated.rows_affected() == 0 {
+            return Err(AppError::NotFound("Member not found".to_string()));
+        }
+        for table in [
+            "password_reset_tokens",
+            "email_verification_tokens",
+            "email_change_requests",
+        ] {
+            let sql = format!(
+                "UPDATE {table} SET consumed_at = CURRENT_TIMESTAMP \
+                 WHERE member_id = ? AND consumed_at IS NULL"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(&id_str)
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::Database)?;
+        }
         tx.commit().await.map_err(AppError::Database)?;
         Ok(())
     }

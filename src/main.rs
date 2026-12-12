@@ -371,11 +371,15 @@ async fn main() -> anyhow::Result<()> {
                 // Password-reset and email-verification tokens, once
                 // they are well past expiry.
                 match auth::email_tokens::prune_expired_tokens(&cleanup_pool).await {
-                    Ok((reset, verification)) if reset + verification > 0 => {
+                    Ok((reset, verification, email_change))
+                        if reset + verification + email_change > 0 =>
+                    {
                         tracing::info!(
-                            "Pruned {} password-reset and {} email-verification tokens",
+                            "Pruned {} password-reset tokens, {} email-verification tokens \
+                             and {} email-change requests",
                             reset,
-                            verification
+                            verification,
+                            email_change
                         );
                     }
                     Err(e) => {

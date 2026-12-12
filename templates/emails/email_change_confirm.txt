@@ -1,0 +1,17 @@
+Hi {{ full_name }},
+
+{% if by_admin -%}
+An administrator changed the email address on your {{ org_name }} account
+to this one. Please confirm that it reaches you:
+{%- else -%}
+You asked to change the email address on your {{ org_name }} account to
+this one. Your account keeps its current address until you confirm:
+{%- endif %}
+
+{{ confirm_url }}
+
+This link expires in 24 hours.{% if !by_admin %} You may be asked to sign in first.
+
+If you didn't ask for this, you can ignore this message.{% endif %}
+
+— {{ org_name }}
