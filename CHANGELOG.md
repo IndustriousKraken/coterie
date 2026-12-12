@@ -39,6 +39,7 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 ### Fixed
 
+- A submission's preferred date/time must be in the future. A time that had already passed was accepted; it is now refused on create and on edit, and the date picker no longer offers earlier times (#174).
 
 ## [v1.0.27] — 2026-12-06
 

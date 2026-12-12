@@ -850,6 +850,34 @@ async fn member_create_failure_keeps_the_form_but_never_the_password() {
 // --- Member submissions --------------------------------------------------
 
 #[tokio::test]
+async fn submission_with_a_past_preferred_time_is_refused_and_keeps_the_form() {
+    let h = harness().await;
+    let resp = h
+        .post_multipart(
+            "/portal/submissions",
+            multipart(&[
+                Part::Text("title", "Time travel for beginners"),
+                Part::Text("abstract", "It already happened."),
+                Part::Text("visibility", "members"),
+                Part::Text("preferred_start", "2020-11-04T18:30"),
+            ]),
+        )
+        .await;
+    let html = assert_form_with_error(
+        resp,
+        "New submission",
+        "Preferred date/time must be in the future.",
+    )
+    .await;
+    assert!(html.contains(r#"value="2020-11-04T18:30""#), "start kept");
+    assert!(
+        html.contains(r#"min=""#),
+        "the picker is told the earliest time it may offer"
+    );
+    assert_eq!(h.count("submissions").await, 0, "nothing persisted");
+}
+
+#[tokio::test]
 async fn submission_create_failure_keeps_the_form_and_discards_the_upload() {
     let h = harness().await;
     let resp = h

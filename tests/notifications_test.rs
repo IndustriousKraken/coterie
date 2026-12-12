@@ -204,7 +204,7 @@ fn submission(title: &str) -> CreateSubmissionInput {
         abstract_text: "What the talk is about.".to_string(),
         visibility_requested: SubmissionVisibility::Public,
         attachment_path: None,
-        preferred_start: Some(Utc.with_ymd_and_hms(2027, 3, 6, 18, 30, 0).unwrap()),
+        preferred_start: Some(Utc.with_ymd_and_hms(2099, 3, 6, 18, 30, 0).unwrap()),
         timezone: "America/New_York".to_string(),
         duration_minutes: Some(45),
     }
@@ -346,7 +346,7 @@ async fn a_new_submission_emails_every_admin_and_nobody_else() {
         assert!(body.contains("Rust on a Raspberry Pi"));
         assert!(body.contains("Requested visibility: Public"));
         assert!(
-            body.contains("Preferred time: Saturday, March 6, 2027 at 6:30 PM (America/New_York)"),
+            body.contains("Preferred time: Friday, March 6, 2099 at 6:30 PM (America/New_York)"),
             "preferred time as entered, with its zone: {body}"
         );
         assert!(

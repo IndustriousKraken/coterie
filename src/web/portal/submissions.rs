@@ -162,6 +162,7 @@ pub struct SubmissionDetailTemplate {
     pub submission: SubmissionDetail,
     pub form: SubmissionInput,
     pub refusal: Refusal,
+    pub earliest_preferred_start: String,
 }
 
 #[derive(Template)]
@@ -170,6 +171,17 @@ pub struct NewSubmissionTemplate {
     pub base: BaseContext,
     pub form: SubmissionInput,
     pub refusal: Refusal,
+    pub earliest_preferred_start: String,
+}
+
+/// The current wall-clock in `tz`, as a `datetime-local` value: the
+/// `min` the preferred-time picker offers. A convenience for the member;
+/// `SubmissionService` is what refuses a time that has passed.
+fn earliest_preferred_start(tz: chrono_tz::Tz) -> String {
+    chrono::Utc::now()
+        .with_timezone(&tz)
+        .format("%Y-%m-%dT%H:%M")
+        .to_string()
 }
 
 // --- Helpers -------------------------------------------------------------
@@ -365,6 +377,9 @@ async fn detail_page(
         SubmissionDetailTemplate {
             base: viewer.base().await,
             form: typed.unwrap_or_else(|| SubmissionInput::stored(&submission)),
+            earliest_preferred_start: earliest_preferred_start(
+                submission.timezone.parse().unwrap_or(chrono_tz::Tz::UTC),
+            ),
             submission: to_detail(submission),
             refusal,
         },
@@ -430,11 +445,17 @@ pub async fn submissions_page(
     .into_response()
 }
 
-pub async fn new_submission_page(viewer: Viewer) -> Response {
+pub async fn new_submission_page(
+    State(settings_service): State<Arc<SettingsService>>,
+    viewer: Viewer,
+) -> Response {
     HtmlTemplate(NewSubmissionTemplate {
         base: viewer.base().await,
         form: SubmissionInput::default(),
         refusal: Refusal::default(),
+        earliest_preferred_start: earliest_preferred_start(
+            settings_service.org_timezone().await,
+        ),
     })
     .into_response()
 }
@@ -480,6 +501,9 @@ pub async fn create_submission(
             base: viewer.base().await,
             form,
             refusal,
+            earliest_preferred_start: earliest_preferred_start(
+                settings_service.org_timezone().await,
+            ),
         },
         true,
     )

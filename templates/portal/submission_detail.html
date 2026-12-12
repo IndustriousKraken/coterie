@@ -62,7 +62,7 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
                 <label for="preferred_start" class="block text-sm font-medium text-gray-900">Preferred date/time</label>
-                <input type="datetime-local" id="preferred_start" name="preferred_start" value="{{ form.preferred_start }}"
+                <input type="datetime-local" id="preferred_start" name="preferred_start" value="{{ form.preferred_start }}" min="{{ earliest_preferred_start }}"
                        class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm sm:text-sm">
             </div>
             <div>

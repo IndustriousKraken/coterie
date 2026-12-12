@@ -227,3 +227,15 @@ would exceed the cap SHALL be refused.
   attempts to create another
 - **THEN** the create SHALL be refused with a clear error
 
+### Requirement: A preferred time lies in the future
+
+`SubmissionService` SHALL refuse a create or an owner edit whose
+`preferred_start` is not later than the current time, judged as a wall-clock in
+the submission's timezone. An absent preferred time SHALL always be accepted.
+The submission forms SHALL set the picker's `min` to the current time as a
+convenience; the service check is the enforcement.
+
+#### Scenario: A past date is submitted
+
+- **WHEN** a member submits or edits a submission with a preferred date/time that has passed
+- **THEN** the form SHALL be shown again with "Preferred date/time must be in the future." and what was typed, and nothing SHALL be saved
