@@ -119,6 +119,34 @@ This guarantees that:
 - **WHEN** a series is materialized through occurrence N, an admin cancels occurrence 1 (deleting its `events` row so the re-derived `MIN(start_time)` anchor jumps to occurrence 2, and leaving `materialized_through` unchanged), and the horizon-roll then materializes further occurrences
 - **THEN** the newly created rows SHALL carry `occurrence_index = N+1, N+2, …` matching their stream positions, and SHALL NOT be shifted down to collide with a surviving occurrence's index
 
+### Requirement: A session copies the nearest earlier session
+
+Wherever this capability says an `events` row is created from, or reset to, "the series template", the template for the occurrence at index N SHALL be the existing occurrence of the same series with the highest `occurrence_index` below N. When no occurrence has a lower index, it SHALL be the one with the lowest index above N. An occurrence that has an `overridden` exception SHALL be passed over while any other occurrence exists, because its row holds the override rather than what the series repeats. This applies to the horizon-roll, to restoring a cancelled occurrence and to resetting an overridden one.
+
+The fields an override cannot set (`event_type`, `visibility`, both prices and whether guests may register) are the exception to passing over an overridden occurrence: they SHALL come from the nearest occurrence by the same rule whether or not it is overridden. Removing an override SHALL leave those fields on the occurrence as they are.
+
+The template SHALL NOT be the first occurrence of the series as such: "edit this and future" rewrites only the occurrences from the edited one on, so the first occurrence does not carry that edit.
+
+#### Scenario: Sessions added after an "edit this and future" carry the edit
+
+- **WHEN** an admin applies "edit this and future" from occurrence 5, changing the title, location and visibility, and the horizon-roll later materializes further occurrences
+- **THEN** each new occurrence SHALL have the edited title, location and visibility, and occurrence 1 SHALL be unchanged
+
+#### Scenario: A restored session matches its neighbours
+
+- **WHEN** occurrences 6 onward were changed by "edit this and future", and occurrences 4 and 8 are each cancelled and then restored
+- **THEN** occurrence 4 SHALL be re-created with the fields of occurrence 3, and occurrence 8 with the fields of occurrence 7
+
+#### Scenario: Removing an override does not change who can see the session
+
+- **WHEN** occurrences 6 onward were set to `AdminOnly` by "edit this and future", occurrence 6 is given a location override, and the override is then removed
+- **THEN** occurrence 6 SHALL still be `AdminOnly`
+
+#### Scenario: A one-off override is not repeated
+
+- **WHEN** the last materialized occurrence has an `overridden` exception and the horizon-roll materializes further occurrences
+- **THEN** the new occurrences SHALL NOT carry the overridden values
+
 ### Requirement: OccurrenceOverride permits a documented subset of fields
 
 The `OccurrenceOverride` struct SHALL permit overriding the following fields on a per-occurrence basis: `title`, `description`, `start_time`, `end_time`, `location`, `max_attendees`, `rsvp_required`, `image_url`. `null` for a field means "use the series template value."

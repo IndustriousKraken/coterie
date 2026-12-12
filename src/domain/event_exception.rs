@@ -125,6 +125,21 @@ impl OccurrenceOverride {
     }
 }
 
+impl Event {
+    /// Take from `source` the fields an [`OccurrenceOverride`] cannot
+    /// set. An override leaves these as the series has them, so a
+    /// session that carries one is still a true source for them, and
+    /// removing one must not change them.
+    pub fn take_series_level_fields(&mut self, source: &Event) {
+        self.event_type = source.event_type.clone();
+        self.event_type_id = source.event_type_id;
+        self.visibility = source.visibility.clone();
+        self.member_price_cents = source.member_price_cents;
+        self.guest_price_cents = source.guest_price_cents;
+        self.guest_registration_enabled = source.guest_registration_enabled;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
