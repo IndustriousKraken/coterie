@@ -122,7 +122,7 @@ subtle = "2.6"
 # extras we don't need; we render the QR ourselves with `qrcode` so we
 # strip them.
 totp-rs = { version = "5", default-features = false, features = ["otpauth"] }
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 
 # OpenAPI generation + Swagger UI for the public API surface
 # (/api/docs). `utoipa` handlers/DTOs are annotated with macros;
