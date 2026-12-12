@@ -307,10 +307,10 @@ impl RecurringEventService {
         .len() as i32;
         let base_index = (anchor_index - 1) + materialized_positions;
 
-        // Use the first existing occurrence as the prototype for
-        // titles/etc — the user might have edited the template since
-        // creation.
-        let prototype = self.fetch_series_prototype(series.id).await?;
+        let prototype = self
+            .template_for_occurrence(series.id, base_index + 1)
+            .await?
+            .ok_or_else(|| AppError::NotFound("series has no occurrences".to_string()))?;
 
         let mut count = 0u64;
         for (i, start) in new_times.iter().enumerate() {
@@ -437,7 +437,10 @@ impl RecurringEventService {
         let start = self
             .compute_occurrence_start_time(series, occurrence_index)
             .await?;
-        let prototype = self.fetch_series_prototype(series.id).await?;
+        let prototype = self
+            .template_for_occurrence(series.id, occurrence_index)
+            .await?
+            .ok_or_else(|| AppError::NotFound("series has no occurrences".to_string()))?;
         let duration = prototype.end_time.map(|e| e - prototype.start_time);
 
         let mut occ = prototype.clone();
@@ -491,32 +494,51 @@ impl RecurringEventService {
         Ok(total)
     }
 
-    /// Internal: fetch any one occurrence and use it as the prototype
-    /// for new occurrences. We pick the earliest existing occurrence —
-    /// stable across cancel/restore cycles and the closest reflection
-    /// of the series's intended fields.
-    async fn fetch_series_prototype(&self, series_id: Uuid) -> Result<Event> {
-        // Read directly via sqlx since the trait doesn't have a
-        // "find one in series" method (and adding one for this single
-        // case isn't worth it).
-        use sqlx::Row;
-        let row = sqlx::query(
-            "SELECT id FROM events WHERE series_id = ? ORDER BY start_time ASC LIMIT 1",
+    /// The session a session at `occurrence_index` copies its fields
+    /// from: the nearest earlier session of the series, or the nearest
+    /// later one when none is earlier. `None` when the series has no
+    /// other session.
+    ///
+    /// The nearest earlier one, not the first: "edit this and future"
+    /// rewrites only the sessions from the edited one on, so the first
+    /// session never carries that edit. A session with a one-off override
+    /// is passed over while any other exists — its row holds the override,
+    /// not what the series repeats.
+    pub async fn template_for_occurrence(
+        &self,
+        series_id: Uuid,
+        occurrence_index: i32,
+    ) -> Result<Option<Event>> {
+        let source: Option<i32> = sqlx::query_scalar(
+            r#"
+            SELECT e.occurrence_index
+            FROM events e
+            WHERE e.series_id = ?1 AND e.occurrence_index <> ?2
+            ORDER BY EXISTS (
+                         SELECT 1 FROM event_series_exceptions x
+                         WHERE x.series_id = e.series_id
+                           AND x.occurrence_index = e.occurrence_index
+                           AND x.kind = 'overridden'
+                     ),
+                     e.occurrence_index > ?2,
+                     ABS(e.occurrence_index - ?2)
+            LIMIT 1
+            "#,
         )
         .bind(series_id.to_string())
+        .bind(occurrence_index)
         .fetch_optional(&self.pool)
         .await
         .map_err(AppError::Database)?;
 
-        let id_str: String = row
-            .ok_or_else(|| AppError::NotFound("series has no occurrences".to_string()))?
-            .try_get("id")
-            .map_err(AppError::Database)?;
-        let id = Uuid::parse_str(&id_str).map_err(|e| AppError::Internal(e.to_string()))?;
-        self.event_repo
-            .find_by_id(id)
-            .await?
-            .ok_or_else(|| AppError::Internal("prototype occurrence vanished".to_string()))
+        match source {
+            Some(index) => {
+                self.event_repo
+                    .find_by_series_and_index(series_id, index)
+                    .await
+            }
+            None => Ok(None),
+        }
     }
 }
 

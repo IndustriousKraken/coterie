@@ -742,22 +742,11 @@ impl EventAdminService {
             .compute_occurrence_start_time(series, occurrence_index)
             .await?;
 
-        // Use any other existing occurrence as the source of template
-        // fields. Picking the earliest occurrence (other than this one,
-        // if possible) gives a stable reference even after multiple
-        // overrides.
-        let mut prototype_index = 1_i32;
-        if prototype_index == occurrence_index {
-            prototype_index = 2;
-        }
         let prototype = self
-            .event_repo
-            .find_by_series_and_index(series.id, prototype_index)
-            .await?;
-        let prototype = match prototype {
-            Some(p) => p,
-            None => existing.clone(), // fall back to current row's template-ish fields
-        };
+            .recurring_event_service
+            .template_for_occurrence(series.id, occurrence_index)
+            .await?
+            .unwrap_or_else(|| existing.clone());
 
         let duration = prototype.end_time.map(|e| e - prototype.start_time);
 

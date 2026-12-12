@@ -1440,3 +1440,191 @@ async fn restore_event_occurrence_noop_when_no_exception_emits_audit() {
         1,
     );
 }
+
+// -----------------------------------------------------------------
+// Which session a new, restored or reset session copies
+
+async fn session(svc: &EventAdminService, series_id: Uuid, index: i32) -> Event {
+    svc.event_repo
+        .find_by_series_and_index(series_id, index)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("session {index} should exist"))
+}
+
+/// "Edit this and future" from session `from_index`: a new title and
+/// location, and the sessions hidden from everyone but admins.
+async fn hide_from(svc: &EventAdminService, actor: Uuid, series_id: Uuid, from_index: i32) {
+    let from = session(svc, series_id, from_index).await;
+    let mut update = update_input_from(&from);
+    update.title = "Instructor Prep".into();
+    update.location = Some("Back Office".into());
+    update.visibility = EventVisibility::AdminOnly;
+    svc.update_series_from(actor, series_id, from.start_time, update)
+        .await
+        .unwrap();
+}
+
+/// Lift the cap `make_series_with_anchor` sets and roll the horizon
+/// forward. Returns the index of the first session the roll added.
+async fn roll_forward(svc: &EventAdminService, series_id: Uuid) -> i32 {
+    let last_before = svc
+        .event_repo
+        .max_occurrence_index_for_series(series_id)
+        .await
+        .unwrap()
+        .unwrap();
+    svc.event_series_repo
+        .set_until_date(series_id, Utc::now() + DEFAULT_HORIZON + Duration::days(90))
+        .await
+        .unwrap();
+    let series = svc
+        .event_series_repo
+        .find_by_id(series_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let added = svc
+        .recurring_event_service
+        .extend_horizon(&series, Utc::now() + DEFAULT_HORIZON + Duration::days(60))
+        .await
+        .unwrap();
+    assert!(added > 0, "the roll must add sessions");
+    last_before + 1
+}
+
+#[tokio::test]
+async fn sessions_added_later_copy_an_edit_this_and_future() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let actor = make_actor(&pool).await;
+    let (series_id, anchor) = make_series_with_anchor(&svc, actor).await;
+
+    hide_from(&svc, actor, series_id, 5).await;
+    let first_new = roll_forward(&svc, series_id).await;
+
+    let first = session(&svc, series_id, 1).await;
+    assert_eq!(first.visibility, EventVisibility::MembersOnly);
+    assert_eq!(first.title, anchor.title);
+
+    let last = svc
+        .event_repo
+        .max_occurrence_index_for_series(series_id)
+        .await
+        .unwrap()
+        .unwrap();
+    for index in [first_new, last] {
+        let added = session(&svc, series_id, index).await;
+        assert_eq!(added.visibility, EventVisibility::AdminOnly);
+        assert_eq!(added.title, "Instructor Prep");
+        assert_eq!(added.location.as_deref(), Some("Back Office"));
+    }
+}
+
+#[tokio::test]
+async fn a_restored_session_copies_the_session_before_it() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let actor = make_actor(&pool).await;
+    let (series_id, anchor) = make_series_with_anchor(&svc, actor).await;
+
+    hide_from(&svc, actor, series_id, 6).await;
+
+    for index in [4, 8] {
+        svc.cancel_event_occurrence(actor, series_id, index, None)
+            .await
+            .unwrap();
+        svc.restore_event_occurrence(actor, series_id, index)
+            .await
+            .unwrap();
+    }
+
+    let before_the_edit = session(&svc, series_id, 4).await;
+    assert_eq!(before_the_edit.visibility, EventVisibility::MembersOnly);
+    assert_eq!(before_the_edit.title, anchor.title);
+
+    let after_the_edit = session(&svc, series_id, 8).await;
+    assert_eq!(after_the_edit.visibility, EventVisibility::AdminOnly);
+    assert_eq!(after_the_edit.title, "Instructor Prep");
+}
+
+#[tokio::test]
+async fn resetting_the_first_session_copies_the_session_after_it() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let actor = make_actor(&pool).await;
+    let (series_id, anchor) = make_series_with_anchor(&svc, actor).await;
+
+    hide_from(&svc, actor, series_id, 3).await;
+
+    let ov = OccurrenceOverride {
+        location: Some("Room B".into()),
+        ..Default::default()
+    };
+    svc.override_event_occurrence(actor, series_id, 1, ov, None)
+        .await
+        .unwrap();
+    svc.restore_event_occurrence(actor, series_id, 1)
+        .await
+        .unwrap();
+
+    let first = session(&svc, series_id, 1).await;
+    assert_eq!(first.visibility, EventVisibility::MembersOnly);
+    assert_eq!(first.title, anchor.title);
+    assert_eq!(first.location, anchor.location);
+}
+
+#[tokio::test]
+async fn a_one_off_override_is_not_copied_by_later_sessions() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let actor = make_actor(&pool).await;
+    let (series_id, anchor) = make_series_with_anchor(&svc, actor).await;
+
+    let last = svc
+        .event_repo
+        .max_occurrence_index_for_series(series_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let ov = OccurrenceOverride {
+        title: Some("Holiday Special".into()),
+        location: Some("Room B".into()),
+        ..Default::default()
+    };
+    svc.override_event_occurrence(actor, series_id, last, ov, None)
+        .await
+        .unwrap();
+
+    let first_new = roll_forward(&svc, series_id).await;
+
+    let added = session(&svc, series_id, first_new).await;
+    assert_eq!(added.title, anchor.title);
+    assert_eq!(added.location, anchor.location);
+}
+
+#[tokio::test]
+async fn resetting_an_override_copies_the_session_before_it() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let actor = make_actor(&pool).await;
+    let (series_id, _) = make_series_with_anchor(&svc, actor).await;
+
+    hide_from(&svc, actor, series_id, 6).await;
+
+    let ov = OccurrenceOverride {
+        location: Some("Room B".into()),
+        ..Default::default()
+    };
+    svc.override_event_occurrence(actor, series_id, 8, ov, None)
+        .await
+        .unwrap();
+    svc.restore_event_occurrence(actor, series_id, 8)
+        .await
+        .unwrap();
+
+    let reset = session(&svc, series_id, 8).await;
+    assert_eq!(reset.visibility, EventVisibility::AdminOnly);
+    assert_eq!(reset.title, "Instructor Prep");
+    assert_eq!(reset.location.as_deref(), Some("Back Office"));
+}

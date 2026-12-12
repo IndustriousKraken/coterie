@@ -40,6 +40,7 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 ### Fixed
 
 - A submission's preferred date/time must be in the future. A time that had already passed was accepted; it is now refused on create and on edit, and the date picker no longer offers earlier times (#174).
+- Recurring events: a session added to a running series, a restored session and a session whose override is removed now copy the nearest earlier session. They copied the first session of the series, so a change made with "edit this and future" (title, location, visibility, price) was lost on every session created after it.
 
 ### Security
 
