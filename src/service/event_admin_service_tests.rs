@@ -1453,16 +1453,32 @@ async fn session(svc: &EventAdminService, series_id: Uuid, index: i32) -> Event 
 }
 
 /// "Edit this and future" from session `from_index`: a new title and
-/// location, and the sessions hidden from everyone but admins.
-async fn hide_from(svc: &EventAdminService, actor: Uuid, series_id: Uuid, from_index: i32) {
+/// location. The same sessions are also hidden from everyone but
+/// admins, written straight to the rows: the service no longer changes
+/// a series session's visibility, but a series saved by an older
+/// version can hold sessions that differ.
+async fn hide_from(
+    pool: &SqlitePool,
+    svc: &EventAdminService,
+    actor: Uuid,
+    series_id: Uuid,
+    from_index: i32,
+) {
     let from = session(svc, series_id, from_index).await;
     let mut update = update_input_from(&from);
     update.title = "Instructor Prep".into();
     update.location = Some("Back Office".into());
-    update.visibility = EventVisibility::AdminOnly;
     svc.update_series_from(actor, series_id, from.start_time, update)
         .await
         .unwrap();
+    sqlx::query(
+        "UPDATE events SET visibility = 'AdminOnly' WHERE series_id = ? AND occurrence_index >= ?",
+    )
+    .bind(series_id.to_string())
+    .bind(from_index)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// Lift the cap `make_series_with_anchor` sets and roll the horizon
@@ -1500,7 +1516,7 @@ async fn sessions_added_later_copy_an_edit_this_and_future() {
     let actor = make_actor(&pool).await;
     let (series_id, anchor) = make_series_with_anchor(&svc, actor).await;
 
-    hide_from(&svc, actor, series_id, 5).await;
+    hide_from(&pool, &svc, actor, series_id, 5).await;
     let first_new = roll_forward(&svc, series_id).await;
 
     let first = session(&svc, series_id, 1).await;
@@ -1528,7 +1544,7 @@ async fn a_restored_session_copies_the_session_before_it() {
     let actor = make_actor(&pool).await;
     let (series_id, anchor) = make_series_with_anchor(&svc, actor).await;
 
-    hide_from(&svc, actor, series_id, 6).await;
+    hide_from(&pool, &svc, actor, series_id, 6).await;
 
     for index in [4, 8] {
         svc.cancel_event_occurrence(actor, series_id, index, None)
@@ -1555,7 +1571,7 @@ async fn resetting_the_first_session_copies_the_session_after_it() {
     let actor = make_actor(&pool).await;
     let (series_id, anchor) = make_series_with_anchor(&svc, actor).await;
 
-    hide_from(&svc, actor, series_id, 3).await;
+    hide_from(&pool, &svc, actor, series_id, 3).await;
 
     let ov = OccurrenceOverride {
         location: Some("Room B".into()),
@@ -1581,7 +1597,7 @@ async fn a_one_off_override_is_not_copied_by_later_sessions() {
     let actor = make_actor(&pool).await;
     let (series_id, _) = make_series_with_anchor(&svc, actor).await;
 
-    hide_from(&svc, actor, series_id, 5).await;
+    hide_from(&pool, &svc, actor, series_id, 5).await;
     let last = svc
         .event_repo
         .max_occurrence_index_for_series(series_id)
@@ -1612,7 +1628,7 @@ async fn resetting_an_override_copies_the_session_before_it() {
     let actor = make_actor(&pool).await;
     let (series_id, _) = make_series_with_anchor(&svc, actor).await;
 
-    hide_from(&svc, actor, series_id, 6).await;
+    hide_from(&pool, &svc, actor, series_id, 6).await;
 
     let ov = OccurrenceOverride {
         location: Some("Room B".into()),
@@ -1638,7 +1654,7 @@ async fn removing_an_override_keeps_the_sessions_own_visibility() {
     let actor = make_actor(&pool).await;
     let (series_id, _) = make_series_with_anchor(&svc, actor).await;
 
-    hide_from(&svc, actor, series_id, 6).await;
+    hide_from(&pool, &svc, actor, series_id, 6).await;
 
     let ov = OccurrenceOverride {
         location: Some("Room B".into()),
@@ -1663,7 +1679,7 @@ async fn a_session_with_an_override_still_passes_on_its_visibility() {
     let actor = make_actor(&pool).await;
     let (series_id, _) = make_series_with_anchor(&svc, actor).await;
 
-    hide_from(&svc, actor, series_id, 6).await;
+    hide_from(&pool, &svc, actor, series_id, 6).await;
     let ov = OccurrenceOverride {
         location: Some("Room B".into()),
         ..Default::default()
@@ -1682,4 +1698,78 @@ async fn a_session_with_an_override_still_passes_on_its_visibility() {
     let restored = session(&svc, series_id, 7).await;
     assert_eq!(restored.visibility, EventVisibility::AdminOnly);
     assert_ne!(restored.location.as_deref(), Some("Room B"));
+}
+
+// -----------------------------------------------------------------
+// A series keeps the visibility it was created with
+
+#[tokio::test]
+async fn a_series_sessions_visibility_cannot_be_changed() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let actor = make_actor(&pool).await;
+    let (series_id, _) = make_series_with_anchor(&svc, actor).await;
+
+    let third = session(&svc, series_id, 3).await;
+    let mut update = update_input_from(&third);
+    update.title = "Renamed".into();
+    update.visibility = EventVisibility::Public;
+    let err = svc
+        .update_one(actor, third.id, update.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, AppError::BadRequest(m) if m.contains("cannot be changed on a recurring event")),
+        "got {err:?}",
+    );
+    let unchanged = session(&svc, series_id, 3).await;
+    assert_eq!(unchanged.visibility, EventVisibility::MembersOnly);
+    assert_eq!(unchanged.title, third.title);
+    assert_eq!(
+        audit_count(&pool, "update_event", &third.id.to_string()).await,
+        0
+    );
+
+    svc.update_series_from(actor, series_id, third.start_time, update)
+        .await
+        .unwrap();
+    for index in [3, 4] {
+        let later = session(&svc, series_id, index).await;
+        assert_eq!(later.title, "Renamed");
+        assert_eq!(later.visibility, EventVisibility::MembersOnly);
+    }
+}
+
+#[tokio::test]
+async fn a_series_session_is_still_edited_with_its_visibility_unchanged() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let actor = make_actor(&pool).await;
+    let (series_id, _) = make_series_with_anchor(&svc, actor).await;
+
+    let third = session(&svc, series_id, 3).await;
+    let mut update = update_input_from(&third);
+    update.location = Some("Room B".into());
+    let (saved, _) = svc.update_one(actor, third.id, update).await.unwrap();
+    assert_eq!(saved.location.as_deref(), Some("Room B"));
+    assert_eq!(saved.visibility, EventVisibility::MembersOnly);
+}
+
+#[tokio::test]
+async fn a_standalone_events_visibility_can_still_be_changed() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let actor = make_actor(&pool).await;
+    let event = svc
+        .create(
+            actor,
+            single_input(next_saturday_anchor(), EventVisibility::MembersOnly),
+        )
+        .await
+        .unwrap();
+
+    let mut update = update_input_from(&event);
+    update.visibility = EventVisibility::Public;
+    let (saved, _) = svc.update_one(actor, event.id, update).await.unwrap();
+    assert_eq!(saved.visibility, EventVisibility::Public);
 }

@@ -119,6 +119,29 @@ This guarantees that:
 - **WHEN** a series is materialized through occurrence N, an admin cancels occurrence 1 (deleting its `events` row so the re-derived `MIN(start_time)` anchor jumps to occurrence 2, and leaving `materialized_through` unchanged), and the horizon-roll then materializes further occurrences
 - **THEN** the newly created rows SHALL carry `occurrence_index = N+1, N+2, …` matching their stream positions, and SHALL NOT be shifted down to collide with a surviving occurrence's index
 
+### Requirement: A series keeps the visibility it was created with
+
+The visibility chosen when a series is created applies to every occurrence of it and SHALL NOT be changed afterwards. `update_one` SHALL refuse, with `AppError::BadRequest` and before any write or audit row, an input whose `visibility` differs from the stored visibility of an occurrence that belongs to a series. `update_series_from` SHALL NOT write `visibility` to any occurrence. A standalone event's visibility remains editable.
+
+The admin event form SHALL show the visibility of a series occurrence as a disabled field with a note that it cannot be changed on a recurring event, and SHALL treat the field's absence from the submitted form as "unchanged". An operator who wants a different visibility ends the series and creates a new one.
+
+A series saved by an earlier version MAY hold occurrences with different visibilities. Those are left as they are, and every rule that reads visibility per occurrence continues to apply to them.
+
+#### Scenario: A session's visibility cannot be changed
+
+- **WHEN** `update_one` is called for occurrence 3 of a `MembersOnly` series with `visibility = Public` and a new title
+- **THEN** it SHALL return `AppError::BadRequest`, the occurrence SHALL keep its title and visibility, and no `update_event` audit row SHALL be written
+
+#### Scenario: "Edit this and future" leaves visibility alone
+
+- **WHEN** `update_series_from` is called from occurrence 3 with a new title and `visibility = Public` on a `MembersOnly` series
+- **THEN** occurrences 3 onward SHALL have the new title and SHALL still be `MembersOnly`
+
+#### Scenario: The form saves a series session without the field
+
+- **WHEN** an admin saves the edit form of a series occurrence, which submits no `visibility` value
+- **THEN** the other fields SHALL be saved and the occurrence's visibility SHALL be unchanged
+
 ### Requirement: A session copies the nearest earlier session
 
 Wherever this capability says an `events` row is created from, or reset to, "the series template", the template for the occurrence at index N SHALL be the existing occurrence of the same series with the highest `occurrence_index` below N. When no occurrence has a lower index, it SHALL be the one with the lowest index above N. An occurrence that has an `overridden` exception SHALL be passed over while any other occurrence exists, because its row holds the override rather than what the series repeats. This applies to the horizon-roll, to restoring a cancelled occurrence and to resetting an overridden one.
@@ -129,8 +152,8 @@ The template SHALL NOT be the first occurrence of the series as such: "edit this
 
 #### Scenario: Sessions added after an "edit this and future" carry the edit
 
-- **WHEN** an admin applies "edit this and future" from occurrence 5, changing the title, location and visibility, and the horizon-roll later materializes further occurrences
-- **THEN** each new occurrence SHALL have the edited title, location and visibility, and occurrence 1 SHALL be unchanged
+- **WHEN** an admin applies "edit this and future" from occurrence 5, changing the title and location, and the horizon-roll later materializes further occurrences
+- **THEN** each new occurrence SHALL have the edited title and location, and occurrence 1 SHALL be unchanged
 
 #### Scenario: A restored session matches its neighbours
 
@@ -139,7 +162,7 @@ The template SHALL NOT be the first occurrence of the series as such: "edit this
 
 #### Scenario: Removing an override does not change who can see the session
 
-- **WHEN** occurrences 6 onward were set to `AdminOnly` by "edit this and future", occurrence 6 is given a location override, and the override is then removed
+- **WHEN** a series saved by an earlier version has occurrences 6 onward set to `AdminOnly` and the earlier ones not, occurrence 6 is given a location override, and the override is then removed
 - **THEN** occurrence 6 SHALL still be `AdminOnly`
 
 #### Scenario: A one-off override is not repeated

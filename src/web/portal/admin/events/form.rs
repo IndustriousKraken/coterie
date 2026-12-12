@@ -176,9 +176,12 @@ impl EventFormValues {
             existing.map(|event| (event.event_type_id, &event.event_type)),
             legacy_event_type,
         );
-        let visibility = match self.visibility.as_str() {
-            "Public" => EventVisibility::Public,
-            "AdminOnly" => EventVisibility::AdminOnly,
+        // The field is disabled on a session of a series, so the browser
+        // submits nothing for it.
+        let visibility = match (self.visibility.as_str(), existing) {
+            ("", Some(event)) if event.series_id.is_some() => event.visibility.clone(),
+            ("Public", _) => EventVisibility::Public,
+            ("AdminOnly", _) => EventVisibility::AdminOnly,
             _ => EventVisibility::MembersOnly,
         };
 

@@ -1257,3 +1257,147 @@ async fn a_created_class_stores_its_pass_settings() {
     assert!(row.get::<bool, _>("guest_registration_enabled"));
     assert_eq!(row.get::<Option<i64>, _>("max_enrollments"), Some(20));
 }
+
+#[tokio::test]
+async fn a_series_sessions_visibility_is_shown_but_cannot_be_changed() {
+    let h = harness().await;
+    let social = h.event_type("social").await;
+    let pool = &h.state.service_context.db_pool;
+    let visibilities = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT title, visibility FROM events ORDER BY start_time",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+
+    // Sessions are only created inside the coming year, so the series
+    // is dated from today rather than from the fixture's 2099.
+    let first = chrono::Utc::now() + chrono::Duration::days(2);
+    let start = first.format("%Y-%m-%dT18:30").to_string();
+    let end = first.format("%Y-%m-%dT20:00").to_string();
+    let until = (first + chrono::Duration::weeks(6))
+        .format("%Y-%m-%dT00:00")
+        .to_string();
+    let weekday = first.format("%a").to_string().to_lowercase();
+    let series = [
+        ("visibility", "Public"),
+        ("start_time", start.as_str()),
+        ("end_time", end.as_str()),
+        ("repeat_kind", "weekly"),
+        ("repeat_weekdays", weekday.as_str()),
+        ("repeat_until", until.as_str()),
+    ];
+    let created = h.post(EVENT_NEW, &event_fields(&social, &series)).await;
+    assert_eq!(created.status(), StatusCode::SEE_OTHER);
+    let detail = location(&created).split('?').next().unwrap().to_string();
+    let sessions = visibilities().await;
+    assert!(sessions.len() > 2, "{sessions:?}");
+
+    let html = body_string(h.get(&detail).await).await;
+    assert!(html.contains("<select disabled"));
+    assert!(html.contains("Cannot be changed on a recurring event."));
+    assert!(!html.contains(r#"name="visibility""#));
+
+    // What the page submits: every field but the disabled one.
+    let dated = |overrides: &[(&'static str, &'static str)]| {
+        let mut fields = event_fields(
+            &social,
+            &[("start_time", start.as_str()), ("end_time", end.as_str())],
+        );
+        for (name, value) in overrides {
+            match fields.iter_mut().find(|(field, _)| field == name) {
+                Some(field) => field.1 = value,
+                None => fields.push((name, value)),
+            }
+        }
+        fields
+    };
+    let without_visibility = |overrides: &[(&'static str, &'static str)]| {
+        let mut fields = dated(overrides);
+        fields.retain(|(name, _)| *name != "visibility");
+        fields
+    };
+    let update = format!("{detail}/update");
+
+    let saved = h
+        .hx_post(&update, &without_visibility(&[("title", "Renamed once")]))
+        .await;
+    assert!(saved.headers().get("HX-Redirect").is_some());
+    let sessions = visibilities().await;
+    assert_eq!(
+        sessions.iter().filter(|(t, _)| t == "Renamed once").count(),
+        1
+    );
+    assert!(sessions.iter().all(|(_, v)| v == "Public"), "{sessions:?}");
+
+    let saved = h
+        .hx_post(
+            &update,
+            &without_visibility(&[
+                ("title", "Renamed onward"),
+                ("edit_scope", "this_and_future"),
+            ]),
+        )
+        .await;
+    assert!(saved.headers().get("HX-Redirect").is_some());
+    let sessions = visibilities().await;
+    assert!(
+        sessions.iter().all(|(t, _)| t == "Renamed onward"),
+        "{sessions:?}"
+    );
+    assert!(sessions.iter().all(|(_, v)| v == "Public"), "{sessions:?}");
+
+    // A request that names another visibility is refused whole.
+    for scope in ["this", "this_and_future"] {
+        let refused = h
+            .hx_post(
+                &update,
+                &dated(&[
+                    ("title", "Hidden"),
+                    ("visibility", "AdminOnly"),
+                    ("edit_scope", scope),
+                ]),
+            )
+            .await;
+        assert!(refused.headers().get("HX-Redirect").is_none(), "{scope}");
+        assert!(
+            body_string(refused)
+                .await
+                .contains("Visibility cannot be changed on a recurring event"),
+            "{scope}"
+        );
+        let sessions = visibilities().await;
+        assert!(
+            sessions
+                .iter()
+                .all(|(t, v)| t == "Renamed onward" && v == "Public"),
+            "{scope}: {sessions:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_one_off_events_visibility_is_still_editable() {
+    let h = harness().await;
+    let social = h.event_type("social").await;
+    let created = h.post(EVENT_NEW, &event_fields(&social, &[])).await;
+    let detail = location(&created).trim_end_matches("?saved=1").to_string();
+
+    let html = body_string(h.get(&detail).await).await;
+    assert!(html.contains(r#"<select name="visibility""#));
+    assert!(!html.contains("Cannot be changed on a recurring event"));
+
+    let saved = h
+        .hx_post(
+            &format!("{detail}/update"),
+            &event_fields(&social, &[("visibility", "Public")]),
+        )
+        .await;
+    assert!(saved.headers().get("HX-Redirect").is_some());
+    assert_eq!(
+        only_event(&h).await.visibility,
+        coterie::domain::EventVisibility::Public
+    );
+}
