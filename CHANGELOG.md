@@ -35,12 +35,13 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 ### Changed
 
 - `SECURITY.md`: an issue that is already fixed or already public in this repository when a report arrives is not eligible for a reward. The acknowledgments section now names the people who have reported issues.
+- **A recurring event keeps the visibility it was created with.** On a session of a series the Visibility field is shown but cannot be edited, for "this occurrence" and for "this and all future occurrences" alike, and a request that tries is refused. To change who can see a series, end it and create a new one. A one-off event is unaffected. A series whose sessions already differ is left as it is.
 - Opening a verification link for an account that is not waiting on approval now says "Your email address has been verified." It said an administrator would review the account.
 
 ### Fixed
 
 - A submission's preferred date/time must be in the future. A time that had already passed was accepted; it is now refused on create and on edit, and the date picker no longer offers earlier times (#174).
-- Recurring events: a session added to a running series, a restored session and a session whose override is removed now copy the nearest earlier session. They copied the first session of the series, so a change made with "edit this and future" (title, location, visibility, price) was lost on every session created after it.
+- Recurring events: a session added to a running series, a restored session and a session whose override is removed now copy the nearest earlier session. They copied the first session of the series, so a change made with "edit this and future" (title, location, price) was lost on every session created after it.
 
 ### Security
 

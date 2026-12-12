@@ -266,6 +266,14 @@ impl EventAdminService {
             .await?
             .ok_or_else(|| AppError::NotFound("Event not found".to_string()))?;
 
+        if existing.series_id.is_some() && input.visibility != existing.visibility {
+            return Err(AppError::BadRequest(
+                "Visibility is set for the whole series when it is created. \
+                 To change it, end the series and create a new one."
+                    .to_string(),
+            ));
+        }
+
         let updated = Event {
             id: event_id,
             title: input.title,
@@ -313,7 +321,8 @@ impl EventAdminService {
 
     /// Apply the editable subset of `input` to every occurrence in
     /// `series_id` whose `start_time >= from`. Returns the count of
-    /// affected rows. Audits `update_event_series`.
+    /// affected rows. Audits `update_event_series`. `input.visibility`
+    /// is not applied: a series keeps the visibility it was created with.
     pub async fn update_series_from(
         &self,
         actor_id: Uuid,

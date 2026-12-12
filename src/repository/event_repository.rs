@@ -243,10 +243,12 @@ pub trait EventRepository: Send + Sync {
         after: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64>;
     /// Apply the editable subset of fields (title, description, type,
-    /// visibility, location, max_attendees, rsvp_required) to every
-    /// occurrence in the series whose `start_time >= from`. Used by
-    /// the "edit this and all future" admin action — start_time and
-    /// per-row image_url are deliberately preserved per occurrence.
+    /// location, max_attendees, rsvp_required, prices, guest
+    /// registration) to every occurrence in the series whose
+    /// `start_time >= from`. Used by the "edit this and all future"
+    /// admin action. Each occurrence keeps its own start_time, end_time
+    /// and image_url, and its visibility: a series keeps the visibility
+    /// it was created with, so `template.visibility` is never written.
     async fn update_series_occurrences_from(
         &self,
         series_id: Uuid,
@@ -1089,7 +1091,6 @@ impl EventRepository for SqliteEventRepository {
         // start_time/end_time/image_url stay intact — those are
         // properties of the specific occurrence, not the series.
         let event_type_str = Self::event_type_to_str(&template.event_type);
-        let visibility_str = Self::visibility_to_str(&template.visibility);
         let event_type_id_str = template.event_type_id.map(|id| id.to_string());
         let rsvp_int = if template.rsvp_required { 1i32 } else { 0i32 };
 
@@ -1100,7 +1101,6 @@ impl EventRepository for SqliteEventRepository {
                 description = ?,
                 event_type = ?,
                 event_type_id = ?,
-                visibility = ?,
                 location = ?,
                 max_attendees = ?,
                 rsvp_required = ?,
@@ -1115,7 +1115,6 @@ impl EventRepository for SqliteEventRepository {
         .bind(&template.description)
         .bind(event_type_str)
         .bind(&event_type_id_str)
-        .bind(visibility_str)
         .bind(&template.location)
         .bind(template.max_attendees)
         .bind(rsvp_int)
