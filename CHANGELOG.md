@@ -36,6 +36,10 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 ### Fixed
 
+### Security
+
+- **Classes.** A class is offered, listed and seated by each session's own visibility. The public class page, the confirmation email and the Checkout line item describe a class from its public sessions only, and a class is publicly enrollable when at least one session is public. A visitor or member is shown, and enrolled in, only the sessions they are allowed to see: a guest the public ones, a member everything except admin-only ones, an admin all of them. The same holds when a pass is paid for, when an admin records or comps an enrollment, and when new sessions are added to a running class. Seats already held are left as they are, and a refund still releases every seat the enrollee holds.
+
 ## [v1.0.27] — 2026-12-06
 
 This release follows a full security review of the application and its deployment tooling. The Security entries say what now happens; the detail behind them will be published as advisories once instances have had time to update. **Read "Changed" before updating** — several defaults are stricter.
