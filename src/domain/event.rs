@@ -80,7 +80,7 @@ impl Event {
     /// One home for the rule so the 404 decision isn't re-derived (and
     /// re-broken) per call site.
     pub fn publicly_registerable(&self) -> bool {
-        self.visibility == EventVisibility::Public && self.guest_registration_enabled
+        self.visible_to(EventViewer::Guest) && self.guest_registration_enabled
     }
 
     /// Strip everything a `MembersOnly` event does not disclose to an
@@ -115,7 +115,21 @@ impl Event {
     /// One home for the rule so the decision isn't re-derived (and
     /// re-broken) per call site — mirrors [`Event::publicly_registerable`].
     pub fn visible_to_member(&self, member: &crate::domain::Member) -> bool {
-        member.is_admin || self.visibility != EventVisibility::AdminOnly
+        self.visible_to(EventViewer::of(member))
+    }
+
+    /// Whether `viewer` may see this event. The one visibility rule,
+    /// for every kind of viewer: a guest sees `Public` events, a member
+    /// everything but `AdminOnly`, an admin everything.
+    ///
+    /// A class is read through this per session — what a person is
+    /// shown, sold and seated on is the sessions this admits for them.
+    pub fn visible_to(&self, viewer: EventViewer) -> bool {
+        match viewer {
+            EventViewer::Guest => self.visibility == EventVisibility::Public,
+            EventViewer::Member => self.visibility != EventVisibility::AdminOnly,
+            EventViewer::Admin => true,
+        }
     }
 
     /// The absolute URL of the Coterie-hosted public registration page,
@@ -315,13 +329,15 @@ impl EventSeries {
     }
 
     /// Whether the public class page and endpoint serve this series: the
-    /// org opened the door AND its occurrences are `Public`. A series row
-    /// carries no visibility of its own — that lives per occurrence — so
-    /// the caller supplies one to read it from. Mirrors
+    /// org opened the door AND at least one of its sessions is one a
+    /// guest may see. A series row carries no visibility of its own —
+    /// that lives per occurrence, and occurrences of one class can
+    /// differ — so the caller supplies them. Mirrors
     /// [`Event::publicly_registerable`], and for the same reason: one home
     /// for the rule so the 404 decision isn't re-derived per call site.
-    pub fn publicly_enrollable(&self, occurrence: &Event) -> bool {
-        self.guest_registration_enabled && occurrence.visibility == EventVisibility::Public
+    pub fn publicly_enrollable(&self, occurrences: &[Event]) -> bool {
+        self.guest_registration_enabled
+            && occurrences.iter().any(|o| o.visible_to(EventViewer::Guest))
     }
 
     /// The pricing/capacity subset, for handing to an update path.
@@ -406,6 +422,30 @@ pub enum EventVisibility {
     Public,
     MembersOnly,
     AdminOnly,
+}
+
+/// Who is looking at an event, as far as visibility is concerned.
+///
+/// Carries the role and nothing else, so it can be resolved for an
+/// enrollee who is not the caller — the webhook and the horizon
+/// roll-forward seat people who are not in the room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventViewer {
+    /// Anyone without a member account: an anonymous visitor, or a guest
+    /// who registered by email.
+    Guest,
+    Member,
+    Admin,
+}
+
+impl EventViewer {
+    pub fn of(member: &crate::domain::Member) -> Self {
+        if member.is_admin {
+            Self::Admin
+        } else {
+            Self::Member
+        }
+    }
 }
 
 /// Who holds a seat. A sum type for the same reason [`crate::domain::Payer`]

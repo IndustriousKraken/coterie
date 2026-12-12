@@ -18,8 +18,8 @@ use coterie::{
     auth::SecretCrypto,
     domain::{
         AttendanceStatus, Attendee, CreateMemberRequest, Event, EventSeries, EventType,
-        EventVisibility, Member, MemberStatus, Payer, Payment, PaymentKind, PaymentMethod,
-        PaymentStatus, Recurrence, SeriesPassPricing, StripeRef, WeekdayCode,
+        EventViewer, EventVisibility, Member, MemberStatus, Payer, Payment, PaymentKind,
+        PaymentMethod, PaymentStatus, Recurrence, SeriesPassPricing, StripeRef, WeekdayCode,
     },
     error::AppError,
     integrations::{public_site::PublicSiteNotifier, IntegrationManager},
@@ -1580,6 +1580,7 @@ async fn a_comped_enrollment_charges_nothing_and_shows_on_each_night() {
         &*h.event_repo,
         series.id,
         &Attendee::Member(m.id),
+        EventViewer::of(&m),
         Some(payment.id),
     )
     .await
@@ -1718,26 +1719,31 @@ async fn free_enrollment_is_refused_when_a_remaining_session_is_priced() {
         .await;
     let m = h.active_member("m").await;
 
+    // Public, so the priced session is one a guest would be seated on
+    // too — the refusal is about its price, for both kinds of enrollee.
     let mut priced = h.occurrences(series.id).await.remove(1);
     priced.member_price_cents = 1500;
     priced.guest_price_cents = 1500;
+    priced.visibility = EventVisibility::Public;
     h.event_repo
         .update(priced.id, priced.clone())
         .await
         .unwrap();
 
+    let per_session =
+        |err: &AppError| matches!(err, AppError::BadRequest(m) if m.contains("priced per session"));
     let err = h
         .enrollment
         .enroll(&m, &series, "Intro to Lockpicking")
         .await
         .unwrap_err();
-    assert!(matches!(err, AppError::BadRequest(_)), "got: {err:?}");
+    assert!(per_session(&err), "got: {err:?}");
     let err = h
         .enrollment
         .enroll_guest(&series, "Intro to Lockpicking", "Ada", "ada@example.com")
         .await
         .unwrap_err();
-    assert!(matches!(err, AppError::BadRequest(_)), "got: {err:?}");
+    assert!(per_session(&err), "got: {err:?}");
 
     assert!(h
         .enrollment_repo
