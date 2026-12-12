@@ -1579,8 +1579,9 @@ async fn a_one_off_override_is_not_copied_by_later_sessions() {
     let pool = fresh_pool().await;
     let svc = make_service(pool.clone());
     let actor = make_actor(&pool).await;
-    let (series_id, anchor) = make_series_with_anchor(&svc, actor).await;
+    let (series_id, _) = make_series_with_anchor(&svc, actor).await;
 
+    hide_from(&svc, actor, series_id, 5).await;
     let last = svc
         .event_repo
         .max_occurrence_index_for_series(series_id)
@@ -1599,8 +1600,9 @@ async fn a_one_off_override_is_not_copied_by_later_sessions() {
     let first_new = roll_forward(&svc, series_id).await;
 
     let added = session(&svc, series_id, first_new).await;
-    assert_eq!(added.title, anchor.title);
-    assert_eq!(added.location, anchor.location);
+    assert_eq!(added.title, "Instructor Prep");
+    assert_eq!(added.location.as_deref(), Some("Back Office"));
+    assert_eq!(added.visibility, EventVisibility::AdminOnly);
 }
 
 #[tokio::test]
@@ -1627,4 +1629,57 @@ async fn resetting_an_override_copies_the_session_before_it() {
     assert_eq!(reset.visibility, EventVisibility::AdminOnly);
     assert_eq!(reset.title, "Instructor Prep");
     assert_eq!(reset.location.as_deref(), Some("Back Office"));
+}
+
+#[tokio::test]
+async fn removing_an_override_keeps_the_sessions_own_visibility() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let actor = make_actor(&pool).await;
+    let (series_id, _) = make_series_with_anchor(&svc, actor).await;
+
+    hide_from(&svc, actor, series_id, 6).await;
+
+    let ov = OccurrenceOverride {
+        location: Some("Room B".into()),
+        ..Default::default()
+    };
+    svc.override_event_occurrence(actor, series_id, 6, ov, None)
+        .await
+        .unwrap();
+    svc.restore_event_occurrence(actor, series_id, 6)
+        .await
+        .unwrap();
+
+    let reset = session(&svc, series_id, 6).await;
+    assert_eq!(reset.visibility, EventVisibility::AdminOnly);
+    assert_ne!(reset.location.as_deref(), Some("Room B"));
+}
+
+#[tokio::test]
+async fn a_session_with_an_override_still_passes_on_its_visibility() {
+    let pool = fresh_pool().await;
+    let svc = make_service(pool.clone());
+    let actor = make_actor(&pool).await;
+    let (series_id, _) = make_series_with_anchor(&svc, actor).await;
+
+    hide_from(&svc, actor, series_id, 6).await;
+    let ov = OccurrenceOverride {
+        location: Some("Room B".into()),
+        ..Default::default()
+    };
+    svc.override_event_occurrence(actor, series_id, 6, ov, None)
+        .await
+        .unwrap();
+
+    svc.cancel_event_occurrence(actor, series_id, 7, None)
+        .await
+        .unwrap();
+    svc.restore_event_occurrence(actor, series_id, 7)
+        .await
+        .unwrap();
+
+    let restored = session(&svc, series_id, 7).await;
+    assert_eq!(restored.visibility, EventVisibility::AdminOnly);
+    assert_ne!(restored.location.as_deref(), Some("Room B"));
 }

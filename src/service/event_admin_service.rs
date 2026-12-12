@@ -750,7 +750,7 @@ impl EventAdminService {
 
         let duration = prototype.end_time.map(|e| e - prototype.start_time);
 
-        let reset = Event {
+        let mut reset = Event {
             id: existing.id,
             title: prototype.title.clone(),
             description: prototype.description.clone(),
@@ -773,6 +773,7 @@ impl EventAdminService {
             series_id: existing.series_id,
             occurrence_index: existing.occurrence_index,
         };
+        reset.take_series_level_fields(&existing);
         let after = self.event_repo.update(existing.id, reset).await?;
         Ok((existing, after))
     }

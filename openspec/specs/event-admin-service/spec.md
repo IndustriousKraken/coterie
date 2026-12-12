@@ -123,6 +123,8 @@ This guarantees that:
 
 Wherever this capability says an `events` row is created from, or reset to, "the series template", the template for the occurrence at index N SHALL be the existing occurrence of the same series with the highest `occurrence_index` below N. When no occurrence has a lower index, it SHALL be the one with the lowest index above N. An occurrence that has an `overridden` exception SHALL be passed over while any other occurrence exists, because its row holds the override rather than what the series repeats. This applies to the horizon-roll, to restoring a cancelled occurrence and to resetting an overridden one.
 
+The fields an override cannot set (`event_type`, `visibility`, both prices and whether guests may register) are the exception to passing over an overridden occurrence: they SHALL come from the nearest occurrence by the same rule whether or not it is overridden. Removing an override SHALL leave those fields on the occurrence as they are.
+
 The template SHALL NOT be the first occurrence of the series as such: "edit this and future" rewrites only the occurrences from the edited one on, so the first occurrence does not carry that edit.
 
 #### Scenario: Sessions added after an "edit this and future" carry the edit
@@ -134,6 +136,11 @@ The template SHALL NOT be the first occurrence of the series as such: "edit this
 
 - **WHEN** occurrences 6 onward were changed by "edit this and future", and occurrences 4 and 8 are each cancelled and then restored
 - **THEN** occurrence 4 SHALL be re-created with the fields of occurrence 3, and occurrence 8 with the fields of occurrence 7
+
+#### Scenario: Removing an override does not change who can see the session
+
+- **WHEN** occurrences 6 onward were set to `AdminOnly` by "edit this and future", occurrence 6 is given a location override, and the override is then removed
+- **THEN** occurrence 6 SHALL still be `AdminOnly`
 
 #### Scenario: A one-off override is not repeated
 

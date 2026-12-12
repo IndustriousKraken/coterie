@@ -503,18 +503,40 @@ impl RecurringEventService {
     /// rewrites only the sessions from the edited one on, so the first
     /// session never carries that edit. A session with a one-off override
     /// is passed over while any other exists — its row holds the override,
-    /// not what the series repeats.
+    /// not what the series repeats — except for the fields an override
+    /// cannot set, which always come from the nearest session.
     pub async fn template_for_occurrence(
         &self,
         series_id: Uuid,
         occurrence_index: i32,
+    ) -> Result<Option<Event>> {
+        let Some(mut template) = self
+            .nearest_session(series_id, occurrence_index, true)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some(nearest) = self
+            .nearest_session(series_id, occurrence_index, false)
+            .await?
+        {
+            template.take_series_level_fields(&nearest);
+        }
+        Ok(Some(template))
+    }
+
+    async fn nearest_session(
+        &self,
+        series_id: Uuid,
+        occurrence_index: i32,
+        pass_over_overridden: bool,
     ) -> Result<Option<Event>> {
         let source: Option<i32> = sqlx::query_scalar(
             r#"
             SELECT e.occurrence_index
             FROM events e
             WHERE e.series_id = ?1 AND e.occurrence_index <> ?2
-            ORDER BY EXISTS (
+            ORDER BY ?3 AND EXISTS (
                          SELECT 1 FROM event_series_exceptions x
                          WHERE x.series_id = e.series_id
                            AND x.occurrence_index = e.occurrence_index
@@ -527,6 +549,7 @@ impl RecurringEventService {
         )
         .bind(series_id.to_string())
         .bind(occurrence_index)
+        .bind(pass_over_overridden)
         .fetch_optional(&self.pool)
         .await
         .map_err(AppError::Database)?;
