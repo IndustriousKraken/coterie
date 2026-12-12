@@ -197,8 +197,8 @@ pub async fn register_for_event(
             then enrolled (free class) or sent to Stripe Checkout (paid class). Links expire \
             after 60 minutes. A form-encoded post gets a redirect back to the hosted class \
             page instead of JSON", body = PublicEventRegisterResponse),
-        (status = 400, description = "Invalid name or email, or every session of the class has \
-            already started"),
+        (status = 400, description = "Invalid name or email, or every public session of the \
+            class has already started"),
         (status = 403, description = "Bot-challenge verification failed (fail-closed)"),
         (status = 415, description = "Body is neither `application/json` nor form-encoded"),
         (status = 404, description = "No publicly enrollable class with this id"),
@@ -243,7 +243,8 @@ pub async fn enroll_in_class(
     }
 
     // 404, not 403: a members-only class id and a nonexistent one must be
-    // indistinguishable. One home for the rule, shared with the page.
+    // indistinguishable. One home for the rule, shared with the page —
+    // and `occurrences` is the class's public sessions only.
     let (series, occurrences) = load_enrollable(&*event_repo, &*series_repo, series_id)
         .await
         .ok_or_else(|| AppError::NotFound("Class not found".to_string()))?;

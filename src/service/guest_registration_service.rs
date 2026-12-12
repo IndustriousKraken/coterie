@@ -42,7 +42,9 @@ use crate::{
         event_registration_service::{
             guest_attendee, EventRegistrationService, RegistrationOutcome,
         },
-        series_enrollment_service::{load_enrollable, sessions_remaining, SeriesEnrollmentService},
+        series_enrollment_service::{
+            load_enrollable, sessions_remaining, title_of, SeriesEnrollmentService,
+        },
         settings_service::SettingsService,
     },
 };
@@ -66,7 +68,9 @@ pub enum RegistrationSubject {
     Event(Event),
     Class {
         series: EventSeries,
-        /// Every occurrence, in order; never empty.
+        /// The sessions a guest may see, in order; never empty. The
+        /// class is described to the guest from these alone — see
+        /// [`load_enrollable`].
         occurrences: Vec<Event>,
     },
 }
@@ -75,10 +79,7 @@ impl RegistrationSubject {
     pub fn title(&self) -> &str {
         match self {
             Self::Event(event) => &event.title,
-            Self::Class { occurrences, .. } => occurrences
-                .first()
-                .map(|e| e.title.as_str())
-                .unwrap_or("Class"),
+            Self::Class { occurrences, .. } => title_of(occurrences),
         }
     }
 

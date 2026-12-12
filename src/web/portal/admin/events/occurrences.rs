@@ -491,9 +491,8 @@ pub async fn admin_event_series_detail_page(
     // exists.
     let registration_url = series
         .as_ref()
-        .zip(series_events.first())
-        .filter(|(s, occ)| s.publicly_enrollable(occ))
-        .map(|(s, _)| {
+        .filter(|s| s.publicly_enrollable(&series_events))
+        .map(|s| {
             format!(
                 "{}/classes/{}/register",
                 settings.server.base_url.trim_end_matches('/'),

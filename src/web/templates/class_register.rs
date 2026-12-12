@@ -2,10 +2,15 @@
 //!
 //! a42's registration page at series scope, and it follows the same rules
 //! for the same reasons: it renders only what is already public about the
-//! class, never the roster, and a non-enrollable series (occurrences not
-//! `Public`, guest enrollment off) 404s exactly like a nonexistent id —
+//! class, never the roster, and a non-enrollable series (no `Public`
+//! occurrence, guest enrollment off) 404s exactly like a nonexistent id —
 //! a 403 on a members-only class would confirm it exists to anyone
 //! enumerating ids.
+//!
+//! Occurrences of one class can differ in visibility, so the class is
+//! described from its `Public` sessions alone, and the schedule is the
+//! sessions the person looking would be enrolled in: the `Public` ones
+//! for a visitor, their own for a signed-in member.
 
 use std::sync::Arc;
 
@@ -21,12 +26,12 @@ use uuid::Uuid;
 use crate::{
     api::middleware::auth::optional_member,
     auth::{AuthService, CsrfService},
-    domain::Attendee,
+    domain::{Attendee, EventViewer},
     repository::{
         EventRepository, EventSeriesRepository, MemberRepository, SeriesEnrollmentRepository,
     },
     service::{
-        series_enrollment_service::load_enrollable,
+        series_enrollment_service::{class_sessions, load_enrollable, sessions_remaining},
         settings_service::{bot_challenge_keys, SettingsService},
     },
     web::templates::{
@@ -45,10 +50,12 @@ pub struct ClassRegisterTemplate {
     /// raw Markdown never reaches the template. See `EventRegisterTemplate`.
     pub description_html: String,
     /// Rendered "6 sessions, Tuesdays from …" line: how many sessions are
-    /// still to come and when the first of them is. A guest buying a pass
-    /// is buying those sessions, so that is what the page states.
+    /// still to come for the person looking, and when the first of them
+    /// is. Whoever buys a pass is buying those sessions, so that is what
+    /// the page states.
     pub schedule: String,
-    /// Every remaining session, wall-clock in the class's own zone.
+    /// Each of those remaining sessions, wall-clock in the class's own
+    /// zone.
     pub upcoming: Vec<String>,
     pub location: Option<String>,
     /// `"Free"` rather than `"$0.00"` — a zero price is free, and
@@ -60,8 +67,9 @@ pub struct ClassRegisterTemplate {
     /// Rendered "N places remaining", or `None` for an uncapped class.
     pub places_remaining: Option<String>,
     pub is_full: bool,
-    /// True when every session has already happened — there is nothing
-    /// left to sell, so the form is replaced with a notice.
+    /// True when every session the person looking may see has already
+    /// happened — there is nothing left to sell them, so the form is
+    /// replaced with a notice.
     pub is_over: bool,
     pub captcha_site_key: Option<String>,
     /// See `EventRegisterTemplate::check_email`.
@@ -85,16 +93,14 @@ pub async fn class_register_page(
     Path(series_id): Path<Uuid>,
     Query(query): Query<RegisterPageQuery>,
 ) -> Response {
-    let Some((series, occurrences)) = load_enrollable(&*event_repo, &*series_repo, series_id).await
+    let Some((series, public_sessions)) =
+        load_enrollable(&*event_repo, &*series_repo, series_id).await
     else {
         return not_found();
     };
-
-    let now = chrono::Utc::now();
-    let upcoming: Vec<_> = occurrences.iter().filter(|e| e.start_utc() > now).collect();
-    let prototype = occurrences
+    let prototype = public_sessions
         .first()
-        .expect("enrollable series has an occurrence");
+        .expect("enrollable series has a public session");
 
     // Capacity is the held-enrollment count — the same predicate the claim
     // enforces — so the page and the endpoint agree about "full".
@@ -122,30 +128,40 @@ pub async fn class_register_page(
 
     // Resolved after the enrollability 404 and fail-open, exactly as the
     // event page does it — see `event_register_page`.
-    let (base, signed_in) = match optional_member(&auth_service, &*member_repo, &jar).await {
-        Some((user, session)) => {
-            let already_registered = holds_a_seat(
-                enrollment_repo
-                    .find(series.id, &Attendee::Member(user.member.id))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|e| e.status),
-            );
-            (
-                BaseContext::for_member(&csrf_service, &user, &session).await,
-                Some(SignedInMember {
-                    price_display: if series.is_paid_class() {
-                        format!("${:.2}", series.member_price_cents as f64 / 100.0)
-                    } else {
-                        "Free".to_string()
-                    },
-                    already_registered,
-                }),
-            )
-        }
-        None => (BaseContext::for_anon(), None),
-    };
+    let (base, signed_in, member_sessions) =
+        match optional_member(&auth_service, &*member_repo, &jar).await {
+            Some((user, session)) => {
+                // A member enrolls through the portal action, which seats
+                // them on every session they may see — members-only ones
+                // included — so that is the schedule they are shown.
+                let member_sessions =
+                    class_sessions(&*event_repo, series.id, EventViewer::of(&user.member))
+                        .await
+                        .ok();
+                let already_registered = holds_a_seat(
+                    enrollment_repo
+                        .find(series.id, &Attendee::Member(user.member.id))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|e| e.status),
+                );
+                (
+                    BaseContext::for_member(&csrf_service, &user, &session).await,
+                    Some(SignedInMember {
+                        price_display: if series.is_paid_class() {
+                            format!("${:.2}", series.member_price_cents as f64 / 100.0)
+                        } else {
+                            "Free".to_string()
+                        },
+                        already_registered,
+                    }),
+                    member_sessions,
+                )
+            }
+            None => (BaseContext::for_anon(), None, None),
+        };
+    let upcoming = sessions_remaining(member_sessions.as_deref().unwrap_or(&public_sessions));
 
     let template = ClassRegisterTemplate {
         base,

@@ -20,6 +20,13 @@
 //! Which is why a pass is only sellable while at least one session has not
 //! started: a purchase past that point would buy zero attendance rows.
 //!
+//! Visibility lives on each occurrence, and the occurrences of one class
+//! can differ. So a class is always read through one person's view of it
+//! ([`class_sessions`]): the sessions that person may see are the ones
+//! they are shown, the ones a pass is sold against, and the ones they are
+//! seated on. Nothing here reads "the class's visibility" off one
+//! occurrence on behalf of the rest.
+//!
 //! The free functions at the bottom exist because the completion webhook
 //! and the refund path need this logic too, and the dispatcher is built by
 //! `StripeHandle` before any service exists. They take repositories, so
@@ -31,13 +38,14 @@ use uuid::Uuid;
 
 use crate::{
     domain::{
-        AttendanceStatus, Attendee, Event, EventSeries, Member, MemberStatus, PaymentStatus,
-        StripeRef, MAX_PAYMENT_CENTS,
+        AttendanceStatus, Attendee, Event, EventSeries, EventViewer, Member, MemberStatus,
+        PaymentStatus, StripeRef, MAX_PAYMENT_CENTS,
     },
     error::{AppError, Result},
     payments::StripeHandle,
     repository::{
-        EventRepository, EventSeriesRepository, PaymentRepository, SeriesEnrollmentRepository,
+        EventRepository, EventSeriesRepository, MemberRepository, PaymentRepository,
+        SeriesEnrollmentRepository,
     },
     service::event_registration_service::{guest_attendee, RegistrationOutcome},
 };
@@ -71,15 +79,16 @@ impl SeriesEnrollmentService {
 
     /// Enroll `member` in `series`, charging when the class has a member
     /// pass price. `class_title` names the class on the Checkout line item
-    /// and the receipt — it comes from an occurrence, since a series row
-    /// carries no title of its own.
+    /// and the receipt — it comes from an occurrence the member may see
+    /// ([`class_title`]), since a series row carries no title of its own.
     pub async fn enroll(
         &self,
         member: &Member,
         series: &EventSeries,
         class_title: &str,
     ) -> Result<RegistrationOutcome> {
-        self.require_remaining_session(series.id).await?;
+        let viewer = EventViewer::of(member);
+        self.require_remaining_session(series.id, viewer).await?;
 
         // Mirrors the single-event rule: only Active/Honorary members
         // register. Checked here as well as in middleware so a future
@@ -93,7 +102,7 @@ impl SeriesEnrollmentService {
         let enrollee = Attendee::Member(member.id);
         if !series.is_paid_class() {
             return self
-                .enroll_free(series, &enrollee, Event::is_paid_for_members)
+                .enroll_free(series, &enrollee, viewer, Event::is_paid_for_members)
                 .await;
         }
         self.hold_and_charge(series, &enrollee, series.member_price_cents, class_title)
@@ -116,12 +125,18 @@ impl SeriesEnrollmentService {
         name: &str,
         email: &str,
     ) -> Result<RegistrationOutcome> {
-        self.require_remaining_session(series.id).await?;
+        self.require_remaining_session(series.id, EventViewer::Guest)
+            .await?;
 
         let enrollee = guest_attendee(name, email)?;
         if !series.is_paid_for_guests() {
             return self
-                .enroll_free(series, &enrollee, Event::is_paid_for_guests)
+                .enroll_free(
+                    series,
+                    &enrollee,
+                    EventViewer::Guest,
+                    Event::is_paid_for_guests,
+                )
                 .await;
         }
         self.hold_and_charge(series, &enrollee, series.guest_price_cents, class_title)
@@ -133,7 +148,8 @@ impl SeriesEnrollmentService {
     /// processor to take it. Read-only; the class-scope twin of
     /// `EventRegistrationService::check_guest_door`.
     pub async fn check_guest_door(&self, series: &EventSeries) -> Result<()> {
-        self.require_remaining_session(series.id).await?;
+        self.require_remaining_session(series.id, EventViewer::Guest)
+            .await?;
         if series.is_paid_for_guests() && self.stripe_handle.current().client.is_none() {
             return Err(AppError::ServiceUnavailable(
                 "Payment processing is not configured".to_string(),
@@ -142,11 +158,13 @@ impl SeriesEnrollmentService {
         Ok(())
     }
 
-    /// The floor under flat pricing: a pass is sellable only while at
-    /// least one session has not started. Past that point a confirmed
-    /// pass would seat the buyer on nothing — `seat_future_occurrences`
-    /// skips every started occurrence — which is money taken for a seat
-    /// that does not exist.
+    /// The floor under flat pricing: a pass is sellable to `viewer` only
+    /// while at least one session they may see has not started. Past that
+    /// point a confirmed pass would seat the buyer on nothing —
+    /// `seat_future_occurrences` skips every started occurrence, and
+    /// every one the buyer may not see — which is money taken for a seat
+    /// that does not exist. Sessions still to come for other people do
+    /// not change the answer, or its wording.
     ///
     /// Tested on the derived UTC instant, never the naive `start_time`,
     /// for the same timezone reason `seat_future_occurrences` documents.
@@ -156,10 +174,9 @@ impl SeriesEnrollmentService {
     /// bypasses the capacity guard, and neither does the completion
     /// webhook, which must still settle a checkout started while a
     /// session remained.
-    async fn require_remaining_session(&self, series_id: Uuid) -> Result<()> {
-        let now = chrono::Utc::now();
-        let occurrences = self.event_repo.list_series_occurrences(series_id).await?;
-        if occurrences.iter().any(|o| o.start_utc() > now) {
+    async fn require_remaining_session(&self, series_id: Uuid, viewer: EventViewer) -> Result<()> {
+        let sessions = class_sessions(&*self.event_repo, series_id, viewer).await?;
+        if !sessions_remaining(&sessions).is_empty() {
             return Ok(());
         }
         Err(AppError::BadRequest(
@@ -174,20 +191,20 @@ impl SeriesEnrollmentService {
     /// free path takes, with the capacity check kept because a free door
     /// is exactly where place-squatting shows up.
     ///
-    /// Refused when a session still to come carries its own price for this
-    /// kind of enrollee (`session_is_paid`): a free pass would seat them on
-    /// it without that price ever being charged.
+    /// Refused when a session still to come for them carries its own price
+    /// for this kind of enrollee (`session_is_paid`): a free pass would
+    /// seat them on it without that price ever being charged.
     async fn enroll_free(
         &self,
         series: &EventSeries,
         enrollee: &Attendee,
+        viewer: EventViewer,
         session_is_paid: fn(&Event) -> bool,
     ) -> Result<RegistrationOutcome> {
-        let now = chrono::Utc::now();
-        let occurrences = self.event_repo.list_series_occurrences(series.id).await?;
-        if occurrences
-            .iter()
-            .any(|o| o.start_utc() > now && session_is_paid(o))
+        let sessions = class_sessions(&*self.event_repo, series.id, viewer).await?;
+        if sessions_remaining(&sessions)
+            .into_iter()
+            .any(session_is_paid)
         {
             return Err(AppError::BadRequest(
                 "This class is priced per session — register for each session instead.".to_string(),
@@ -207,7 +224,7 @@ impl SeriesEnrollmentService {
             .claim(series.id, enrollee, series.max_enrollments)
             .await?;
         self.enrollment_repo.register(series.id, enrollee).await?;
-        seat_future_occurrences(&*self.event_repo, series.id, enrollee, None).await?;
+        seat_future_occurrences(&*self.event_repo, series.id, enrollee, viewer, None).await?;
         Ok(RegistrationOutcome::Registered)
     }
 
@@ -376,8 +393,44 @@ impl SeriesEnrollmentService {
 // dispatcher copy that drift.
 // ---------------------------------------------------------------------
 
+/// The sessions of class `series_id` that `viewer` may see, in order.
+///
+/// The one reading of a class's occurrences for anyone but an admin
+/// working in the admin surface. What a person is shown, what a pass is
+/// sold against and where they are seated all come from this list, so
+/// the three cannot disagree about a session — the visibility rule
+/// itself is [`Event::visible_to`].
+pub async fn class_sessions(
+    event_repo: &dyn EventRepository,
+    series_id: Uuid,
+    viewer: EventViewer,
+) -> Result<Vec<Event>> {
+    let mut sessions = event_repo.list_series_occurrences(series_id).await?;
+    sessions.retain(|session| session.visible_to(viewer));
+    Ok(sessions)
+}
+
+/// How `enrollee` sees events: a guest as a guest, a member by their
+/// current role. A member row that cannot be loaded is read as an
+/// ordinary member, so a failed lookup never widens what they are
+/// seated on.
+pub async fn viewer_of(member_repo: &dyn MemberRepository, enrollee: &Attendee) -> EventViewer {
+    match enrollee {
+        Attendee::Guest { .. } => EventViewer::Guest,
+        Attendee::Member(member_id) => match member_repo.find_by_id(*member_id).await {
+            Ok(Some(member)) => EventViewer::of(&member),
+            Ok(None) => EventViewer::Member,
+            Err(e) => {
+                tracing::error!("Member lookup failed for enrollee {}: {}", member_id, e);
+                EventViewer::Member
+            }
+        },
+    }
+}
+
 /// Seat `enrollee` on every occurrence of `series_id` that has not yet
-/// started, linked to `payment_id` when there is one.
+/// started and that they may see (`viewer` — see [`viewer_of`]), linked
+/// to `payment_id` when there is one.
 ///
 /// "Not yet started" is tested on the derived UTC instant, not the stored
 /// wall-clock, so a non-UTC org's evening session doesn't drop out of the
@@ -391,21 +444,27 @@ pub async fn seat_future_occurrences(
     event_repo: &dyn EventRepository,
     series_id: Uuid,
     enrollee: &Attendee,
+    viewer: EventViewer,
     payment_id: Option<Uuid>,
 ) -> Result<()> {
-    let now = chrono::Utc::now();
-    for occurrence in event_repo.list_series_occurrences(series_id).await? {
-        if occurrence.start_utc() <= now {
-            continue;
-        }
+    let sessions = class_sessions(event_repo, series_id, viewer).await?;
+    for occurrence in sessions_remaining(&sessions) {
+        seat(event_repo, occurrence.id, enrollee, payment_id).await?;
+    }
+    Ok(())
+}
+
+async fn seat(
+    event_repo: &dyn EventRepository,
+    event_id: Uuid,
+    enrollee: &Attendee,
+    payment_id: Option<Uuid>,
+) -> Result<()> {
+    event_repo.register_attendance(event_id, enrollee).await?;
+    if let Some(payment_id) = payment_id {
         event_repo
-            .register_attendance(occurrence.id, enrollee)
+            .link_payment(event_id, enrollee, payment_id)
             .await?;
-        if let Some(payment_id) = payment_id {
-            event_repo
-                .link_payment(occurrence.id, enrollee, payment_id)
-                .await?;
-        }
     }
     Ok(())
 }
@@ -418,6 +477,7 @@ pub async fn seat_future_occurrences(
 pub async fn confirm_enrollment_for_payment(
     enrollment_repo: &dyn SeriesEnrollmentRepository,
     event_repo: &dyn EventRepository,
+    member_repo: &dyn MemberRepository,
     payment_id: Uuid,
 ) -> Result<Option<crate::domain::SeriesEnrollment>> {
     if !enrollment_repo.confirm_for_payment(payment_id).await? {
@@ -430,6 +490,7 @@ pub async fn confirm_enrollment_for_payment(
         event_repo,
         enrollment.series_id,
         &enrollment.enrollee,
+        viewer_of(member_repo, &enrollment.enrollee).await,
         Some(payment_id),
     )
     .await?;
@@ -442,6 +503,10 @@ pub async fn confirm_enrollment_for_payment(
 /// Attendance for occurrences that already happened is RETAINED: it is a
 /// record of who was present, and a later financial event does not get to
 /// rewrite it.
+///
+/// Reads every occurrence, not the enrollee's view of the class: a seat
+/// taken on a session that was hidden from them afterwards is still
+/// theirs to give back.
 pub async fn cancel_enrollment_for_payment(
     enrollment_repo: &dyn SeriesEnrollmentRepository,
     event_repo: &dyn EventRepository,
@@ -475,12 +540,16 @@ pub fn sessions_remaining(occurrences: &[Event]) -> Vec<&Event> {
     occurrences.iter().filter(|o| o.start_utc() > now).collect()
 }
 
-/// The series and its occurrences, but only when the public may enroll.
+/// The series and the sessions a guest may see, but only when the public
+/// may enroll.
 ///
 /// One rule, one home: [`crate::domain::EventSeries::publicly_enrollable`]
-/// read against an occurrence, since a series row carries no visibility of
-/// its own. A series with no occurrences at all is not enrollable —
-/// there'd be nothing to sell.
+/// read against the occurrences, since a series row carries no visibility
+/// of its own. The list returned is [`class_sessions`] for a guest and is
+/// never empty — a class with no public session is not enrollable, there
+/// being nothing to sell — and it is all a caller gets to name the class,
+/// list its dates or count what remains, so a session a guest may not
+/// see cannot reach the page, the email or the Checkout line item.
 pub async fn load_enrollable(
     event_repo: &dyn EventRepository,
     series_repo: &dyn EventSeriesRepository,
@@ -494,47 +563,60 @@ pub async fn load_enrollable(
             return None;
         }
     };
-    let occurrences = event_repo
-        .list_series_occurrences(series_id)
+    let sessions = class_sessions(event_repo, series_id, EventViewer::Guest)
         .await
         .unwrap_or_default();
-    let first = occurrences.first()?;
-    series.publicly_enrollable(first).then_some(())?;
-    Some((series, occurrences))
+    series.publicly_enrollable(&sessions).then_some(())?;
+    Some((series, sessions))
 }
 
-/// The class's name. A series row carries no title of its own — the
-/// title lives on each occurrence — so the class is named by any one of
-/// them. Falls back to a neutral label for a series whose occurrences
-/// have all been removed, so a checkout line item is never blank.
-pub async fn class_title(event_repo: &dyn EventRepository, series_id: Uuid) -> String {
-    event_repo
-        .list_series_occurrences(series_id)
+/// The class's name, from the sessions one person may see
+/// ([`class_sessions`]). A series row carries no title of its own — the
+/// title lives on each occurrence — so the class is named by the first of
+/// them. Falls back to a neutral label when there is none, so a checkout
+/// line item is never blank.
+pub fn title_of(sessions: &[Event]) -> &str {
+    sessions
+        .first()
+        .map(|session| session.title.as_str())
+        .unwrap_or("Class")
+}
+
+/// [`title_of`] for `viewer`'s sessions of `series_id`. The name goes on
+/// a Checkout line item, a payment description and a receipt, so it is
+/// read from a session the person paying may see.
+pub async fn class_title(
+    event_repo: &dyn EventRepository,
+    series_id: Uuid,
+    viewer: EventViewer,
+) -> String {
+    let sessions = class_sessions(event_repo, series_id, viewer)
         .await
-        .ok()
-        .and_then(|occ| occ.into_iter().next())
-        .map(|e| e.title)
-        .unwrap_or_else(|| "Class".to_string())
+        .unwrap_or_default();
+    title_of(&sessions).to_string()
 }
 
-/// Seat every confirmed enrollee of `series_id` on one occurrence — the
-/// horizon roll-forward's hook. Without this an enrollee silently vanishes
-/// from sessions materialized after they enrolled.
+/// Seat every confirmed enrollee of `series_id` who may see `occurrence`
+/// on it — the horizon roll-forward's hook. Without this an enrollee
+/// silently vanishes from sessions materialized after they enrolled.
 pub async fn seat_enrollees_on_occurrence(
     enrollment_repo: &dyn SeriesEnrollmentRepository,
     event_repo: &dyn EventRepository,
+    member_repo: &dyn MemberRepository,
     series_id: Uuid,
-    event_id: Uuid,
+    occurrence: &Event,
 ) -> Result<()> {
     for enrollment in enrollment_repo.list_confirmed(series_id).await? {
-        event_repo
-            .register_attendance(event_id, &enrollment.enrollee)
-            .await?;
-        if let Some(payment_id) = enrollment.payment_id {
-            event_repo
-                .link_payment(event_id, &enrollment.enrollee, payment_id)
-                .await?;
+        if !occurrence.visible_to(viewer_of(member_repo, &enrollment.enrollee).await) {
+            continue;
         }
+        seat(
+            event_repo,
+            occurrence.id,
+            &enrollment.enrollee,
+            enrollment.payment_id,
+        )
+        .await?;
     }
     Ok(())
 }

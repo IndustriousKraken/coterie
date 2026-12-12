@@ -167,10 +167,12 @@ impl WebhookDispatcher {
             }
 
             // Confirming the enrollment is also what materializes the
-            // attendance rows for every occurrence that hasn't started.
+            // attendance rows for every occurrence that hasn't started
+            // and that the buyer may see.
             crate::service::series_enrollment_service::confirm_enrollment_for_payment(
                 &*self.enrollment_repo,
                 &*self.event_repo,
+                &*self.member_repo,
                 payment.id,
             )
             .await?;

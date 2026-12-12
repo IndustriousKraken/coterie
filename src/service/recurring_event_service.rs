@@ -23,8 +23,8 @@ use crate::{
     },
     error::{AppError, Result},
     repository::{
-        EventRepository, EventSeriesRepository, SeriesEnrollmentRepository,
-        SqliteSeriesEnrollmentRepository,
+        EventRepository, EventSeriesRepository, MemberRepository, SeriesEnrollmentRepository,
+        SqliteMemberRepository, SqliteSeriesEnrollmentRepository,
     },
     service::series_enrollment_service::seat_enrollees_on_occurrence,
 };
@@ -44,6 +44,10 @@ pub struct RecurringEventService {
     /// already reaches for the pool directly, and threading a fifth
     /// dependency through six call sites bought nothing.
     enrollment_repo: Arc<dyn SeriesEnrollmentRepository>,
+    /// Each enrollee's role, since a newly materialized occurrence seats
+    /// only the enrollees who may see it. Built from the pool for the
+    /// same reason as `enrollment_repo`.
+    member_repo: Arc<dyn MemberRepository>,
     /// Held alongside the trait-objects so the few queries that don't
     /// merit a trait method (e.g. "min start_time across this series")
     /// can be served directly. Cheap (Arc'd internally).
@@ -70,6 +74,7 @@ impl RecurringEventService {
             event_repo,
             series_repo,
             enrollment_repo: Arc::new(SqliteSeriesEnrollmentRepository::new(pool.clone())),
+            member_repo: Arc::new(SqliteMemberRepository::new(pool.clone())),
             pool,
         }
     }
@@ -345,8 +350,9 @@ impl RecurringEventService {
             seat_enrollees_on_occurrence(
                 &*self.enrollment_repo,
                 &*self.event_repo,
+                &*self.member_repo,
                 series.id,
-                created.id,
+                &created,
             )
             .await?;
             count += 1;
@@ -458,8 +464,9 @@ impl RecurringEventService {
         seat_enrollees_on_occurrence(
             &*self.enrollment_repo,
             &*self.event_repo,
+            &*self.member_repo,
             series.id,
-            created.id,
+            &created,
         )
         .await?;
         Ok(created)

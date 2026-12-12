@@ -26,13 +26,14 @@ use crate::{
     api::middleware::auth::CurrentUser,
     domain::{Attendee, PaymentKind, PaymentMethod, PaymentStatus},
     repository::{
-        EventRepository, EventSeriesRepository, PaymentRepository, SeriesEnrollmentRepository,
+        EventRepository, EventSeriesRepository, MemberRepository, PaymentRepository,
+        SeriesEnrollmentRepository,
     },
     service::{
         audit_service::AuditService,
         billing_service::BillingService,
         payment_service::{PaymentService, RecordManualPaymentInput},
-        series_enrollment_service::{class_title, seat_future_occurrences},
+        series_enrollment_service::{class_title, seat_future_occurrences, viewer_of},
     },
     web::portal::admin::partials,
 };
@@ -136,6 +137,7 @@ pub async fn admin_enrollment_record_at_the_door(
     State(series_repo): State<Arc<dyn EventSeriesRepository>>,
     State(event_repo): State<Arc<dyn EventRepository>>,
     State(enrollment_repo): State<Arc<dyn SeriesEnrollmentRepository>>,
+    State(member_repo): State<Arc<dyn MemberRepository>>,
     State(payment_service): State<Arc<PaymentService>>,
     State(billing_service): State<Arc<BillingService>>,
     Extension(current_user): Extension<CurrentUser>,
@@ -146,6 +148,7 @@ pub async fn admin_enrollment_record_at_the_door(
         series_repo,
         event_repo,
         enrollment_repo,
+        member_repo,
         payment_service,
         billing_service,
         current_user,
@@ -162,6 +165,7 @@ pub async fn admin_enrollment_comp(
     State(series_repo): State<Arc<dyn EventSeriesRepository>>,
     State(event_repo): State<Arc<dyn EventRepository>>,
     State(enrollment_repo): State<Arc<dyn SeriesEnrollmentRepository>>,
+    State(member_repo): State<Arc<dyn MemberRepository>>,
     State(payment_service): State<Arc<PaymentService>>,
     State(billing_service): State<Arc<BillingService>>,
     Extension(current_user): Extension<CurrentUser>,
@@ -172,6 +176,7 @@ pub async fn admin_enrollment_comp(
         series_repo,
         event_repo,
         enrollment_repo,
+        member_repo,
         payment_service,
         billing_service,
         current_user,
@@ -187,6 +192,7 @@ async fn record_enrollment_payment(
     series_repo: Arc<dyn EventSeriesRepository>,
     event_repo: Arc<dyn EventRepository>,
     enrollment_repo: Arc<dyn SeriesEnrollmentRepository>,
+    member_repo: Arc<dyn MemberRepository>,
     payment_service: Arc<PaymentService>,
     billing_service: Arc<BillingService>,
     current_user: CurrentUser,
@@ -203,7 +209,12 @@ async fn record_enrollment_payment(
         Ok(Some(s)) => s,
         _ => return partials::admin_alert("error", "Series not found", false).into_response(),
     };
-    let class_title = class_title(&*event_repo, series_id).await;
+    // The enrollee's view of the class, not the admin's: the pass is
+    // named on the enrollee's receipt and seats them, so both follow
+    // what the enrollee may see. An admin who means to put someone on a
+    // session hidden from them does it from that session's own roster.
+    let viewer = viewer_of(&*member_repo, &enrollee).await;
+    let class_title = class_title(&*event_repo, series_id, viewer).await;
 
     // A comp is $0 by definition; an at-the-door pass is the price that
     // applies to who is paying it.
@@ -236,7 +247,8 @@ async fn record_enrollment_payment(
     };
 
     // Enroll them, point the enrollment at the payment that bought it,
-    // then materialize attendance for every session still to come.
+    // then materialize attendance for every session still to come that
+    // they may see.
     // Deliberately bypasses the capacity guard: an admin adding someone at
     // the door has already made that call in the room.
     if let Err(e) = enrollment_repo.register(series_id, &enrollee).await {
@@ -258,7 +270,7 @@ async fn record_enrollment_payment(
         );
     }
     if let Err(e) =
-        seat_future_occurrences(&*event_repo, series_id, &enrollee, Some(payment.id)).await
+        seat_future_occurrences(&*event_repo, series_id, &enrollee, viewer, Some(payment.id)).await
     {
         return partials::admin_alert(
             "error",
