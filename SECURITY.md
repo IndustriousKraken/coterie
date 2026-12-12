@@ -148,6 +148,8 @@ and the impact you are claiming (which reward tier).
 
 ## Acknowledgments
 
-With thanks to the researchers who have helped keep Coterie safe:
+With thanks to the people whose reports have made Coterie safer and better:
 
-<!-- Add credited reporters here (with permission). -->
+- BlackendHeart
+- Juan Alfonsus
+- Fahrizal
