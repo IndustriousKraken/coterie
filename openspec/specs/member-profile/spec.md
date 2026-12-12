@@ -10,6 +10,8 @@ The member portal SHALL provide:
 - `POST /portal/profile` — update profile fields the member is allowed to change.
 - `POST /portal/profile/custom-fields` — update the member's own values for active, member-editable org-defined fields (see the member-custom-fields capability; audited as `update_member_fields`).
 - `POST /portal/profile/password` — change password (requires current password).
+- `POST /portal/profile/email` — ask to change the email address (requires current password).
+- `POST /portal/profile/email/confirm` — confirm the change from the link mailed to the new address.
 - `GET /portal/profile/security` — security page (TOTP enrollment, recovery codes).
 - `POST /portal/profile/security/totp/enroll/start` — begin TOTP enrollment.
 - `POST /portal/profile/security/totp/enroll/confirm` — confirm with code.
@@ -71,3 +73,53 @@ oversized row would degrade for everyone.
 - **THEN** the update SHALL succeed and the stored `full_name` SHALL be exactly
   `"Ada Lovelace"`
 
+### Requirement: A member can change their own email address
+
+A member SHALL be able to move their account to a new email address from the
+profile page. `POST /portal/profile/email` SHALL require the member's current
+password, drawing on the same per-account step-up budget as a password change,
+and SHALL change nothing on the account: it records a request and mails a
+single-use link, valid for 24 hours, to the new address. The address SHALL
+change only when the member, signed in to the same account, opens that link
+(`GET /portal/profile?email_change=<token>`, which shows the change and makes
+none) and submits `POST /portal/profile/email/confirm`. Both POSTs SHALL carry a
+CSRF token; neither is exempt.
+
+The side-effect chain SHALL be owned by `MemberService`. On a confirmed change
+the service SHALL, in one transaction, set the new address, mark it verified,
+and retire every unused password-reset token, email-verification token and
+email-change request of that member; it SHALL then write a `change_email` audit
+entry (old and new address), dispatch `MemberUpdated`, mail a notice to the old
+address, and update the email on the member's Stripe customer when they have
+one. A failed Stripe update or notice SHALL be logged and SHALL NOT undo the
+change.
+
+#### Scenario: A request does not reveal whether an address is registered
+
+- **WHEN** a member asks to change to an address another account already holds
+- **THEN** the response and the profile page's "waiting for confirmation" line SHALL be the same as for an unregistered address, no link SHALL be mailed, and neither account SHALL change
+
+#### Scenario: Opening the link changes nothing
+
+- **WHEN** the mailed link is fetched, any number of times, with or without a session
+- **THEN** the address SHALL NOT change; without a session the request is redirected to sign-in and returns to the link afterwards
+
+#### Scenario: A link is bound to the member who asked
+
+- **WHEN** a link issued for one member is opened or confirmed in another member's session
+- **THEN** it SHALL be reported as unusable without naming the address it was for, and SHALL remain usable by the member it was issued for
+
+#### Scenario: Only the newest link works
+
+- **WHEN** a member makes a second request before confirming the first
+- **THEN** the first link SHALL no longer be usable
+
+#### Scenario: The address was taken in the meantime
+
+- **WHEN** a member confirms a link for an address that another account has since registered
+- **THEN** the change SHALL be refused and the member's address SHALL be unchanged
+
+#### Scenario: Requests are bounded
+
+- **WHEN** a member makes more than 5 requests in an hour, or more than 3 links in an hour would go to one address
+- **THEN** the sixth request SHALL be refused, and a link beyond the third to one address SHALL NOT be mailed while the response stays the same

@@ -65,6 +65,7 @@ pub fn make_service(pool: SqlitePool) -> MemberService {
         settings_service,
         pool.clone(),
         "http://test.local".to_string(),
+        Arc::new(crate::payments::StripeHandle::preloaded(None, None)),
     )
 }
 

@@ -36,6 +36,7 @@ use stripe::{
     ListPaymentMethods, PaymentIntent, PaymentIntentConfirmationMethod, PaymentIntentId,
     PaymentIntentOffSession, PaymentIntentStatus, PaymentMethod, PaymentMethodId,
     PaymentMethodTypeFilter, Refund, RequestStrategy, SetupIntent, Subscription, SubscriptionId,
+    UpdateCustomer,
 };
 
 use crate::error::{AppError, Result};
@@ -304,6 +305,10 @@ pub trait StripeGateway: Send + Sync {
 
     async fn retrieve_customer(&self, customer_id: &str) -> Result<RetrievedCustomer>;
 
+    /// Set the email Stripe holds for a customer: the address its own
+    /// receipts and subscription invoices go to.
+    async fn update_customer_email(&self, customer_id: &str, email: &str) -> Result<()>;
+
     async fn create_setup_intent(&self, input: CreateSetupIntentInput)
         -> Result<SetupIntentOutput>;
 
@@ -482,6 +487,16 @@ impl StripeGateway for RealStripeGateway {
         }
         let customer = timed(Customer::create(&self.client, params)).await?;
         Ok(customer.id.to_string())
+    }
+
+    async fn update_customer_email(&self, customer_id: &str, email: &str) -> Result<()> {
+        let cid: CustomerId = customer_id
+            .parse()
+            .map_err(|_| AppError::BadRequest(format!("Invalid customer ID: {}", customer_id)))?;
+        let mut params = UpdateCustomer::new();
+        params.email = Some(email);
+        timed(Customer::update(&self.client, &cid, params)).await?;
+        Ok(())
     }
 
     async fn retrieve_customer(&self, customer_id: &str) -> Result<RetrievedCustomer> {

@@ -20,6 +20,8 @@
 //! - [`create`] — `create`, `send_welcome_email`
 //! - [`bulk_import`] — `bulk_import` (extracted for size)
 //! - [`queries`] — `audit_export`, `membership_type_name`
+//! - [`email_change`] — a member's or an administrator's change of the
+//!   account's email address
 //! - [`events`] — `dispatch_member_updated` (private helper)
 //! - [`notify`] — admin notifications (signup awaiting approval, admin role
 //!   granted or revoked)
@@ -37,6 +39,7 @@ use crate::{
     domain::MemberStatus,
     email::EmailSender,
     integrations::IntegrationManager,
+    payments::StripeHandle,
     repository::MemberRepository,
     service::{
         audit_service::AuditService, membership_type_service::MembershipTypeService,
@@ -49,12 +52,15 @@ mod admin_actions;
 mod bulk_import;
 mod create;
 mod dues;
+mod email_change;
 mod events;
 mod notify;
 mod queries;
 mod signup;
 mod status;
 mod updates;
+
+pub use email_change::AdminEmailChange;
 
 #[cfg(test)]
 mod test_helpers;
@@ -127,6 +133,11 @@ pub struct MemberService {
     /// Caps the "someone tried to sign up with your address" notice per
     /// address. See [`signup`].
     signup_notice_budget: MailBudget,
+    /// Stripe keeps its own copy of a member's address; an email change
+    /// updates it. See [`email_change`].
+    stripe_handle: Arc<StripeHandle>,
+    email_change_member_budget: MailBudget,
+    email_change_address_budget: MailBudget,
 }
 
 impl MemberService {
@@ -141,6 +152,7 @@ impl MemberService {
         settings_service: Arc<SettingsService>,
         db_pool: SqlitePool,
         base_url: String,
+        stripe_handle: Arc<StripeHandle>,
     ) -> Self {
         Self {
             member_repo,
@@ -155,6 +167,15 @@ impl MemberService {
             signup_notice_budget: MailBudget::new(
                 signup::NOTICES_PER_ADDRESS,
                 signup::NOTICE_WINDOW,
+            ),
+            stripe_handle,
+            email_change_member_budget: MailBudget::new(
+                email_change::REQUESTS_PER_MEMBER,
+                email_change::REQUEST_WINDOW,
+            ),
+            email_change_address_budget: MailBudget::new(
+                email_change::LINKS_PER_ADDRESS,
+                email_change::REQUEST_WINDOW,
             ),
         }
     }

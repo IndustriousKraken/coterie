@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::{
-    extract::State,
+    extract::{Query, State},
     response::{IntoResponse, Response},
     Extension,
 };
@@ -18,8 +18,12 @@ use crate::{
     },
     auth::{AuthService, CsrfService},
     config::Settings,
+    error::AppError,
     repository::MemberRepository,
-    service::{audit_service::AuditService, membership_type_service::MembershipTypeService},
+    service::{
+        audit_service::AuditService, member_service::MemberService,
+        membership_type_service::MembershipTypeService,
+    },
     web::templates::{filters, BaseContext, HtmlTemplate},
 };
 
@@ -31,9 +35,30 @@ pub struct ProfileTemplate {
     /// Member-editable org-defined fields with this member's values;
     /// the card is hidden when none exist.
     pub custom_fields: Vec<crate::web::portal::admin::member_fields::FieldRow>,
+    /// The address a confirmation link is waiting at, when the member
+    /// has asked to change theirs and not yet confirmed.
+    pub pending_email_change: Option<String>,
+    /// Set when the page was opened from a confirmation link that can
+    /// still be used: the change it would make, for the member to confirm.
+    pub email_change_prompt: Option<EmailChangePrompt>,
+    /// The page was opened from a confirmation link that cannot be used.
+    pub email_change_link_unusable: bool,
+}
+
+pub struct EmailChangePrompt {
+    pub token: String,
+    pub new_email: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProfileQuery {
+    /// The token from an emailed "confirm your new address" link.
+    pub email_change: Option<String>,
 }
 
 pub async fn profile_page(
+    State(member_service): State<Arc<MemberService>>,
+    Query(query): Query<ProfileQuery>,
     State(membership_type_service): State<Arc<MembershipTypeService>>,
     State(member_field_service): State<
         Arc<crate::service::member_field_service::MemberFieldService>,
@@ -70,10 +95,31 @@ pub async fn profile_page(
         .map(|f| crate::web::portal::admin::member_fields::field_rows_with_values(&f))
         .unwrap_or_default();
 
+    // Opening the link only shows the change; the Confirm button makes
+    // it. Mail scanners and link previews fetch URLs.
+    let email_change_prompt = match query.email_change.as_deref() {
+        Some(token) => member_service
+            .email_change_for_token(current_user.member.id, token)
+            .await
+            .map(|change| EmailChangePrompt {
+                token: token.to_string(),
+                new_email: change.new_email,
+            }),
+        None => None,
+    };
+    let email_change_link_unusable = query.email_change.is_some() && email_change_prompt.is_none();
+    let pending_email_change = member_service
+        .pending_email_change(current_user.member.id)
+        .await
+        .map(|pending| pending.new_email);
+
     let template = ProfileTemplate {
         base: BaseContext::for_member(&csrf_service, &current_user, &session_info).await,
         member: member_info,
         custom_fields,
+        pending_email_change,
+        email_change_prompt,
+        email_change_link_unusable,
     };
 
     HtmlTemplate(template)
@@ -468,6 +514,140 @@ pub async fn update_password(
         ),
     )
         .into_response()
+}
+
+fn email_change_error(message: &str) -> Response {
+    axum::response::Html(format!(
+        r#"<div class="p-3 bg-red-50 text-red-800 rounded-md text-sm">{}</div>"#,
+        crate::web::escape_html(message)
+    ))
+    .into_response()
+}
+
+/// Back to the profile page, which shows the new state, with a toast —
+/// as `update_profile` answers. `toast` is a JSON literal.
+fn email_change_ok(toast: &'static str) -> Response {
+    Response::builder()
+        .status(200)
+        .header("HX-Redirect", "/portal/profile")
+        .header("X-Toast", toast)
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RequestEmailChangeForm {
+    pub new_email: String,
+    pub current_password: String,
+    #[allow(dead_code)]
+    pub csrf_token: String,
+}
+
+/// The member asks to change their email address. Asks for the current
+/// password, as changing the password does: the address is where
+/// password resets go. Nothing changes here; a link is mailed to the new
+/// address and `confirm_email_change` makes the change.
+pub async fn request_email_change(
+    State(db_pool): State<SqlitePool>,
+    State(member_service): State<Arc<MemberService>>,
+    State(settings): State<Arc<Settings>>,
+    State(login_limiter): State<LoginLimiter>,
+    Extension(current_user): Extension<CurrentUser>,
+    headers: axum::http::HeaderMap,
+    axum::Form(form): axum::Form<RequestEmailChangeForm>,
+) -> Response {
+    const EVENT: &str = "auth.email_change_requested";
+    let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
+    let member = &current_user.member;
+
+    if !login_limiter
+        .0
+        .check_member(ip, member.id, StepUpFactor::Password, EVENT)
+    {
+        return email_change_error("Too many attempts. Please try again later.");
+    }
+    let password_hash = crate::auth::get_password_hash(&db_pool, &member.email)
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, hash)| hash);
+    let password_valid = match password_hash {
+        Some(hash) => AuthService::verify_password(&form.current_password, &hash)
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
+    if !password_valid {
+        login_limiter
+            .0
+            .record_member_failure(member.id, StepUpFactor::Password);
+        crate::util::auth_log::denied(
+            EVENT,
+            "bad_password",
+            Some(member.id),
+            Some(ip),
+            None,
+            Some("current_password"),
+        );
+        return email_change_error("Current password is incorrect");
+    }
+
+    match member_service
+        .request_email_change(member, &form.new_email, Some(ip))
+        .await
+    {
+        Ok(()) => email_change_ok(
+            r#"{"message":"Confirmation link sent. Open it to finish the change.","type":"success"}"#,
+        ),
+        Err(AppError::BadRequest(message)) => email_change_error(&message),
+        Err(AppError::TooManyRequests) => {
+            email_change_error("Too many requests. Please try again later.")
+        }
+        Err(e) => {
+            tracing::error!("Email change request failed for member {}: {e}", member.id);
+            email_change_error("We couldn't start the change. Please try again.")
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConfirmEmailChangeForm {
+    pub token: String,
+    #[allow(dead_code)]
+    pub csrf_token: String,
+}
+
+/// The member confirms the change a mailed link proposed. The link is
+/// only good in the session of the member who asked for it.
+pub async fn confirm_email_change(
+    State(member_service): State<Arc<MemberService>>,
+    State(settings): State<Arc<Settings>>,
+    Extension(current_user): Extension<CurrentUser>,
+    headers: axum::http::HeaderMap,
+    axum::Form(form): axum::Form<ConfirmEmailChangeForm>,
+) -> Response {
+    let ip = crate::api::state::client_ip(&headers, settings.server.trust_forwarded_for());
+    match member_service
+        .confirm_email_change(&current_user.member, &form.token, Some(ip))
+        .await
+    {
+        Ok(_) => email_change_ok(
+            r#"{"message":"Your email address has been changed.","type":"success"}"#,
+        ),
+        Err(AppError::BadRequest(message)) => {
+            email_change_error(&format!("{message}. Your email address has not changed."))
+        }
+        Err(AppError::Conflict(_)) => email_change_error(
+            "That address can no longer be used. Your email address has not changed.",
+        ),
+        Err(e) => {
+            tracing::error!(
+                "Email change confirmation failed for member {}: {e}",
+                current_user.member.id
+            );
+            email_change_error("We couldn't make the change. Please try again.")
+        }
+    }
 }
 
 /// Member save of their own member-editable custom fields. Locked

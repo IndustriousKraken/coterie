@@ -111,6 +111,8 @@
         <p class="mt-2 text-sm text-gray-600">Manage your account information</p>
     </div>
 
+    
+
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <!-- Profile Form -->
         <div class="lg:col-span-2 bg-white rounded-lg shadow-sm p-6">
@@ -140,7 +142,9 @@
                            value="jane@example.com"
                            disabled
                            class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm bg-gray-50 text-gray-500 sm:text-sm">
-                    <p class="mt-1 text-xs text-gray-500">Contact an admin to change your email address</p>
+                    
+                    <p class="mt-1 text-xs text-gray-500">To change it, use Change Email Address on this page</p>
+                    
                 </div>
 
                 <div>
@@ -210,6 +214,43 @@
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/>
                 </svg>
             </a>
+
+            <hr class="my-4">
+
+            <h3 class="text-sm font-semibold text-gray-900 mb-3">Change Email Address</h3>
+            <form hx-post="/portal/profile/email"
+                  hx-swap="innerHTML"
+                  hx-target="#email-change-message"
+                  class="space-y-3">
+                <input type="hidden" name="csrf_token" value="">
+
+                <div>
+                    <label for="new_email" class="block text-sm font-medium text-gray-700">New Email Address</label>
+                    <input type="email"
+                           id="new_email"
+                           name="new_email"
+                           required
+                           class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
+                    <p class="mt-1 text-xs text-gray-500">We'll send a link there. Your address changes once you open it and confirm.</p>
+                </div>
+
+                <div>
+                    <label for="email_change_password" class="block text-sm font-medium text-gray-700">Current Password</label>
+                    <input type="password"
+                           id="email_change_password"
+                           name="current_password"
+                           required
+                           autocomplete="current-password"
+                           class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
+                </div>
+
+                <div id="email-change-message"></div>
+
+                <button type="submit"
+                        class="w-full px-4 py-2 border border-transparent text-sm font-medium rounded-md text-white bg-gray-600 hover:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-gray-500">
+                    Send Confirmation Link
+                </button>
+            </form>
 
             <hr class="my-4">
 

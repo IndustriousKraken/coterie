@@ -44,6 +44,7 @@ pub enum FakeCall {
     RetrieveCheckoutSession { session_id: String },
     CreateCustomer(CreateCustomerInput),
     RetrieveCustomer { customer_id: String },
+    UpdateCustomerEmail { customer_id: String, email: String },
     CreateSetupIntent(CreateSetupIntentInput),
     CreatePaymentIntent(CreatePaymentIntentInput),
     ListPaymentMethods { customer_id: String },
@@ -297,6 +298,14 @@ impl StripeGateway for FakeStripeGateway {
             return r;
         }
         Ok(self.gen_id("cus"))
+    }
+
+    async fn update_customer_email(&self, customer_id: &str, email: &str) -> Result<()> {
+        self.record(FakeCall::UpdateCustomerEmail {
+            customer_id: customer_id.to_string(),
+            email: email.to_string(),
+        });
+        Ok(())
     }
 
     async fn retrieve_customer(&self, customer_id: &str) -> Result<RetrievedCustomer> {

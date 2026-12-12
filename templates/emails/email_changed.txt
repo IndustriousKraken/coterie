@@ -1,0 +1,12 @@
+Hi {{ full_name }},
+
+The email address on your {{ org_name }} account was changed from this one
+to {{ new_email }}{% if by_admin %} by an administrator{% endif %}. Mail from {{ org_name }}, including
+password resets, now goes to the new address.
+
+If you made or asked for this change, there is nothing more to do.
+
+If you didn't, {% if let Some(contact) = contact_email %}contact {{ org_name }} at {{ contact }}{% else %}contact an administrator of {{ org_name }}{% endif %}
+straight away.
+
+— {{ org_name }}

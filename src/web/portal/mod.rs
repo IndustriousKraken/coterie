@@ -683,6 +683,11 @@ pub fn create_portal_routes(state: AppState) -> Router<AppState> {
             post(profile::update_custom_fields),
         )
         .route("/profile/password", post(profile::update_password))
+        .route("/profile/email", post(profile::request_email_change))
+        .route(
+            "/profile/email/confirm",
+            post(profile::confirm_email_change),
+        )
         .route("/profile/security", get(security::security_page))
         .route(
             "/profile/security/totp/enroll/start",

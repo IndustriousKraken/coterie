@@ -231,6 +231,7 @@ impl ServiceContext {
             settings_service.clone(),
             db_pool.clone(),
             base_url.clone(),
+            stripe_handle.clone(),
         ));
 
         let event_admin_service = Arc::new(EventAdminService::new(

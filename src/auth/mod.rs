@@ -11,6 +11,7 @@ use crate::{
 };
 
 pub mod csrf;
+pub mod email_change;
 pub mod email_tokens;
 pub mod pending_login;
 pub mod recovery_codes;

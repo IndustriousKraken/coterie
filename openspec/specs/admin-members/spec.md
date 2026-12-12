@@ -178,3 +178,33 @@ The member update form at `/portal/admin/members/:id` SHALL carry an explicit Ad
 - **WHEN** an admin attempts to delete their own account, or the only remaining administrator
 - **THEN** the deletion SHALL be rejected and nothing SHALL be removed
 
+### Requirement: Admin can change a member's email address
+
+The member-detail form (`POST /portal/admin/members/:id/update`) SHALL accept an
+`email` field. When it differs from the stored address the handler SHALL call
+`MemberService::admin_change_email` before saving the other fields, and SHALL
+save nothing if the address is refused. A form without the field SHALL leave the
+address alone.
+
+The change SHALL take effect at once. The new address SHALL be stored
+unverified and mailed a verification link; the old address SHALL be mailed a
+notice saying an administrator made the change. The rest of the side-effect
+chain is the one a member's own change has (see the member-profile capability):
+tokens issued for the old address retired in the same transaction, a
+`change_email` audit entry with the administrator as actor, `MemberUpdated`, and
+the Stripe customer's email.
+
+#### Scenario: The address belongs to another member
+
+- **WHEN** an admin submits an address that another member holds, compared without regard to case
+- **THEN** the form SHALL show an error naming the email field and no field of the member SHALL change
+
+#### Scenario: Only the letter case changes
+
+- **WHEN** an admin changes only the case of letters in the address
+- **THEN** the address SHALL be stored as typed, its verification SHALL be kept, and no mail SHALL be sent
+
+#### Scenario: The member verifies the new address
+
+- **WHEN** the member opens the verification link mailed after an admin's change
+- **THEN** the address SHALL be marked verified and the page SHALL say so without mentioning account review, which applies only to a pending signup

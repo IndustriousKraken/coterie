@@ -131,16 +131,21 @@ async fn cleanup_expired_in_table(pool: &SqlitePool, table: &'static str) -> Res
 /// logged as "expired" rather than "unknown".
 pub const EXPIRED_TOKEN_RETENTION: Duration = Duration::days(7);
 
-/// Delete reset and verification tokens that expired more than
-/// [`EXPIRED_TOKEN_RETENTION`] ago, consumed or not. Returns the rows
-/// removed as `(reset, verification)`. Idempotent; run from the hourly
-/// maintenance task so neither table grows for the life of the install.
-pub async fn prune_expired_tokens(pool: &SqlitePool) -> Result<(u64, u64)> {
+/// Delete reset tokens, verification tokens and email-change requests
+/// that expired more than [`EXPIRED_TOKEN_RETENTION`] ago, consumed or
+/// not. Returns the rows removed as `(reset, verification, email
+/// change)`. Idempotent; run from the hourly maintenance task so none of
+/// the tables grows for the life of the install.
+pub async fn prune_expired_tokens(pool: &SqlitePool) -> Result<(u64, u64, u64)> {
     let cutoff = (Utc::now() - EXPIRED_TOKEN_RETENTION).naive_utc();
-    let mut removed = [0u64; 2];
-    for (slot, table) in ["password_reset_tokens", "email_verification_tokens"]
-        .into_iter()
-        .enumerate()
+    let mut removed = [0u64; 3];
+    for (slot, table) in [
+        "password_reset_tokens",
+        "email_verification_tokens",
+        "email_change_requests",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let sql = format!("DELETE FROM {} WHERE expires_at <= ?", table);
         removed[slot] = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -150,7 +155,7 @@ pub async fn prune_expired_tokens(pool: &SqlitePool) -> Result<(u64, u64)> {
             .map_err(AppError::Database)?
             .rows_affected();
     }
-    Ok((removed[0], removed[1]))
+    Ok((removed[0], removed[1], removed[2]))
 }
 
 // --- Public free functions: verification tokens --------------------------
