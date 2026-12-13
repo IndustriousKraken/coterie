@@ -28,6 +28,10 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 ## [Unreleased]
 
+### Changed
+
+- `SECURITY.md`: one acknowledgment now links to the reporter's GitHub profile.
+
 ## [v1.0.28] — 2026-12-12
 
 ### Added

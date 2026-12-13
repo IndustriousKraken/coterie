@@ -152,4 +152,4 @@ With thanks to the people whose reports have made Coterie safer and better:
 
 - BlackendHeart
 - Juan Alfonsus
-- Fahrizal
+- [@fhryzal](https://github.com/fhryzal)
