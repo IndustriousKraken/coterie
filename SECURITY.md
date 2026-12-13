@@ -3,6 +3,9 @@
 Coterie is the member-management system operated by **Industrious Kraken LLC**. 
 We welcome good-faith security research under the terms below.
 
+Rewards are paid only to current members of The Neon Temple. Reports from anyone
+else are welcome and credited, but are not eligible for a reward.
+
 This program is run jointly: **The Neon Temple (NT Cyber Project Inc)** authorizes
 testing of its live deployment; **Industrious Kraken LLC**, the maintainer,
 authorizes testing of the open-source code and self-hosted instances and issues
@@ -26,6 +29,7 @@ Neon Temple Discord, message Rab/Charles or a member of the Protectorate to opt
 in and acknowledge these rules. You will be issued a test account. We keep a
 record of authorized testers — this is what your safe-harbor protection is tied
 to. Self-hosters testing their **own** instance do not need to be on the roster.
+This covers authorization to test, not reward eligibility.
 
 ## Scope
 
@@ -54,6 +58,9 @@ to. Self-hosters testing their **own** instance do not need to be on the roster.
   hold, we want to know.
 
 ## Rewards
+
+Rewards are paid only to current members of The Neon Temple. Reports from anyone
+else are welcome and credited, but are not eligible for a reward.
 
 Rewards are paid for the **highest-tier outcome** you can demonstrate with a
 working proof-of-concept. Report the full chain; we reward on impact, not on the

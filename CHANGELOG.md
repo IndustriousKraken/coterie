@@ -30,7 +30,7 @@ Added / Changed / Deprecated / Removed / Fixed / Security.
 
 ### Changed
 
-- `SECURITY.md`: one acknowledgment now links to the reporter's GitHub profile.
+- `SECURITY.md`: states at the top, in the Rewards section and beside the self-hosting note that rewards are paid only to current members of The Neon Temple; reports from anyone else are welcome and credited. One acknowledgment now links to the reporter's GitHub profile.
 
 ## [v1.0.28] — 2026-12-12
 
